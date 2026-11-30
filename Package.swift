@@ -1,5 +1,14 @@
 // swift-tools-version: 6.2
 import PackageDescription
+import Foundation
+
+let performanceTargets: [Target] = ProcessInfo.processInfo.environment["SKILLSHELF_RUN_BENCHMARKS"] == "1" ? [
+    .testTarget(
+        name: "SkillShelfPerformanceTests",
+        dependencies: ["SkillShelfApp", "SkillShelfCore"],
+        path: "Benchmarks"
+    )
+] : []
 
 let package = Package(
     name: "SkillShelfMac",
@@ -47,6 +56,10 @@ let package = Package(
         .testTarget(
             name: "SkillShelfCoreTests",
             dependencies: ["SkillShelfCore"]
+        ),
+        .testTarget(
+            name: "SkillShelfAppTests",
+            dependencies: ["SkillShelfApp", "SkillShelfCore"]
         )
-    ]
+    ] + performanceTargets
 )

@@ -51,6 +51,7 @@ struct FlaggedIssuesListColumn: View {
                     Button("Restore \(dismissedCount) Dismissed Issue\(dismissedCount == 1 ? "" : "s")") {
                         model.resetDismissedIssues()
                     }
+                    .disabled(!model.canMutateLibrary)
                 }
             }
         }
@@ -114,12 +115,14 @@ struct FlaggedIssueDetailPane: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(!model.canMutateLibrary)
 
                             Button("Remove Broken Link", role: .destructive) {
                                 _ = model.removeBrokenIssue(issue)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(!model.canMutateLibrary)
 
                         case .drift:
                             Button("Consolidate to Vault") {
@@ -130,6 +133,7 @@ struct FlaggedIssueDetailPane: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(!model.canMutateLibrary)
 
                             if issue.locations.count >= 2 {
                                 Button("Compare Diff…") {
@@ -145,12 +149,14 @@ struct FlaggedIssueDetailPane: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(!model.canMutateLibrary)
 
                             Button("Dismiss") {
                                 model.dismissIssue(issue)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(!model.canMutateLibrary)
                         }
                     }
                 }
@@ -255,9 +261,7 @@ struct SkillDiffInspectorSheet: View {
 
     @State private var displayMode: DiffDisplayMode = .split
 
-    private var splitRows: [SideBySideDiffRow] {
-        ShelfHierarchyAnalyzer.buildSideBySideRows(from: context.diff.lines)
-    }
+    @State private var showsProgress = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -266,13 +270,15 @@ struct SkillDiffInspectorSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Compare \(context.skillName)")
                         .font(.headline)
-                    HStack(spacing: 8) {
-                        Text("+\(context.diff.additions) additions")
-                            .foregroundStyle(.green)
-                        Text("−\(context.diff.deletions) deletions")
-                            .foregroundStyle(.red)
+                    if let diff = context.diff {
+                        HStack(spacing: 8) {
+                            Text("+\(diff.additions) additions")
+                                .foregroundStyle(.green)
+                            Text("−\(diff.deletions) deletions")
+                                .foregroundStyle(.red)
+                        }
+                        .font(.caption.monospacedDigit())
                     }
-                    .font(.caption.monospacedDigit())
                 }
 
                 Spacer()
@@ -285,6 +291,7 @@ struct SkillDiffInspectorSheet: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 190)
+                .disabled(context.diff == nil)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -292,10 +299,27 @@ struct SkillDiffInspectorSheet: View {
 
             Divider()
 
-            if displayMode == .split {
-                sideBySideView
+            if let diff = context.diff {
+                if displayMode == .split {
+                    sideBySideView
+                } else {
+                    unifiedView(diff)
+                }
             } else {
-                unifiedView
+                Group {
+                    if showsProgress {
+                        ProgressView("Comparing copies…")
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .task(id: context.id) {
+                    showsProgress = false
+                    guard (try? await Task.sleep(for: .milliseconds(175))) != nil,
+                          !Task.isCancelled else { return }
+                    showsProgress = true
+                }
             }
 
             Divider()
@@ -309,24 +333,24 @@ struct SkillDiffInspectorSheet: View {
                 Button("Close") { onClose() }
                     .keyboardShortcut(.cancelAction)
 
+                if model.pendingSkillSlugs.contains(context.slug.lowercased()), let progress = model.pendingMutation {
+                    ProgressView(progress).controlSize(.small)
+                }
+
                 Spacer()
 
                 Button("Keep \(labelA)") {
-                    let dups = context.allDuplicatePaths.filter { $0 != context.pathA }
-                    _ = model.triage.consolidateToShared(slug: context.slug, sourcePath: context.pathA, duplicatePaths: dups)
-                    Task { await model.refreshScan(reason: .mutation) }
-                    onClose()
+                    model.consolidateDiff(context, keeping: context.pathA)
                 }
                 .buttonStyle(.bordered)
+                .disabled(context.diff == nil || !model.canMutateLibrary)
 
                 Button("Keep \(labelB)") {
-                    let dups = context.allDuplicatePaths.filter { $0 != context.pathB }
-                    _ = model.triage.consolidateToShared(slug: context.slug, sourcePath: context.pathB, duplicatePaths: dups)
-                    Task { await model.refreshScan(reason: .mutation) }
-                    onClose()
+                    model.consolidateDiff(context, keeping: context.pathB)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
+                .disabled(context.diff == nil || !model.canMutateLibrary)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -371,7 +395,7 @@ struct SkillDiffInspectorSheet: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(splitRows) { row in
+                        ForEach(context.splitRows) { row in
                             HStack(spacing: 0) {
                                 diffHalfCell(
                                     lineNumber: row.leftLineNumber,
@@ -395,7 +419,7 @@ struct SkillDiffInspectorSheet: View {
                     .textSelection(.enabled)
                 }
                 .onAppear {
-                    if let firstChange = splitRows.first(where: { $0.leftKind != .normal || $0.rightKind != .normal }) {
+                    if let firstChange = context.splitRows.first(where: { $0.leftKind != .normal || $0.rightKind != .normal }) {
                         proxy.scrollTo(max(0, firstChange.id - 2), anchor: .top)
                     }
                 }
@@ -426,10 +450,10 @@ struct SkillDiffInspectorSheet: View {
         .background(diffBg(kind))
     }
 
-    private var unifiedView: some View {
+    private func unifiedView(_ diff: SkillDiffResult) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(context.diff.lines) { line in
+                ForEach(diff.lines) { line in
                     HStack(alignment: .top, spacing: 8) {
                         Text(line.lineA.map(String.init) ?? "")
                             .frame(width: 34, alignment: .trailing)

@@ -43,16 +43,6 @@ enum UISnapshotRenderer {
             to: "\(outputDir)/03-list-dark.png"
         )
 
-        // 4. Cross-Harness Native `Table` Matrix Mode (Light Mode)
-        model.browserLayoutMode = .matrix
-        await captureUnifiedWindowSnapshot(
-            LibraryWindowView(model: model),
-            title: "SkillShelf",
-            size: CGSize(width: 1280, height: 800),
-            appearance: .aqua,
-            to: "\(outputDir)/04-matrix-table.png"
-        )
-
         // 4. 3-Column Flagged Issues Triage (Select a Drift issue to verify Master Copy picker + Locations)
         model.browserLayoutMode = .list
         model.sidebarSelection = .attention
@@ -67,7 +57,7 @@ enum UISnapshotRenderer {
 
         // 5. Side-by-Side Diff Sheet (Dark Mode)
         if let drift = model.issues.first(where: { $0.type == .drift && $0.locations.count >= 2 }) {
-            model.showDiff(for: drift)
+            await model.showDiff(for: drift)?.value
             if let ctx = model.activeDiffContext {
                 await captureDirectSheetSnapshot(
                     SkillDiffInspectorSheet(context: ctx, model: model, onClose: {}),
@@ -115,6 +105,7 @@ enum UISnapshotRenderer {
             QuickLauncherView(model: model, onDismiss: {}, onInspectInLibrary: { _ in })
                 .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous)),
             panelSize: CGSize(width: 660, height: 440),
+            cornerRadius: 20,
             appearance: .darkAqua,
             to: "\(outputDir)/07-spotlight-launcher.png"
         )
@@ -311,6 +302,7 @@ enum UISnapshotRenderer {
     private static func captureFloatingPanelSnapshot<V: View>(
         _ view: V,
         panelSize: CGSize,
+        cornerRadius: CGFloat = 18,
         appearance: NSAppearance.Name,
         to path: String
     ) async {
@@ -327,7 +319,7 @@ enum UISnapshotRenderer {
                 endPoint: .bottomTrailing
             )
             view
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
         }
         .frame(width: canvasSize.width, height: canvasSize.height)

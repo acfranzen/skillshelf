@@ -525,10 +525,9 @@ public enum ShelfHierarchyAnalyzer {
             }
             guard let primary = variants.first else { continue }
 
-            let distinctPrompts = Set(variants.map { $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines) })
             let hasDrift = variants.count > 1 && (
-                distinctPrompts.count > 1 ||
-                variants.contains { v in v.apps.contains { $0.drifted == true } }
+                variants.contains { v in v.apps.contains { $0.drifted == true } } ||
+                Set(variants.map { $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines) }).count > 1
             )
 
             var seenKeys = Set<String>()

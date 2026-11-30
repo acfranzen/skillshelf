@@ -210,19 +210,25 @@ public struct SkillTriage: Sendable {
     }
 
     public func resetDismissedIssues() {
-        var state = store.loadState()
-        state.dismissedIssues = []
-        try? store.saveState(state)
+        _ = try? updateDismissedIssues(dismissing: nil)
     }
 
     public func dismissIssue(issueId: String) {
+        _ = try? updateDismissedIssues(dismissing: issueId)
+    }
+
+    public func updateDismissedIssues(dismissing issueId: String?) throws -> ShelfStateFile {
         var state = store.loadState()
-        var current = state.dismissedIssues ?? []
-        if !current.contains(issueId) {
+        if let issueId {
+            var current = state.dismissedIssues ?? []
+            guard !current.contains(issueId) else { return state }
             current.append(issueId)
             state.dismissedIssues = current
-            try? store.saveState(state)
+        } else {
+            state.dismissedIssues = []
         }
+        try store.saveState(state)
+        return state
     }
 
     public func computeDiff(fileA: String, fileB: String) -> SkillDiffResult {
@@ -370,8 +376,8 @@ public struct SkillTriage: Sendable {
                 }
                 let appLabels = brokenApps.map { HarnessCatalog.appLabel(for: $0.app) }
                 let appNames = appLabels.isEmpty ? "Harness" : appLabels.joined(separator: ", ")
-                let primaryBroken = brokenApps.first?.path ?? skill.realPath
-                let locations = skill.apps.map { a in
+                let primaryBroken = brokenApps.first?.path ?? PathUtils.toTilde(skill.realPath, home: store.userHome)
+                var locations = skill.apps.map { a in
                     SkillIssueLocation(
                         app: a.app,
                         appLabel: HarnessCatalog.appLabel(for: a.app),
@@ -381,6 +387,21 @@ public struct SkillTriage: Sendable {
                         sizeBytes: a.kind == .broken ? nil : skill.sizeBytes,
                         updatedAt: a.kind == .broken ? nil : skill.updatedAt,
                         detail: a.kind == .broken ? "Missing target" : nil
+                    )
+                }
+                if !locations.contains(where: { $0.kind == "broken" }) {
+                    locations.insert(
+                        SkillIssueLocation(
+                            app: skill.store.appKey ?? skill.store.key,
+                            appLabel: skill.store.label,
+                            path: primaryBroken,
+                            kind: "broken",
+                            size: nil,
+                            sizeBytes: nil,
+                            updatedAt: nil,
+                            detail: "Missing target"
+                        ),
+                        at: 0
                     )
                 }
                 issues.append(
@@ -411,14 +432,14 @@ public struct SkillTriage: Sendable {
             var allLocations: [SkillIssueLocation] = []
             var seenPaths = Set<String>()
             for sk in group {
-                for a in sk.apps where !seenPaths.contains(a.path) {
+                for a in sk.apps where a.enabled && a.kind != .broken && !seenPaths.contains(a.path) {
                     seenPaths.insert(a.path)
                     allLocations.append(
                         SkillIssueLocation(
                             app: a.app,
                             appLabel: HarnessCatalog.appLabel(for: a.app),
                             path: a.path,
-                            kind: a.kind == .broken ? "broken" : (a.kind == .copy ? "copy" : "symlink"),
+                            kind: a.kind == .copy ? "copy" : "symlink",
                             size: PathUtils.formatBytes(sk.sizeBytes),
                             sizeBytes: sk.sizeBytes,
                             updatedAt: sk.updatedAt

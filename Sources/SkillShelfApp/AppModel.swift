@@ -27,7 +27,6 @@ public enum SkillSortOrder: String, CaseIterable, Identifiable {
 public enum BrowserLayoutMode: String, CaseIterable, Identifiable {
     case cards = "Cards"
     case list = "List"
-    case matrix = "Matrix"
 
     public var id: String { rawValue }
 }
@@ -37,12 +36,25 @@ public struct NotchToastPayload: Equatable, Sendable {
     public var subtitle: String
     public var symbol: String
     public var isWarning: Bool
+    public var isLoading: Bool
+    /// Optional determinate progress (`0.0...1.0`). When `isLoading == true` and `progress == nil`,
+    /// renders a smooth indeterminate sliding bar.
+    public var progress: Double?
 
-    public init(title: String, subtitle: String, symbol: String, isWarning: Bool = false) {
+    public init(
+        title: String,
+        subtitle: String,
+        symbol: String,
+        isWarning: Bool = false,
+        isLoading: Bool = false,
+        progress: Double? = nil
+    ) {
         self.title = title
         self.subtitle = subtitle
         self.symbol = symbol
         self.isWarning = isWarning
+        self.isLoading = isLoading
+        self.progress = progress
     }
 }
 
@@ -121,7 +133,7 @@ public struct PendingConfirmation: Identifiable {
 }
 
 public struct DiffInspectorContext: Identifiable {
-    public var id: String { "\(diff.fileA)->\(diff.fileB)" }
+    public let id = UUID()
     public var skillName: String
     public var slug: String
     public var appKeyA: String
@@ -131,7 +143,30 @@ public struct DiffInspectorContext: Identifiable {
     public var appLabelB: String
     public var pathB: String
     public var allDuplicatePaths: [String]
-    public var diff: SkillDiffResult
+    public var diff: SkillDiffResult? = nil
+    public var splitRows: [SideBySideDiffRow] = []
+}
+
+struct SkillSearchFields: Sendable {
+    let name: String
+    let slug: String
+    let description: String
+    let store: String
+    let harnesses: [String]
+
+    init(_ skill: Skill) {
+        name = skill.name.lowercased()
+        slug = skill.slug.lowercased()
+        description = skill.description.lowercased()
+        store = skill.store.label.lowercased()
+        harnesses = skill.apps.map { $0.app.lowercased() }
+    }
+
+    func matches(_ query: String, includeStore: Bool, includeHarnesses: Bool) -> Bool {
+        name.contains(query) || slug.contains(query) || description.contains(query) ||
+            (includeStore && store.contains(query)) ||
+            (includeHarnesses && harnesses.contains { $0.contains(query) })
+    }
 }
 
 @MainActor
@@ -141,13 +176,41 @@ public final class AppModel {
     public let scanner: SkillScanner
     public let triage: SkillTriage
     public let syncEngine: ShelfSyncEngine
+    public let versionStore: SkillVersionStore
+    public let skillsShClient: SkillsShClient
 
     public var scanResult: ScanResult = .empty
-    public var state: ShelfStateFile = ShelfStateFile()
+    public var state: ShelfStateFile = ShelfStateFile() {
+        didSet { stateRevision += 1 }
+    }
     public var issues: [SkillIssue] = []
+    public var versionRevision: Int = 0
+    public var isCheckingSkillsShUpdates: Bool = false
+    public var isUpdatingSkillsShSlug: String? = nil
+    private var hasCheckedSkillsShOnStartup: Bool = false
+    public private(set) var versionOperationSlug: String?
+    public private(set) var versionOperationTitle: String?
+    @ObservationIgnored private var versionTask: Task<Void, Never>?
+    @ObservationIgnored private var versionWorker: Task<[String: SkillVersionSummary]?, Never>?
+    @ObservationIgnored private var versionFingerprints: [String: DirectoryFingerprint] = [:]
+    @ObservationIgnored private var generationOfVersionCatalog = 0
+    @ObservationIgnored private var needsFullVersionRefresh = false
+    @ObservationIgnored private var needsVersionBaselines = false
+    @ObservationIgnored private var changedVersionSlugs: Set<String> = []
 
     public var isScanning: Bool = false
     public var isSyncing: Bool = false
+    public private(set) var syncProgress: String?
+    public private(set) var pendingMutation: String?
+    public private(set) var pendingSkillSlugs: Set<String> = []
+    private var confirmedAppChanges: [String: [String: SkillAppEntry]] = [:]
+    @ObservationIgnored private var libraryRevision = 0
+    @ObservationIgnored private var isWritingSkillFiles = false
+    private var didCompleteFirstScan = false
+    @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingScanReason: ScanReason?
+    @ObservationIgnored private var stateRevision = 0
+    @ObservationIgnored private var syncProgressID: UUID?
     public var lastScanDurationMs: Int = 0
     public var statusBanner: String?
     public var lastSyncSummary: String?
@@ -175,24 +238,48 @@ public final class AppModel {
     }
     public var sortOrder: SkillSortOrder = .nameAsc {
         didSet {
-            if sortOrder != oldValue {
-                rebuildFilteredContent()
+            if sortOrder != oldValue && sidebarSelection != .attention {
+                flatCollapsedSkills = Self.sortCollapsed(flatCollapsedSkills, by: sortOrder)
+                if filteredGroupsReuseFlat {
+                    groupedBrowserContent.standalone = flatCollapsedSkills
+                } else {
+                    groupedBrowserContent.standalone = Self.sortCollapsed(groupedBrowserContent.standalone, by: sortOrder)
+                }
             }
         }
     }
 
     // Precomputed scan & filter caches for O(1) view rendering
-    public private(set) var uniqueSkillCount: Int = 0
-    public private(set) var detectedRepos: [DetectedRepo] = []
-    public private(set) var hierarchicalStores: [HierarchicalStoreNode] = []
-    public private(set) var primaryHarnesses: [DetectedApp] = []
-    private var cachedAppStoreBreakdowns: [String: [AppStoreBreakdownNode]] = [:]
-    public private(set) var deduplicatedSkillsBySlug: [(skill: Skill, locationCount: Int)] = []
+    typealias SkillEntry = (skill: Skill, locationCount: Int)
+    typealias BrowserGroups = (packs: [ShelfPack], standalone: [CollapsedSkillItem])
+
+    struct ScanCaches: Sendable {
+        var uniqueSkillCount = 0
+        var detectedRepos: [DetectedRepo] = []
+        var hierarchicalStores: [HierarchicalStoreNode] = []
+        var primaryHarnesses: [DetectedApp] = []
+        var breakdowns: [String: [AppStoreBreakdownNode]] = [:]
+        var deduplicated: [SkillEntry] = []
+        var skillsById: [String: Skill] = [:]
+        var searchFieldsById: [String: SkillSearchFields] = [:]
+        var repoInfoBySkillId: [String: SkillRepoInfo] = [:]
+        var cardSummaries: [String: String] = [:]
+        var variantsBySlug: [String: [Skill]] = [:]
+        var unfilteredFlat: [CollapsedSkillItem] = []
+        var unfilteredGroups: BrowserGroups = ([], [])
+    }
+
+    private var scanCaches = ScanCaches()
+    public var uniqueSkillCount: Int { scanCaches.uniqueSkillCount }
+    public var detectedRepos: [DetectedRepo] { scanCaches.detectedRepos }
+    public var hierarchicalStores: [HierarchicalStoreNode] { scanCaches.hierarchicalStores }
+    public var primaryHarnesses: [DetectedApp] { scanCaches.primaryHarnesses }
+    public var deduplicatedSkillsBySlug: [(skill: Skill, locationCount: Int)] { scanCaches.deduplicated }
     public private(set) var filteredRawSkills: [Skill] = []
     public private(set) var groupedBrowserContent: (packs: [ShelfPack], standalone: [CollapsedSkillItem]) = ([], [])
     public private(set) var flatCollapsedSkills: [CollapsedSkillItem] = []
-    private var cachedCardSummaries: [String: String] = [:]
-    private var cachedVariantsBySlug: [String: [Skill]] = [:]
+    @ObservationIgnored private var filteredGroupsReuseFlat = true
+    private var cachedVersionSummaries: [String: SkillVersionSummary] = [:]
 
     // Multi-Select Skill Set Batch Mode
     public var isSelectingSkills: Bool = false
@@ -203,6 +290,9 @@ public final class AppModel {
 
     // Sheets & Dialogs
     public var activeDiffContext: DiffInspectorContext?
+    public private(set) var exportProgress: String?
+    public private(set) var isPreparingExport = false
+    public private(set) var revealingSkillZipID: String?
     public var pendingConfirmation: PendingConfirmation?
     public var showingSkillSetSheet: Bool = false
     public var editingSkillSet: SkillSet?
@@ -216,6 +306,7 @@ public final class AppModel {
         didSet {
             if menuSearchText != oldValue {
                 menuSelectedIndex = 0
+                rebuildMenuSearch()
             }
         }
     }
@@ -237,8 +328,32 @@ public final class AppModel {
     public var isMenuFeedExpanded: Bool = false
     public var recentActivities: [MenuActivityItem] = []
 
-    public var launcherQuery: String = ""
+    public var launcherQuery: String = "" {
+        didSet {
+            if launcherQuery != oldValue {
+                launcherFilteredSkills = searchEntries(launcherQuery, limit: 40)
+            }
+        }
+    }
     public var launcherSelectedIndex: Int = 0
+    public private(set) var menuFilteredSkills: [Skill] = []
+    public private(set) var launcherFilteredSkills: [(skill: Skill, locationCount: Int)] = []
+    var commandKQuery = "" {
+        didSet {
+            if commandKQuery != oldValue {
+                commandKMatches = searchEntries(commandKQuery)
+            }
+        }
+    }
+    var skillSetFilter = "" {
+        didSet {
+            if skillSetFilter != oldValue {
+                rebuildSkillSetSearch()
+            }
+        }
+    }
+    private(set) var commandKMatches: [SkillEntry] = []
+    private(set) var skillSetMatches: [Skill] = []
 
     // Launch at Login
     public var launchAtLogin: Bool = false
@@ -257,21 +372,16 @@ public final class AppModel {
         self.scanner = SkillScanner(store: store)
         self.triage = SkillTriage(store: store)
         self.syncEngine = ShelfSyncEngine(store: store)
+        self.versionStore = SkillVersionStore(store: store)
+        self.skillsShClient = SkillsShClient(store: store)
 
-        self.state = store.loadState()
-        if let cached = store.loadCachedScan() {
-            self.scanResult = cached
-            self.issues = triage.detectIssues(in: cached, state: self.state)
-            rebuildScanCaches()
-            self.selectedSkillId = cached.skills.first?.id
-            self.selectedIssueId = self.issues.first?.id
-        }
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
     }
 
-    public func start(launchArguments: [String] = CommandLine.arguments) {
+    @discardableResult
+    public func start(launchArguments: [String] = CommandLine.arguments) -> Task<Void, Never> {
         setupWatcher()
-        Task {
+        return Task {
             await refreshScan(reason: .startup)
             applyLaunchArguments(launchArguments)
         }
@@ -286,9 +396,10 @@ public final class AppModel {
                 browserLayoutMode = .cards
             } else if value == "list" {
                 browserLayoutMode = .list
-            } else if value == "matrix" {
-                browserLayoutMode = .matrix
             }
+        }
+        if let searchArg = args.first(where: { $0.hasPrefix("--search=") }) {
+            searchText = String(searchArg.dropFirst("--search=".count))
         }
         if let inspectArg = args.first(where: { $0.hasPrefix("--inspect=") }) {
             let slug = String(inspectArg.dropFirst("--inspect=".count)).lowercased()
@@ -341,12 +452,9 @@ public final class AppModel {
         let prevSlugs = Set(scanResult.skills.map { $0.slug.lowercased() })
 
         var autoSyncLinkedCount: Int?
-        if state.syncSettings?.autoSyncWatcher == true, !(state.skillSets ?? []).isEmpty {
-            watcher?.suppressNextEvents(for: 2.0)
-            if let outcome = try? await syncEngine.runSync() {
-                applyScan(outcome.result, state: outcome.state)
-                lastSyncSummary = ShelfSyncEngine.formatSyncSummary(outcome.report)
-                autoSyncLinkedCount = outcome.report.linkedEntries.count
+        if state.syncSettings?.autoSyncWatcher == true, !(state.skillSets ?? []).isEmpty, canMutateLibrary {
+            if let report = try? await performSync(options: SyncRunOptions(), showProgress: false) {
+                autoSyncLinkedCount = report.linkedEntries.count
             } else {
                 await refreshScan(reason: .fsEvents)
             }
@@ -458,126 +566,238 @@ public final class AppModel {
         recentActivities.removeAll()
     }
 
+    public var isFindingSkills: Bool { !didCompleteFirstScan && scanResult.skills.isEmpty }
+
     public func refreshScan(reason: ScanReason = .manual) async {
-        guard !isScanning else { return }
+        await queueScan(reason: reason)?.value
+    }
+
+    @discardableResult
+    private func queueScan(reason: ScanReason) -> Task<Void, Never>? {
+        if isSyncing || isWritingSkillFiles {
+            if pendingScanReason != .manual { pendingScanReason = reason }
+            return nil
+        }
+        if let scanTask {
+            if reason != .manual, pendingScanReason != .manual { pendingScanReason = reason }
+            return scanTask
+        }
+        let initialReason = pendingScanReason == .manual ? .manual : reason
+        pendingScanReason = nil
         isScanning = true
+        let task = Task {
+            if !isWritingSkillFiles {
+                await performScan(reason: initialReason)
+            } else if pendingScanReason == nil || initialReason == .manual {
+                pendingScanReason = initialReason
+            }
+            while !isWritingSkillFiles, let nextReason = pendingScanReason {
+                pendingScanReason = nil
+                await performScan(reason: nextReason)
+            }
+            isScanning = false
+            scanTask = nil
+        }
+        scanTask = task
+        return task
+    }
+
+    private func performScan(reason: ScanReason) async {
         let start = ContinuousClock.now
-        let freshState = store.loadState()
-        let result = await scanner.scanMachineSkills(customWatchRoots: freshState.customWatchFolders)
+        let shelfStore = store
+        let revision = stateRevision
+        let scanLibraryRevision = libraryRevision
+        if reason == .startup && !didCompleteFirstScan {
+            let cached = await Task.detached(priority: .userInitiated) {
+                shelfStore.loadCachedScan()
+            }.value
+            if let cached {
+                await publishCatalog(cached, stateRevision: revision, libraryRevision: scanLibraryRevision, isFresh: false)
+            }
+        }
+        guard libraryRevision == scanLibraryRevision else { return }
+        let freshRevision = stateRevision
+        let scanned = await scanner.scanMachineSkillsWithFingerprints()
+        guard await publishCatalog(scanned.result, stateRevision: freshRevision, libraryRevision: scanLibraryRevision) else { return }
+        didCompleteFirstScan = true
+        scheduleVersionSummaries(fingerprints: scanned.fingerprintsByRealPath, ensureBaselines: true)
+        watcher?.watch(paths: scanned.result.watchedFolders, home: store.userHome)
         let elapsed = ContinuousClock.now - start
         let ms = Int(Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0) + Int(elapsed.components.seconds * 1000)
         lastScanDurationMs = max(ms, 1)
-        isScanning = false
-
-        applyScan(result, state: freshState)
-        watcher?.watch(paths: result.watchedFolders, home: store.userHome)
 
         if reason == .manual {
             onToast?(
                 NotchToastPayload(
                     title: "Scanned \(uniqueSkillCount) Skills",
-                    subtitle: "\(result.summary.totalApps) harnesses in \(lastScanDurationMs)ms",
+                    subtitle: "\(scanned.result.summary.totalApps) harnesses in \(lastScanDurationMs)ms",
                     symbol: "bolt.horizontal.circle.fill"
                 )
             )
         }
     }
 
-    private func applyScan(_ result: ScanResult, state: ShelfStateFile) {
-        self.state = state
+    @discardableResult
+    private func publishCatalog(
+        _ result: ScanResult,
+        stateRevision revision: Int,
+        libraryRevision scanLibraryRevision: Int,
+        isFresh: Bool = true
+    ) async -> Bool {
+        // A scan that overlapped a write may contain a mix of old and new files.
+        guard libraryRevision == scanLibraryRevision else { return false }
+        let shelfStore = store
+        let skillTriage = triage
+        let (freshState, freshIssues, caches) = await Task.detached(priority: .userInitiated) {
+            let state = shelfStore.loadState()
+            return (
+                state,
+                skillTriage.detectIssues(in: result, state: state),
+                Self.buildScanCaches(for: result, home: shelfStore.userHome)
+            )
+        }.value
+        guard libraryRevision == scanLibraryRevision else { return false }
+        let stateChanged = stateRevision != revision
+        if !stateChanged { state = freshState }
         self.scanResult = result
-        self.issues = triage.detectIssues(in: result, state: state)
-        rebuildScanCaches()
+        if isFresh { confirmedAppChanges.removeAll() }
+        self.issues = stateChanged ? triage.detectIssues(in: result, state: state) : freshIssues
+        applyScanCaches(caches)
         ensureValidSelection()
         onStatusBadgeChanged?(uniqueSkillCount, issues.count)
+        return true
     }
 
-    private func rebuildScanCaches() {
-        self.uniqueSkillCount = ShelfHierarchyAnalyzer.uniqueSkillCount(in: scanResult.skills)
-        self.detectedRepos = ShelfHierarchyAnalyzer.detectRepos(in: scanResult, home: store.userHome)
-        self.hierarchicalStores = ShelfHierarchyAnalyzer.computeHierarchicalStores(from: scanResult)
+    nonisolated static func buildScanCaches(for scanResult: ScanResult, home: String) -> ScanCaches {
+        var caches = ScanCaches()
+        caches.uniqueSkillCount = ShelfHierarchyAnalyzer.uniqueSkillCount(in: scanResult.skills)
+        caches.detectedRepos = ShelfHierarchyAnalyzer.detectRepos(in: scanResult, home: home)
+        caches.hierarchicalStores = ShelfHierarchyAnalyzer.computeHierarchicalStores(from: scanResult)
 
         let priority = [
             "claude", "codex", "cursor", "gemini", "claude-desktop",
             "grok", "grok-bot", "claude-duet", "dot", "muse",
             "copilot", "windsurf", "openclaw", "kiro", "hermes", "opencode", "continue", "aider"
         ]
-        self.primaryHarnesses = scanResult.apps.sorted { a, b in
+        caches.primaryHarnesses = scanResult.apps.sorted { a, b in
             let ia = priority.firstIndex(of: a.key) ?? 99
             let ib = priority.firstIndex(of: b.key) ?? 99
             if ia != ib { return ia < ib }
             return a.label < b.label
         }
 
-        var breakdowns: [String: [AppStoreBreakdownNode]] = [:]
         for app in scanResult.apps {
-            breakdowns[app.key] = ShelfHierarchyAnalyzer.computeAppStoreBreakdown(appKey: app.key, scanResult: scanResult)
+            caches.breakdowns[app.key] = ShelfHierarchyAnalyzer.computeAppStoreBreakdown(appKey: app.key, scanResult: scanResult)
         }
-        self.cachedAppStoreBreakdowns = breakdowns
 
         var map: [String: [Skill]] = [:]
-        var summaries: [String: String] = [:]
         for sk in scanResult.skills {
             map[sk.slug.lowercased(), default: []].append(sk)
-            summaries[sk.id] = Self.makeConciseSummary(sk.description)
+            caches.cardSummaries[sk.id] = makeConciseSummary(sk.description)
+            if caches.skillsById[sk.id] == nil {
+                caches.skillsById[sk.id] = sk
+                caches.searchFieldsById[sk.id] = SkillSearchFields(sk)
+                caches.repoInfoBySkillId[sk.id] = ShelfHierarchyAnalyzer.skillRepoInfo(for: sk, apps: scanResult.apps, home: home)
+            }
         }
-        self.cachedCardSummaries = summaries
 
-        var sortedVariantsBySlug: [String: [Skill]] = [:]
-        sortedVariantsBySlug.reserveCapacity(map.count)
-        self.deduplicatedSkillsBySlug = map.compactMap { slugKey, group -> (Skill, Int)? in
+        var variantsBySlug: [String: [Skill]] = [:]
+        variantsBySlug.reserveCapacity(map.count)
+        caches.deduplicated = map.compactMap { slugKey, group -> SkillEntry? in
             let sorted = group.sorted { a, b in
                 let ra = ShelfHierarchyAnalyzer.rankSkillCopy(a)
                 let rb = ShelfHierarchyAnalyzer.rankSkillCopy(b)
                 if ra != rb { return ra < rb }
                 return a.updatedAt > b.updatedAt
             }
-            sortedVariantsBySlug[slugKey] = sorted
+            variantsBySlug[slugKey] = sorted
             guard let winner = sorted.first else { return nil }
             return (winner, sorted.count)
         }.sorted { $0.0.name.localizedStandardCompare($1.0.name) == .orderedAscending }
-        self.cachedVariantsBySlug = sortedVariantsBySlug
+        caches.variantsBySlug = variantsBySlug
+        let flat = ShelfHierarchyAnalyzer.collapseStandaloneSkills(scanResult.skills, apps: scanResult.apps, home: home)
+        caches.unfilteredFlat = sortCollapsed(flat, by: .nameAsc)
+        caches.unfilteredGroups = browserGroups(
+            for: scanResult.skills,
+            flat: caches.unfilteredFlat,
+            apps: scanResult.apps,
+            home: home,
+            order: .nameAsc
+        )
+        return caches
+    }
 
+    func applyScanCaches(_ caches: ScanCaches) {
+        scanCaches = caches
+        rebuildMenuSearch()
+        launcherFilteredSkills = searchEntries(launcherQuery, limit: 40)
+        commandKMatches = searchEntries(commandKQuery)
+        rebuildSkillSetSearch()
         rebuildFilteredContent()
     }
 
     private func rebuildFilteredContent() {
-        let raw = computeFilteredRawSkills()
-        self.filteredRawSkills = raw
+        guard sidebarSelection != .attention else { return }
+        let query = Self.normalizedQuery(searchText)
+        if sidebarSelection == .all && query.isEmpty {
+            filteredRawSkills = scanResult.skills
+            flatCollapsedSkills = sortOrder == .nameAsc
+                ? scanCaches.unfilteredFlat
+                : Self.sortCollapsed(scanCaches.unfilteredFlat, by: sortOrder)
+            let groups = scanCaches.unfilteredGroups
+            filteredGroupsReuseFlat = groups.packs.isEmpty && flatCollapsedSkills.count == filteredRawSkills.count
+            groupedBrowserContent = (
+                groups.packs,
+                filteredGroupsReuseFlat ? flatCollapsedSkills :
+                    (sortOrder == .nameAsc ? groups.standalone : Self.sortCollapsed(groups.standalone, by: sortOrder))
+            )
+            return
+        }
 
-        let collapsedAll = sortCollapsed(
-            ShelfHierarchyAnalyzer.collapseStandaloneSkills(
-                raw,
+        let raw = computeFilteredRawSkills(query: query)
+        let flat = ShelfHierarchyAnalyzer.collapseStandaloneSkills(raw, apps: scanResult.apps, home: store.userHome)
+        let sorted = Self.sortCollapsed(flat, by: sortOrder)
+        filteredRawSkills = raw
+        flatCollapsedSkills = sorted
+        if query.isEmpty {
+            groupedBrowserContent = Self.browserGroups(
+                for: raw,
+                flat: sorted,
                 apps: scanResult.apps,
-                home: store.userHome
+                home: store.userHome,
+                order: sortOrder
             )
-        )
-        self.flatCollapsedSkills = collapsedAll
-
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty {
-            self.groupedBrowserContent = ([], collapsedAll)
+            filteredGroupsReuseFlat = groupedBrowserContent.packs.isEmpty && sorted.count == raw.count
         } else {
-            let grouped = HarnessCatalog.groupSkillsIntoPacks(raw)
-            let standalone = sortCollapsed(
-                ShelfHierarchyAnalyzer.collapseStandaloneSkills(
-                    grouped.standalone,
-                    apps: scanResult.apps,
-                    home: store.userHome
-                )
-            )
-            self.groupedBrowserContent = (grouped.packs, standalone)
+            groupedBrowserContent = ([], sorted)
+            filteredGroupsReuseFlat = true
         }
     }
 
+    nonisolated private static func browserGroups(
+        for raw: [Skill],
+        flat: [CollapsedSkillItem],
+        apps: [DetectedApp],
+        home: String,
+        order: SkillSortOrder
+    ) -> BrowserGroups {
+        let grouped = HarnessCatalog.groupSkillsIntoPacks(raw)
+        if grouped.packs.isEmpty && flat.count == raw.count {
+            return ([], flat)
+        }
+        // When copies straddle packs or have equal rank and update dates, regrouping can change the winner.
+        let standalone = ShelfHierarchyAnalyzer.collapseStandaloneSkills(grouped.standalone, apps: apps, home: home)
+        return (grouped.packs, sortCollapsed(standalone, by: order))
+    }
+
     public func cardSummary(for skill: Skill) -> String {
-        if let cached = cachedCardSummaries[skill.id] {
+        if let cached = scanCaches.cardSummaries[skill.id] {
             return cached
         }
         return Self.makeConciseSummary(skill.description)
     }
 
-    private static func makeConciseSummary(_ raw: String) -> String {
+    nonisolated private static func makeConciseSummary(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "No description provided in SKILL.md." }
 
@@ -629,19 +849,21 @@ public final class AppModel {
                 selectedIssueId = issues.first?.id
             }
         } else {
-            let visible = flatCollapsedSkills.map(\.skill)
-            if let currentId = selectedSkillId, scanResult.skills.contains(where: { $0.id == currentId }) {
+            if let currentId = selectedSkillId, scanCaches.skillsById[currentId] != nil {
                 return
             }
-            selectedSkillId = visible.first?.id ?? scanResult.skills.first?.id
+            selectedSkillId = flatCollapsedSkills.first?.skill.id ?? scanResult.skills.first?.id
         }
     }
 
     // MARK: - Derived Views & Breakdowns
 
     public var selectedSkill: Skill? {
-        if let id = selectedSkillId, let exact = scanResult.skills.first(where: { $0.id == id }) {
+        if let id = selectedSkillId, let exact = scanCaches.skillsById[id] {
             return exact
+        }
+        if sidebarSelection == .attention {
+            return scanResult.skills.first
         }
         return flatCollapsedSkills.first?.skill ?? scanResult.skills.first
     }
@@ -654,7 +876,7 @@ public final class AppModel {
     }
 
     public func appStoreBreakdown(for appKey: String) -> [AppStoreBreakdownNode] {
-        cachedAppStoreBreakdowns[appKey] ?? []
+        scanCaches.breakdowns[appKey] ?? []
     }
 
     public var activeSkillSet: SkillSet? {
@@ -665,7 +887,7 @@ public final class AppModel {
     }
 
     public var rescanActionTitle: String {
-        "Rescan"
+        isScanning ? (isFindingSkills ? "Finding skills…" : "Refreshing skills…") : "Rescan"
     }
 
     public var rescanActionHelp: String {
@@ -714,13 +936,13 @@ public final class AppModel {
         return nil
     }
 
-    private func computeFilteredRawSkills() -> [Skill] {
+    private func computeFilteredRawSkills(query: String) -> [Skill] {
         var list = scanResult.skills
         let repos = detectedRepos
 
         switch sidebarSelection {
         case .attention:
-            list = list.filter(\.hasAttention)
+            return []
 
         case .set(let setId):
             if let set = (state.skillSets ?? []).first(where: { $0.id == setId }) {
@@ -737,7 +959,7 @@ public final class AppModel {
         case .repo(let repoId, let harnessKey):
             if let matchedRepo = repos.first(where: { $0.id == repoId || $0.key == repoId }) {
                 list = list.filter { sk in
-                    let info = ShelfHierarchyAnalyzer.skillRepoInfo(for: sk, apps: scanResult.apps, home: store.userHome)
+                    let info = scanCaches.repoInfoBySkillId[sk.id]
                     guard info?.id == matchedRepo.id || matchedRepo.storeKeys.contains(sk.store.key) else {
                         return false
                     }
@@ -755,14 +977,9 @@ public final class AppModel {
             break
         }
 
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !q.isEmpty {
-            list = list.filter { sk in
-                sk.name.lowercased().contains(q) ||
-                sk.slug.lowercased().contains(q) ||
-                sk.description.lowercased().contains(q) ||
-                sk.store.label.lowercased().contains(q) ||
-                sk.apps.contains { $0.app.lowercased().contains(q) }
+        if !query.isEmpty {
+            list = list.filter { skill in
+                scanCaches.searchFieldsById[skill.id]?.matches(query, includeStore: true, includeHarnesses: true) == true
             }
         }
 
@@ -785,7 +1002,7 @@ public final class AppModel {
         return list.filter { $0.store.key == subStoreKey }
     }
 
-    private func sortCollapsed(_ items: [CollapsedSkillItem]) -> [CollapsedSkillItem] {
+    nonisolated private static func sortCollapsed(_ items: [CollapsedSkillItem], by sortOrder: SkillSortOrder) -> [CollapsedSkillItem] {
         items.sorted { a, b in
             switch sortOrder {
             case .nameAsc:
@@ -855,7 +1072,7 @@ public final class AppModel {
 
     public func variants(for skill: Skill) -> [Skill] {
         let key = skill.slug.lowercased()
-        if let cached = cachedVariantsBySlug[key] {
+        if let cached = scanCaches.variantsBySlug[key] {
             return cached
         }
         return scanResult.skills
@@ -868,43 +1085,75 @@ public final class AppModel {
             }
     }
 
-    public var menuFilteredSkills: [Skill] {
-        let deduped = deduplicatedSkillsBySlug.map(\.skill)
-        let q = menuSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return Array(deduped.prefix(40)) }
-        return deduped.filter {
-            $0.name.lowercased().contains(q) ||
-            $0.slug.lowercased().contains(q) ||
-            $0.description.lowercased().contains(q) ||
-            $0.store.label.lowercased().contains(q)
+    nonisolated private static func normalizedQuery(_ query: String) -> String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func searchEntries(
+        _ query: String,
+        limit: Int? = nil,
+        includeStore: Bool = true,
+        includeHarnesses: Bool = true
+    ) -> [SkillEntry] {
+        let base = scanCaches.deduplicated
+        let normalized = Self.normalizedQuery(query)
+        guard !normalized.isEmpty else {
+            return limit.map { Array(base.prefix($0)) } ?? base
+        }
+        return base.filter { entry in
+            scanCaches.searchFieldsById[entry.skill.id]?.matches(
+                normalized,
+                includeStore: includeStore,
+                includeHarnesses: includeHarnesses
+            ) == true
         }
     }
 
-    public var launcherFilteredSkills: [(skill: Skill, locationCount: Int)] {
-        let base = deduplicatedSkillsBySlug
-        let q = launcherQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return Array(base.prefix(40)) }
-        return base.filter { entry in
-            let sk = entry.skill
-            return sk.name.lowercased().contains(q) ||
-                sk.description.lowercased().contains(q) ||
-                sk.slug.lowercased().contains(q) ||
-                sk.store.label.lowercased().contains(q) ||
-                sk.apps.contains { $0.app.lowercased().contains(q) }
-        }
+    private func rebuildMenuSearch() {
+        menuFilteredSkills = searchEntries(menuSearchText, limit: 40, includeHarnesses: false).map(\.skill)
+    }
+
+    private func rebuildSkillSetSearch() {
+        skillSetMatches = searchEntries(skillSetFilter, includeStore: false, includeHarnesses: false).map(\.skill)
     }
 
     // MARK: - Actions
 
+    public func skillAppEntries(for skill: Skill) -> [SkillAppEntry] {
+        let entries = scanCaches.skillsById[skill.id]?.apps ?? skill.apps
+        guard var changes = confirmedAppChanges[skill.id] else { return entries }
+        return entries.map { changes.removeValue(forKey: $0.app) ?? $0 }
+            + changes.values.sorted { $0.app < $1.app }
+    }
+
     public func isSkillEnabled(_ skill: Skill, in appKey: String) -> Bool {
-        skill.apps.contains { $0.app == appKey && $0.enabled && $0.kind != .broken }
+        if let entry = confirmedAppChanges[skill.id]?[appKey] {
+            return entry.enabled && entry.kind != .broken
+        }
+        let entries = scanCaches.skillsById[skill.id]?.apps ?? skill.apps
+        return entries.contains { $0.app == appKey && $0.enabled && $0.kind != .broken }
+    }
+
+    public func isSkillMasterEnabled(_ skill: Skill) -> Bool {
+        skillAppEntries(for: skill).contains { $0.enabled && $0.kind != .broken }
+    }
+
+    public func isPackMasterEnabled(_ pack: ShelfPack) -> Bool {
+        pack.skills.contains { isSkillMasterEnabled($0) }
+    }
+
+    private func effectiveSkill(_ skill: Skill) -> Skill {
+        var current = scanCaches.skillsById[skill.id] ?? skill
+        current.apps = skillAppEntries(for: current)
+        return current
     }
 
     public func requestToggleSkillApp(_ skill: Skill, appKey: String, requireConfirmationOnDisable: Bool = false) {
+        guard canMutateLibrary else { return }
         let currentlyEnabled = isSkillEnabled(skill, in: appKey)
         if currentlyEnabled && requireConfirmationOnDisable {
             let appLabel = HarnessCatalog.appLabel(for: appKey)
-            let targetPath = skill.apps.first(where: { $0.app == appKey })?.path ?? "~/.\(appKey)/skills/\(skill.slug)"
+            let targetPath = skillAppEntries(for: skill).first(where: { $0.app == appKey })?.path ?? "~/.\(appKey)/skills/\(skill.slug)"
             pendingConfirmation = PendingConfirmation(
                 kind: .disableApp(skill: skill, appKey: appKey),
                 title: "Disable in \(appLabel)?",
@@ -919,30 +1168,106 @@ public final class AppModel {
         }
     }
 
+    public var canMutateLibrary: Bool {
+        pendingMutation == nil && !isWritingLibrarySettings && !isSyncing && !isPreparingExport && isUpdatingSkillsShSlug == nil && versionOperationSlug == nil
+    }
+
+    public func isSkillMutationPending(_ skill: Skill) -> Bool {
+        pendingSkillSlugs.contains(skill.slug.lowercased())
+    }
+
+    @discardableResult
+    private func runLibraryMutation(
+        slugs: [String],
+        message: String,
+        completion: NotchToastPayload? = nil,
+        onSuccess: (() -> Void)? = nil,
+        onFailure: ((String) -> Void)? = nil,
+        waitsForCatalog: Bool = true,
+        work: @escaping @Sendable () -> ToggleSkillResult
+    ) -> Bool {
+        guard canMutateLibrary else { return false }
+        libraryRevision += 1
+        isWritingSkillFiles = true
+        pendingSkillSlugs = Set(slugs.map { $0.lowercased() })
+        pendingMutation = message
+        Task {
+            await pauseVersionWorkForLibraryWrite()
+            watcher?.suppressNextEvents(for: 2.0)
+            let result = await Task.detached(priority: .userInitiated, operation: work).value
+            for (skillId, entries) in result.appChanges {
+                for entry in entries {
+                    confirmedAppChanges[skillId, default: [:]][entry.app] = entry
+                }
+            }
+            let error = result.error ?? (result.success ? nil : "Could not update the library.")
+            statusBanner = error
+            isWritingSkillFiles = false
+
+            // A failed batch may have committed some of its changes.
+            // Queue reconciliation before calling out to UI code that could start another write.
+            let reconciliation = queueScan(reason: .mutation)
+            if waitsForCatalog { await reconciliation?.value }
+            pendingSkillSlugs.removeAll()
+            pendingMutation = nil
+            if waitsForCatalog { startVersionWorkIfNeeded() }
+
+            if let error {
+                onFailure?(error)
+                onToast?(NotchToastPayload(title: "Library Change", subtitle: error, symbol: "exclamationmark.triangle.fill", isWarning: true))
+            } else {
+                onSuccess?()
+                if let completion { onToast?(completion) }
+            }
+        }
+        return true
+    }
+
     public func executeToggleSkillApp(_ skill: Skill, appKey: String, enabled: Bool) {
-        watcher?.suppressNextEvents(for: 1.8)
-        let res = store.toggleSkillApp(skillId: skill.id, app: appKey, enabled: enabled, scanResult: scanResult)
-        if !res.success {
-            statusBanner = res.error
+        toggleSkillLocations([skill], apps: [appKey], label: skill.name, destination: HarnessCatalog.appLabel(for: appKey), enabled: enabled)
+    }
+
+    public func requestToggleUniversalHarnesses(_ skill: Skill, enabled: Bool) {
+        let targetKeys = primaryHarnesses.map(\.key).filter { HarnessCatalog.nativeSharedAgentsApps.contains($0) }
+        guard !targetKeys.isEmpty else {
+            statusBanner = "No universal harnesses installed."
             return
         }
-        statusBanner = nil
-        Task {
-            await refreshScan(reason: .mutation)
-            onToast?(
-                NotchToastPayload(
-                    title: skill.name,
-                    subtitle: "\(enabled ? "Enabled" : "Disabled") in \(HarnessCatalog.appLabel(for: appKey))",
-                    symbol: enabled ? "checkmark.circle.fill" : "minus.circle.fill"
-                )
-            )
+        toggleSkillLocations([skill], apps: targetKeys, label: skill.name, destination: "Universal Harnesses", enabled: enabled)
+    }
+
+    private func toggleSkillLocations(
+        _ skills: [Skill],
+        apps: [String],
+        label: String,
+        destination: String,
+        enabled: Bool
+    ) {
+        let currentSkills = skills.map(effectiveSkill)
+        runLibraryMutation(
+            slugs: skills.map(\.slug),
+            message: "\(enabled ? "Enabling" : "Disabling") \(label)…",
+            completion: NotchToastPayload(title: label, subtitle: "\(enabled ? "Enabled" : "Disabled") in \(destination)", symbol: enabled ? "checkmark.circle.fill" : "minus.circle.fill"),
+            waitsForCatalog: false
+        ) { [store, scanResult] in
+            var changes: [String: [SkillAppEntry]] = [:]
+            var lastError: String?
+            for skill in currentSkills {
+                for app in apps {
+                    let result = store.toggleSkillApp(skill: skill, app: app, enabled: enabled, scanResult: scanResult)
+                    changes[skill.id, default: []].append(contentsOf: result.appChanges[skill.id] ?? [])
+                    if !result.success { lastError = result.error ?? "Could not update \(label)." }
+                }
+            }
+            return ToggleSkillResult(success: lastError == nil, error: lastError, appChanges: changes)
         }
     }
 
     public func requestToggleSkillMaster(_ skill: Skill, requireConfirmationOnDisable: Bool = false) {
-        let anyOn = skill.apps.contains { $0.enabled && $0.kind != .broken }
+        guard canMutateLibrary else { return }
+        let anyOn = isSkillMasterEnabled(skill)
         if anyOn && requireConfirmationOnDisable {
-            let activeEntries = skill.apps.filter { $0.enabled && $0.kind != .broken }
+            let activeEntries = skillAppEntries(for: skill).filter { $0.enabled && $0.kind != .broken }
             let ops = activeEntries.map {
                 ConfirmationOperationRow(label: HarnessCatalog.appLabel(for: $0.app), badge: "UNLINK", path: $0.path)
             }
@@ -961,49 +1286,37 @@ public final class AppModel {
     }
 
     public func executeToggleSkillMaster(_ skill: Skill, enabled: Bool) {
-        watcher?.suppressNextEvents(for: 1.8)
-        let res = store.toggleSkillMaster(skill: skill, enabled: enabled, scanResult: scanResult)
-        if !res.success {
-            statusBanner = res.error
-            return
-        }
-        Task {
-            await refreshScan(reason: .mutation)
-            onToast?(
-                NotchToastPayload(
-                    title: skill.name,
-                    subtitle: enabled ? "Enabled" : "Disabled",
-                    symbol: enabled ? "checkmark.circle.fill" : "minus.circle.fill"
-                )
-            )
+        let current = effectiveSkill(skill)
+        runLibraryMutation(
+            slugs: [skill.slug],
+            message: "\(enabled ? "Enabling" : "Disabling") \(skill.name)…",
+            completion: NotchToastPayload(title: skill.name, subtitle: enabled ? "Enabled" : "Disabled", symbol: enabled ? "checkmark.circle.fill" : "minus.circle.fill"),
+            waitsForCatalog: false
+        ) { [store, scanResult] in
+            store.toggleSkillMaster(skill: current, enabled: enabled, scanResult: scanResult)
         }
     }
 
     public func requestTogglePack(_ pack: ShelfPack) {
-        let anyOn = pack.skills.contains { sk in sk.apps.contains { $0.enabled && $0.kind != .broken } }
-        executeTogglePack(pack, enabled: !anyOn)
+        executeTogglePack(pack, enabled: !isPackMasterEnabled(pack))
     }
 
     public func executeTogglePack(_ pack: ShelfPack, enabled: Bool) {
-        watcher?.suppressNextEvents(for: 2.0)
-        let res = store.togglePack(pack: pack, enabled: enabled, scanResult: scanResult)
-        if !res.success {
-            statusBanner = res.error
-            return
-        }
-        Task {
-            await refreshScan(reason: .mutation)
-            onToast?(
-                NotchToastPayload(
-                    title: pack.label,
-                    subtitle: enabled ? "Enabled" : "Disabled",
-                    symbol: "shippingbox.fill"
-                )
-            )
+        var current = pack
+        current.skills = pack.skills.map(effectiveSkill)
+        let effectivePack = current
+        runLibraryMutation(
+            slugs: pack.skills.map(\.slug),
+            message: "\(enabled ? "Enabling" : "Disabling") \(pack.label)…",
+            completion: NotchToastPayload(title: pack.label, subtitle: enabled ? "Enabled" : "Disabled", symbol: "shippingbox.fill"),
+            waitsForCatalog: false
+        ) { [store, scanResult] in
+            store.togglePack(pack: effectivePack, enabled: enabled, scanResult: scanResult)
         }
     }
 
     public func requestDeleteSkill(_ skill: Skill) {
+        guard canMutateLibrary else { return }
         var ops: [ConfirmationOperationRow] = [
             ConfirmationOperationRow(
                 label: skill.store.label,
@@ -1011,7 +1324,7 @@ public final class AppModel {
                 path: PathUtils.toTilde(skill.realPath, home: store.userHome)
             )
         ]
-        for entry in skill.apps {
+        for entry in skillAppEntries(for: skill) {
             ops.append(ConfirmationOperationRow(label: HarnessCatalog.appLabel(for: entry.app), badge: "UNLINK", path: entry.path))
         }
         pendingConfirmation = PendingConfirmation(
@@ -1036,21 +1349,20 @@ public final class AppModel {
         case .disablePack(let pack):
             executeTogglePack(pack, enabled: false)
         case .deleteSkill(let skill):
-            watcher?.suppressNextEvents(for: 2.0)
-            let res = triage.deleteSkillFromDisk(skillId: skill.id, realPath: skill.realPath, appPaths: skill.apps.map(\.path))
-            if !res.success {
-                statusBanner = res.error
-                return
-            }
-            if selectedSkillId == skill.id { selectedSkillId = nil }
-            Task {
-                await refreshScan(reason: .mutation)
-                onToast?(NotchToastPayload(title: "Deleted Skill", subtitle: skill.name, symbol: "trash.fill", isWarning: true))
+            let current = effectiveSkill(skill)
+            runLibraryMutation(
+                slugs: [skill.slug],
+                message: "Deleting \(skill.name)…",
+                completion: NotchToastPayload(title: "Deleted Skill", subtitle: skill.name, symbol: "trash.fill", isWarning: true)
+            ) { [triage] in
+                let result = triage.deleteSkillFromDisk(skillId: current.id, realPath: current.realPath, appPaths: current.apps.map(\.path))
+                return ToggleSkillResult(success: result.success, error: result.error)
             }
         }
     }
 
     public func syncNow(setId: String? = nil) {
+        guard canMutateLibrary, !isFindingSkills else { return }
         let effectiveSetId = setId ?? activeSkillSet?.id
         if effectiveSetId == nil && (state.skillSets ?? []).isEmpty {
             editingSkillSet = nil
@@ -1059,133 +1371,215 @@ public final class AppModel {
             showingSkillSetSheet = true
             return
         }
-
-        guard !isSyncing else { return }
-        isSyncing = true
-        watcher?.suppressNextEvents(for: 2.2)
         Task {
             do {
-                let outcome = try await syncEngine.runSync(options: SyncRunOptions(setId: effectiveSetId))
-                isSyncing = false
-                let summary = ShelfSyncEngine.formatSyncSummary(outcome.report)
-                lastSyncSummary = summary
-                applyScan(outcome.result, state: outcome.state)
-                recordActivity(
-                    MenuActivityItem(
-                        kind: .sync,
-                        title: effectiveSetId != nil ? "Skill Set Synced" : "Skill Sets Synced",
-                        subtitle: summary
-                    )
-                )
-                onToast?(
-                    NotchToastPayload(
-                        title: effectiveSetId != nil ? "Skill Set Synced" : "Vault Synced",
-                        subtitle: summary,
-                        symbol: "checkmark.seal.fill"
-                    )
-                )
+                guard let report = try await performSync(options: SyncRunOptions(setId: effectiveSetId), showProgress: true) else { return }
+                let summary = ShelfSyncEngine.formatSyncSummary(report)
+                recordActivity(MenuActivityItem(
+                    kind: .sync,
+                    title: effectiveSetId != nil ? "Skill Set Synced" : "Skill Sets Synced",
+                    subtitle: summary
+                ))
+                onToast?(NotchToastPayload(
+                    title: effectiveSetId != nil ? "Skill Set Synced" : "Vault Synced",
+                    subtitle: summary,
+                    symbol: "checkmark.seal.fill"
+                ))
             } catch {
-                isSyncing = false
                 statusBanner = error.localizedDescription
+                onToast?(NotchToastPayload(title: "Sync Failed", subtitle: error.localizedDescription, symbol: "exclamationmark.triangle.fill", isWarning: true))
+                await refreshScan(reason: .mutation)
             }
         }
     }
 
+    private func performSync(options: SyncRunOptions, showProgress: Bool) async throws -> SyncReport? {
+        guard canMutateLibrary else { return nil }
+        isSyncing = true
+        let progressID = UUID()
+        syncProgressID = progressID
+        if showProgress { showSyncPhase(.scanningSources) }
+        defer {
+            isSyncing = false
+            syncProgressID = nil
+            syncProgress = nil
+            startVersionWorkIfNeeded()
+            if let reason = pendingScanReason {
+                Task { await refreshScan(reason: reason) }
+            }
+        }
+
+        await scanTask?.value
+        await pauseVersionWorkForLibraryWrite()
+        watcher?.suppressNextEvents(for: 2.2)
+        let revision = stateRevision
+        let outcome = try await syncEngine.runSync(options: options) { [weak self] phase in
+            guard showProgress else { return }
+            Task { @MainActor [weak self] in
+                guard let self, syncProgressID == progressID else { return }
+                showSyncPhase(phase)
+            }
+        }
+        syncProgressID = nil
+        if showProgress { showSyncPhase(.refreshingLibrary) }
+        await publishCatalog(outcome.result, stateRevision: revision, libraryRevision: libraryRevision)
+        didCompleteFirstScan = true
+        watcher?.watch(paths: outcome.result.watchedFolders, home: store.userHome)
+        scheduleVersionSummaries(fingerprints: outcome.fingerprintsByRealPath, ensureBaselines: true)
+        lastSyncSummary = ShelfSyncEngine.formatSyncSummary(outcome.report)
+        return outcome.report
+    }
+
+    private func showSyncPhase(_ phase: ShelfSyncPhase) {
+        guard syncProgress != phase.label else { return }
+        syncProgress = phase.label
+        onToast?(NotchToastPayload(
+            title: "Syncing Skill Sets…",
+            subtitle: phase.label,
+            symbol: "arrow.triangle.2.circlepath",
+            isLoading: true
+        ))
+    }
+
     public func promoteToGlobal(_ skill: Skill) {
-        watcher?.suppressNextEvents(for: 2.0)
-        let otherVariants = variants(for: skill).filter { $0.id != skill.id }
-        let dupPaths = otherVariants.flatMap { v in [v.realPath] + v.apps.map(\.path) }
-        let res = triage.consolidateToShared(slug: skill.slug, sourcePath: skill.realPath, duplicatePaths: dupPaths)
-        if !res.success {
-            statusBanner = res.error
-            return
-        }
-        promotedRepoSlugs.insert(skill.slug.lowercased())
-        Task {
-            await refreshScan(reason: .mutation)
-            onToast?(NotchToastPayload(title: "Promoted to Global", subtitle: "~/.agents/skills/\(skill.slug)", symbol: "globe"))
+        let others = variants(for: skill).filter { $0.id != skill.id }
+        let paths = others.flatMap { [$0.realPath] + $0.apps.map(\.path) }
+        runTriageMutation(
+            slug: skill.slug,
+            message: "Promoting \(skill.name)…",
+            completion: NotchToastPayload(title: "Promoted to Global", subtitle: "~/.agents/skills/\(skill.slug)", symbol: "globe"),
+            onSuccess: { self.promotedRepoSlugs.insert(skill.slug.lowercased()) }
+        ) { [triage] in
+            triage.consolidateToShared(slug: skill.slug, sourcePath: skill.realPath, duplicatePaths: paths)
         }
     }
 
+    @discardableResult
+    private func runTriageMutation(
+        slug: String,
+        message: String,
+        completion: NotchToastPayload? = nil,
+        onSuccess: (() -> Void)? = nil,
+        work: @escaping @Sendable () -> TriageActionResult
+    ) -> Bool {
+        runLibraryMutation(slugs: [slug], message: message, completion: completion, onSuccess: onSuccess) {
+            let result = work()
+            return ToggleSkillResult(success: result.success, error: result.error)
+        }
+    }
+
+    @discardableResult
     public func repairIssue(_ issue: SkillIssue) -> Bool {
-        guard let brokenLoc = issue.locations.first(where: { $0.kind == "broken" }) ?? issue.locations.first else {
-            return false
-        }
-        watcher?.suppressNextEvents(for: 1.8)
-        let res = triage.repairBrokenSymlink(brokenPath: brokenLoc.path)
-        if !res.success {
-            statusBanner = res.error
-            return false
-        }
-        Task { await refreshScan(reason: .mutation) }
-        return true
+        guard let location = issue.locations.first(where: { $0.kind == "broken" }) ?? issue.locations.first else { return false }
+        return runTriageMutation(
+            slug: issue.slug,
+            message: "Repairing \(issue.name)…",
+            completion: NotchToastPayload(title: "Repaired Shortcut", subtitle: issue.name, symbol: "checkmark.circle.fill")
+        ) { [triage] in triage.repairBrokenSymlink(brokenPath: location.path) }
     }
 
+    @discardableResult
     public func removeBrokenIssue(_ issue: SkillIssue) -> Bool {
-        guard let brokenLoc = issue.locations.first(where: { $0.kind == "broken" }) else { return false }
-        watcher?.suppressNextEvents(for: 1.8)
-        let res = triage.removeBrokenSkill(targetPath: brokenLoc.path)
-        if !res.success {
-            statusBanner = res.error
-            return false
+        let broken = issue.locations.filter { $0.kind == "broken" }
+        let targets = broken.isEmpty ? Array(issue.locations.prefix(1)) : broken
+        guard !targets.isEmpty else { return false }
+        return runTriageMutation(
+            slug: issue.slug,
+            message: "Removing broken shortcuts…",
+            completion: NotchToastPayload(title: "Removed Broken Link", subtitle: issue.name, symbol: "trash.fill")
+        ) { [triage] in
+            var removedAny = false
+            var lastError: String?
+            for target in targets {
+                let result = triage.removeBrokenSkill(targetPath: target.path)
+                removedAny = removedAny || result.success
+                if !result.success { lastError = result.error ?? "Could not remove a broken shortcut." }
+            }
+            return TriageActionResult(success: removedAny, error: lastError)
         }
-        Task { await refreshScan(reason: .mutation) }
-        return true
     }
 
+    @discardableResult
     public func consolidateIssue(_ issue: SkillIssue, preferredSourcePath: String? = nil) -> Bool {
-        let allPaths = issue.locations.map(\.path)
-        let winnerPath = preferredSourcePath
-            ?? issue.locations.first(where: { $0.app == "shared" })?.path
-            ?? allPaths.first
-            ?? ""
-        guard !winnerPath.isEmpty else { return false }
-        let duplicates = allPaths.filter { $0 != winnerPath }
-        watcher?.suppressNextEvents(for: 2.0)
-        let res = triage.consolidateToShared(slug: issue.slug, sourcePath: winnerPath, duplicatePaths: duplicates)
-        if !res.success {
-            statusBanner = res.error
-            return false
+        let paths = issue.locations.map(\.path)
+        guard let winner = preferredSourcePath ?? issue.locations.first(where: { $0.app == "shared" })?.path ?? paths.first, !winner.isEmpty else { return false }
+        return runTriageMutation(slug: issue.slug, message: "Consolidating \(issue.name)…") { [triage] in
+            triage.consolidateToShared(slug: issue.slug, sourcePath: winner, duplicatePaths: paths.filter { $0 != winner })
         }
-        Task { await refreshScan(reason: .mutation) }
-        return true
     }
 
-    public func linkDuplicateIssue(_ issue: SkillIssue) -> Bool {
-        let allPaths = issue.locations.map(\.path)
-        guard let first = allPaths.first else { return false }
-        watcher?.suppressNextEvents(for: 2.0)
-        let res = triage.linkToShared(slug: issue.slug, localPath: first, duplicatePaths: Array(allPaths.dropFirst()))
-        if !res.success {
-            statusBanner = res.error
-            return false
+    public func consolidateDiff(_ context: DiffInspectorContext, keeping path: String) {
+        let duplicates = context.allDuplicatePaths.filter { $0 != path }
+        let slug = context.slug
+        runTriageMutation(slug: slug, message: "Consolidating \(context.skillName)…", onSuccess: {
+            if self.activeDiffContext?.id == context.id { self.activeDiffContext = nil }
+        }) { [triage] in
+            triage.consolidateToShared(slug: slug, sourcePath: path, duplicatePaths: duplicates)
         }
-        Task { await refreshScan(reason: .mutation) }
-        return true
+    }
+
+    @discardableResult
+    public func linkDuplicateIssue(_ issue: SkillIssue) -> Bool {
+        let paths = issue.locations.map(\.path)
+        guard let first = paths.first else { return false }
+        return runTriageMutation(slug: issue.slug, message: "Linking copies of \(issue.name)…") { [triage] in
+            triage.linkToShared(slug: issue.slug, localPath: first, duplicatePaths: Array(paths.dropFirst()))
+        }
     }
 
     public func dismissIssue(_ issue: SkillIssue) {
-        triage.dismissIssue(issueId: issue.id)
-        state = store.loadState()
-        issues = triage.detectIssues(in: scanResult, state: state)
-        ensureValidSelection()
-        onStatusBadgeChanged?(uniqueSkillCount, issues.count)
+        updateDismissedIssues(dismissing: issue.id)
     }
 
     public func resetDismissedIssues() {
-        triage.resetDismissedIssues()
-        state = store.loadState()
-        issues = triage.detectIssues(in: scanResult, state: state)
-        ensureValidSelection()
-        onStatusBadgeChanged?(uniqueSkillCount, issues.count)
+        updateDismissedIssues(dismissing: nil)
     }
 
-    public func showDiff(for issue: SkillIssue) {
-        guard issue.locations.count >= 2 else { return }
+    private func updateDismissedIssues(dismissing issueId: String?) {
+        performStateEdit({ [triage] in
+            try triage.updateDismissedIssues(dismissing: issueId)
+        }, onSuccess: { updated in
+            self.state = updated
+            self.issues = self.triage.detectIssues(in: self.scanResult, state: updated)
+            self.ensureValidSelection()
+            self.onStatusBadgeChanged?(self.uniqueSkillCount, self.issues.count)
+        })
+    }
+
+    private var isWritingLibrarySettings = false
+
+    private func performStateEdit<Value: Sendable>(
+        _ work: @escaping @Sendable () throws -> Value,
+        onSuccess: @escaping (Value) -> Void,
+        onFailure: ((String) -> Void)? = nil,
+        onFinish: (() -> Void)? = nil
+    ) {
+        guard canMutateLibrary else { return }
+        isWritingLibrarySettings = true
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { Result(catching: work) }.value
+            isWritingLibrarySettings = false
+            switch result {
+            case .success(let value):
+                statusBanner = nil
+                onSuccess(value)
+            case .failure(let error):
+                let message = error.localizedDescription
+                statusBanner = message
+                onFailure?(message)
+                onToast?(NotchToastPayload(title: "Could Not Save Changes", subtitle: message, symbol: "exclamationmark.triangle.fill", isWarning: true))
+            }
+            onFinish?()
+            startVersionWorkIfNeeded()
+        }
+    }
+
+    @discardableResult
+    public func showDiff(for issue: SkillIssue) -> Task<Void, Never>? {
+        guard issue.locations.count >= 2 else { return nil }
         let locA = issue.locations[0]
         let locB = issue.locations[1]
-        let diff = triage.computeDiff(fileA: locA.path, fileB: locB.path)
-        activeDiffContext = DiffInspectorContext(
+        return loadDiff(DiffInspectorContext(
             skillName: issue.name,
             slug: issue.slug,
             appKeyA: locA.app,
@@ -1194,17 +1588,15 @@ public final class AppModel {
             appKeyB: locB.app,
             appLabelB: locB.appLabel,
             pathB: locB.path,
-            allDuplicatePaths: issue.locations.map(\.path),
-            diff: diff
-        )
+            allDuplicatePaths: issue.locations.map(\.path)
+        ))
     }
 
     public func showDiffBetweenVariants(_ a: Skill, _ b: Skill) {
         let pathA = PathUtils.toTilde(a.realPath, home: store.userHome)
         let pathB = PathUtils.toTilde(b.realPath, home: store.userHome)
-        let diff = triage.computeDiff(fileA: pathA, fileB: pathB)
         let allPaths = variants(for: a).map { PathUtils.toTilde($0.realPath, home: store.userHome) }
-        activeDiffContext = DiffInspectorContext(
+        loadDiff(DiffInspectorContext(
             skillName: a.name,
             slug: a.slug,
             appKeyA: a.store.appKey ?? a.store.key,
@@ -1213,32 +1605,55 @@ public final class AppModel {
             appKeyB: b.store.appKey ?? b.store.key,
             appLabelB: b.store.label,
             pathB: pathB,
-            allDuplicatePaths: allPaths,
-            diff: diff
-        )
+            allDuplicatePaths: allPaths
+        ))
     }
 
+    @discardableResult
+    private func loadDiff(_ context: DiffInspectorContext) -> Task<Void, Never> {
+        activeDiffContext = context
+        let triage = self.triage
+        let (id, pathA, pathB) = (context.id, context.pathA, context.pathB)
+        return Task {
+            let (diff, rows) = await Task.detached(priority: .userInitiated) {
+                let diff = triage.computeDiff(fileA: pathA, fileB: pathB)
+                return (diff, ShelfHierarchyAnalyzer.buildSideBySideRows(from: diff.lines))
+            }.value
+            guard var current = activeDiffContext, current.id == id else { return }
+            current.diff = diff
+            current.splitRows = rows
+            activeDiffContext = current
+        }
+    }
+
+    private var pendingNotificationsEnabled: Bool?
+    private var pendingAutoSyncWatcher: Bool?
+
     public var notificationsEnabled: Bool {
-        state.syncSettings?.notificationsEnabled ?? true
+        pendingNotificationsEnabled ?? state.syncSettings?.notificationsEnabled ?? true
+    }
+
+    public var autoSyncWatcherEnabled: Bool {
+        pendingAutoSyncWatcher ?? state.syncSettings?.autoSyncWatcher ?? false
     }
 
     public func setNotificationsEnabled(_ enabled: Bool) {
-        _ = try? syncEngine.updateSyncSettings(notificationsEnabled: enabled)
-        state = store.loadState()
+        guard canMutateLibrary else { return }
+        pendingNotificationsEnabled = enabled
+        performStateEdit({ [syncEngine, store] in
+            _ = try syncEngine.updateSyncSettings(notificationsEnabled: enabled)
+            return store.loadState()
+        }, onSuccess: { self.state = $0 }, onFinish: { self.pendingNotificationsEnabled = nil })
     }
 
     public var menuQuickLookSkill: Skill? {
         guard let qid = menuQuickLookSkillId else { return nil }
-        if let exact = scanResult.skills.first(where: { $0.id == qid }) {
-            return exact
-        }
-        return deduplicatedSkillsBySlug.first(where: { $0.skill.id == qid })?.skill
+        return scanCaches.skillsById[qid]
     }
 
     public func openMenuQuickLook(forSlug slug: String) {
         let lower = slug.lowercased()
-        if let match = deduplicatedSkillsBySlug.first(where: { $0.skill.slug.lowercased() == lower })?.skill
-            ?? scanResult.skills.first(where: { $0.slug.lowercased() == lower }) {
+        if let match = scanCaches.variantsBySlug[lower]?.first {
             menuSearchText = ""
             if let idx = menuFilteredSkills.firstIndex(where: { $0.id == match.id }) {
                 menuSelectedIndex = idx
@@ -1248,21 +1663,40 @@ public final class AppModel {
     }
 
     public func setAutoSyncWatcher(_ enabled: Bool) {
-        _ = try? syncEngine.updateSyncSettings(autoSyncWatcher: enabled)
-        state = store.loadState()
+        guard canMutateLibrary else { return }
+        pendingAutoSyncWatcher = enabled
+        performStateEdit({ [syncEngine, store] in
+            _ = try syncEngine.updateSyncSettings(autoSyncWatcher: enabled)
+            return store.loadState()
+        }, onSuccess: { self.state = $0 }, onFinish: { self.pendingAutoSyncWatcher = nil })
     }
 
+    public private(set) var isChangingLaunchAtLogin = false
+
     public func setLaunchAtLogin(_ enabled: Bool) {
-        do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
+        guard !isChangingLaunchAtLogin else { return }
+        isChangingLaunchAtLogin = true
+        launchAtLogin = enabled
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                var problem: String?
+                do {
+                    if enabled {
+                        try SMAppService.mainApp.register()
+                    } else {
+                        try SMAppService.mainApp.unregister()
+                    }
+                } catch {
+                    problem = error.localizedDescription
+                }
+                return (SMAppService.mainApp.status == .enabled, problem)
+            }.value
+            launchAtLogin = outcome.0
+            isChangingLaunchAtLogin = false
+            if let problem = outcome.1 {
+                statusBanner = problem
+                onToast?(NotchToastPayload(title: "Could Not Change Launch at Login", subtitle: problem, symbol: "exclamationmark.triangle.fill", isWarning: true))
             }
-            launchAtLogin = (SMAppService.mainApp.status == .enabled)
-        } catch {
-            statusBanner = "Launch at Login requires running from SkillShelf.app."
-            launchAtLogin = (SMAppService.mainApp.status == .enabled)
         }
     }
 
@@ -1272,10 +1706,12 @@ public final class AppModel {
         description: String,
         skillSlugs: [String],
         targetHarnesses: [String],
-        mode: SyncReconcileMode
+        mode: SyncReconcileMode,
+        onSuccess: (() -> Void)? = nil,
+        onFailure: ((String) -> Void)? = nil
     ) {
-        do {
-            let saved = try syncEngine.upsertSkillSet(
+        performStateEdit({ [syncEngine] in
+            try syncEngine.upsertSkillSet(
                 id: id,
                 name: name,
                 description: description,
@@ -1283,22 +1719,27 @@ public final class AppModel {
                 targetHarnesses: targetHarnesses,
                 mode: mode
             )
-            state = saved.state
-            isSelectingSkills = false
-            selectedSkillSlugs.removeAll()
-            sidebarSelection = .set(saved.set.id)
-            syncNow(setId: saved.set.id)
-        } catch {
-            statusBanner = error.localizedDescription
-        }
+        }, onSuccess: { saved in
+            self.state = saved.state
+            self.isSelectingSkills = false
+            self.selectedSkillSlugs.removeAll()
+            self.sidebarSelection = .set(saved.set.id)
+            onSuccess?()
+            self.syncNow(setId: saved.set.id)
+        }, onFailure: onFailure)
     }
 
-    public func deleteSkillSet(_ set: SkillSet) {
-        _ = try? syncEngine.deleteSkillSet(idOrName: set.id)
-        state = store.loadState()
-        if case .set(let selectedId) = sidebarSelection, selectedId == set.id {
-            sidebarSelection = .all
-        }
+    public func deleteSkillSet(_ set: SkillSet, onSuccess: (() -> Void)? = nil, onFailure: ((String) -> Void)? = nil) {
+        performStateEdit({ [syncEngine, store] in
+            _ = try syncEngine.deleteSkillSet(idOrName: set.id)
+            return store.loadState()
+        }, onSuccess: { updated in
+            self.state = updated
+            if case .set(let selectedId) = self.sidebarSelection, selectedId == set.id {
+                self.sidebarSelection = .all
+            }
+            onSuccess?()
+        }, onFailure: onFailure)
     }
 
     public func addOrUpdateHarness(
@@ -1306,54 +1747,73 @@ public final class AppModel {
         label: String,
         globalPath: String,
         deliveryKind: HarnessDeliveryKind,
-        createFolder: Bool
+        createFolder: Bool,
+        onSuccess: (() -> Void)? = nil,
+        onFailure: ((String) -> Void)? = nil
     ) {
-        do {
-            watcher?.suppressNextEvents(for: 1.6)
-            let saved = try store.upsertCustomHarness(
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        runCatalogEdit("Adding \(label)…", onSuccess: {
+            self.sidebarSelection = .app(cleanKey.isEmpty ? "custom-harness" : cleanKey)
+            onSuccess?()
+        }, onFailure: onFailure) { [store] in
+            _ = try store.upsertCustomHarness(
                 key: key,
                 label: label,
                 globalPath: globalPath,
                 deliveryKind: deliveryKind,
                 createFolder: createFolder
             )
-            Task {
-                await refreshScan(reason: .mutation)
-                sidebarSelection = .app(saved.key)
-            }
-        } catch {
-            statusBanner = error.localizedDescription
         }
     }
 
     public func removeCustomHarness(key: String) {
-        try? store.removeCustomHarness(key: key)
-        Task { await refreshScan(reason: .mutation) }
+        runCatalogEdit("Removing harness…", onSuccess: {
+            if case .app(let selectedKey, _) = self.sidebarSelection, selectedKey == key {
+                self.sidebarSelection = .all
+            }
+        }) { [store] in
+            try store.removeCustomHarness(key: key)
+        }
     }
 
-    public func addWatchFolder(_ folder: String) {
-        try? store.addWatchFolder(folder)
-        Task { await refreshScan(reason: .mutation) }
+    public func addWatchFolder(_ folder: String, onSuccess: (() -> Void)? = nil, onFailure: ((String) -> Void)? = nil) {
+        runCatalogEdit("Scanning folder…", onSuccess: onSuccess, onFailure: onFailure) { [store] in
+            try store.addWatchFolder(folder)
+        }
     }
 
-    public func removeWatchFolder(_ folder: String) {
-        try? store.removeWatchFolder(folder)
-        Task { await refreshScan(reason: .mutation) }
+    public func removeWatchFolder(_ folder: String, onFailure: ((String) -> Void)? = nil) {
+        runCatalogEdit("Removing watched folder…", onFailure: onFailure) { [store] in
+            try store.removeWatchFolder(folder)
+        }
+    }
+
+    private func runCatalogEdit(
+        _ message: String,
+        onSuccess: (() -> Void)? = nil,
+        onFailure: ((String) -> Void)? = nil,
+        work: @escaping @Sendable () throws -> Void
+    ) {
+        runLibraryMutation(slugs: [], message: message, onSuccess: onSuccess, onFailure: onFailure) {
+            do {
+                try work()
+                return ToggleSkillResult(success: true)
+            } catch {
+                return ToggleSkillResult(success: false, error: error.localizedDescription)
+            }
+        }
     }
 
     public func saveExportZipViaDialog(sourceZipTildePath: String, suggestedFilename: String) {
-        let resolved = PathUtils.expandTilde(sourceZipTildePath, home: store.userHome)
-        guard FileManager.default.fileExists(atPath: resolved) else {
-            statusBanner = "Run Sync first to generate \(suggestedFilename)."
-            return
-        }
-        let savePanel = NSSavePanel()
-        savePanel.nameFieldStringValue = suggestedFilename
-        savePanel.canCreateDirectories = true
-        if savePanel.runModal() == .OK, let destURL = savePanel.url {
-            try? FileManager.default.removeItem(at: destURL)
-            try? FileManager.default.copyItem(at: URL(fileURLWithPath: resolved), to: destURL)
-            onToast?(NotchToastPayload(title: "Saved Export Archive", subtitle: destURL.lastPathComponent, symbol: "arrow.down.circle.fill"))
+        guard let destination = chooseExportDestination(named: suggestedFilename) else { return }
+        let source = PathUtils.expandTilde(sourceZipTildePath, home: store.userHome)
+        performExport("Saving ZIP…", destination: destination, successTitle: "Saved Export Archive") { _, _ in
+            guard FileManager.default.fileExists(atPath: source) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "Run Sync first to generate \(suggestedFilename)."
+                ])
+            }
+            return source
         }
     }
 
@@ -1368,113 +1828,433 @@ public final class AppModel {
     }
 
     public func requestTogglePackApp(_ pack: ShelfPack, appKey: String) {
-        let enabled = !isPackEnabled(pack, in: appKey)
-        watcher?.suppressNextEvents(for: 2.0)
-        for skill in pack.skills {
-            _ = store.toggleSkillApp(skillId: skill.id, app: appKey, enabled: enabled, scanResult: scanResult)
-        }
-        Task {
-            await refreshScan(reason: .mutation)
-            onToast?(
-                NotchToastPayload(
-                    title: pack.label,
-                    subtitle: "\(enabled ? "Enabled" : "Disabled") in \(HarnessCatalog.appLabel(for: appKey))",
-                    symbol: enabled ? "checkmark.circle.fill" : "minus.circle.fill"
-                )
-            )
-        }
+        toggleSkillLocations(
+            pack.skills,
+            apps: [appKey],
+            label: pack.label,
+            destination: HarnessCatalog.appLabel(for: appKey),
+            enabled: !isPackEnabled(pack, in: appKey)
+        )
     }
 
-    public func prepareSkillZipURL(_ skill: Skill) -> URL? {
-        guard let zipPath = try? syncEngine.exportSingleSkillZip(skill: skill) else { return nil }
-        return URL(fileURLWithPath: zipPath)
+    public func revealSkillZip(_ skill: Skill) {
+        guard canMutateLibrary else { return }
+        revealingSkillZipID = skill.id
+        let engine = syncEngine
+        performExport("Preparing ZIP…") { _, scan in
+            let current = scan.skills.first { $0.id == skill.id } ?? skill
+            return try engine.exportSingleSkillZip(skill: current)
+        }
     }
 
     public func saveSetInstallerViaDialog(_ set: SkillSet) {
-        let resolvedPath: String?
-        if let existing = set.exportScript {
-            let candidate = PathUtils.expandTilde(existing, home: store.userHome)
-            resolvedPath = FileManager.default.fileExists(atPath: candidate)
-                ? candidate
-                : (try? syncEngine.exportSlugsPackInstaller(
-                    id: set.id,
-                    label: set.name,
-                    slugs: set.skillSlugs,
-                    state: state,
-                    scanResult: scanResult,
-                    bucket: "sets"
-                ))
-        } else {
-            resolvedPath = try? syncEngine.exportSlugsPackInstaller(
-                id: set.id,
-                label: set.name,
-                slugs: set.skillSlugs,
-                state: state,
-                scanResult: scanResult,
-                bucket: "sets"
+        let existing = set.exportScript.map { PathUtils.expandTilde($0, home: store.userHome) }
+        let filename = existing.map { URL(fileURLWithPath: $0).lastPathComponent }
+            ?? installerFilename(for: set.id)
+        guard let destination = chooseExportDestination(named: filename) else { return }
+        let engine = syncEngine
+        performExport("Preparing installer…", destination: destination, successTitle: "Saved Export Script") { state, scan in
+            if let existing, FileManager.default.fileExists(atPath: existing) {
+                return existing
+            }
+            return try engine.exportSlugsPackInstaller(
+                id: set.id, label: set.name, slugs: set.skillSlugs, state: state, scanResult: scan, bucket: "sets"
             )
         }
-        guard let path = resolvedPath else {
-            statusBanner = "Could not build installer script for \(set.name)."
-            return
-        }
-        saveInstallerViaDialog(URL(fileURLWithPath: path))
     }
 
     public func saveHarnessInstallerViaDialog(_ harnessKey: String) {
-        let slugs = state.cloudTargetSkills?[harnessKey]
-            ?? scanResult.skills
-                .filter { sk in sk.apps.contains { $0.app == harnessKey && $0.enabled && $0.kind != .broken } }
-                .map(\.slug)
-        guard !slugs.isEmpty,
-              let path = try? syncEngine.exportSlugsPackInstaller(
-                  id: harnessKey,
-                  label: HarnessCatalog.appLabel(for: harnessKey),
-                  slugs: slugs,
-                  state: state,
-                  scanResult: scanResult,
-                  bucket: "targets"
-              )
-        else {
-            statusBanner = "Enable or sync at least one skill in \(HarnessCatalog.appLabel(for: harnessKey)) first."
-            return
+        guard let destination = chooseExportDestination(named: installerFilename(for: harnessKey)) else { return }
+        let label = HarnessCatalog.appLabel(for: harnessKey)
+        let engine = syncEngine
+        performExport("Preparing installer…", destination: destination, successTitle: "Saved Export Script") { state, scan in
+            let slugs = state.cloudTargetSkills?[harnessKey]
+                ?? scan.skills
+                    .filter { skill in skill.apps.contains { $0.app == harnessKey && $0.enabled && $0.kind != .broken } }
+                    .map(\.slug)
+            guard !slugs.isEmpty else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "Enable or sync at least one skill in \(label) first."
+                ])
+            }
+            return try engine.exportSlugsPackInstaller(
+                id: harnessKey, label: label, slugs: slugs, state: state, scanResult: scan, bucket: "targets"
+            )
         }
-        saveInstallerViaDialog(URL(fileURLWithPath: path))
     }
 
     public func savePackInstallerViaDialog(_ pack: ShelfPack) {
-        guard let path = try? syncEngine.exportSkillsPackInstaller(
-            id: pack.id,
-            label: pack.label,
-            skills: pack.skills,
-            bucket: "packs"
-        ) else {
-            statusBanner = "Could not build installer script for \(pack.label)."
-            return
+        guard let destination = chooseExportDestination(named: installerFilename(for: pack.id)) else { return }
+        let engine = syncEngine
+        performExport("Preparing installer…", destination: destination, successTitle: "Saved Export Script") { _, scan in
+            let currentByID = Dictionary(scan.skills.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let skills = pack.skills.map { currentByID[$0.id] ?? $0 }
+            return try engine.exportSkillsPackInstaller(id: pack.id, label: pack.label, skills: skills)
         }
-        saveInstallerViaDialog(URL(fileURLWithPath: path))
     }
 
-    private func saveInstallerViaDialog(_ fileURL: URL) {
-        let savePanel = NSSavePanel()
-        savePanel.nameFieldStringValue = fileURL.lastPathComponent
-        savePanel.canCreateDirectories = true
-        if savePanel.runModal() == .OK, let destURL = savePanel.url {
-            try? FileManager.default.removeItem(at: destURL)
-            try? FileManager.default.copyItem(at: fileURL, to: destURL)
-            onToast?(
-                NotchToastPayload(
-                    title: "Saved Export Script",
-                    subtitle: destURL.lastPathComponent,
-                    symbol: "arrow.down.circle.fill"
-                )
-            )
+    private func installerFilename(for id: String) -> String {
+        "\(ShelfSyncEngine.slugifySetId(id))-installer.py"
+    }
+
+    private func chooseExportDestination(named filename: String) -> URL? {
+        guard canMutateLibrary else { return nil }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = filename
+        panel.canCreateDirectories = true
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    private func performExport(
+        _ progress: String,
+        destination: URL? = nil,
+        successTitle: String = "",
+        prepare: @escaping @Sendable (ShelfStateFile, ScanResult) throws -> String
+    ) {
+        guard canMutateLibrary else { return }
+        isPreparingExport = true
+        Task {
+            let showProgress = Task {
+                guard (try? await Task.sleep(for: .milliseconds(175))) != nil,
+                      !Task.isCancelled else { return }
+                exportProgress = progress
+            }
+            defer {
+                showProgress.cancel()
+                exportProgress = nil
+                revealingSkillZipID = nil
+                isPreparingExport = false
+                startVersionWorkIfNeeded()
+            }
+
+            do {
+                await scanTask?.value
+                let (state, scan) = (state, scanResult)
+                let source = try await Task.detached(priority: .userInitiated) {
+                    let source = URL(fileURLWithPath: try prepare(state, scan)).standardizedFileURL
+                    if let destination, destination.standardizedFileURL != source {
+                        try Self.copyExport(source, to: destination)
+                    }
+                    return source
+                }.value
+                if let destination {
+                    onToast?(NotchToastPayload(
+                        title: successTitle, subtitle: destination.lastPathComponent, symbol: "arrow.down.circle.fill"
+                    ))
+                } else {
+                    store.revealInFinder(source.path)
+                }
+            } catch {
+                statusBanner = error.localizedDescription
+                onToast?(NotchToastPayload(
+                    title: destination == nil ? "Export Failed" : "Save Failed",
+                    subtitle: error.localizedDescription, symbol: "exclamationmark.triangle.fill"
+                ))
+            }
         }
+    }
+
+    private nonisolated static func copyExport(_ source: URL, to destination: URL) throws {
+        let files = FileManager.default
+        if files.fileExists(atPath: destination.path) {
+            let temp = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+            defer { try? files.removeItem(at: temp) }
+            try files.copyItem(at: source, to: temp)
+            _ = try files.replaceItemAt(destination, withItemAt: temp, options: .usingNewMetadataOnly)
+        } else {
+            try files.copyItem(at: source, to: destination)
+        }
+    }
+
+    /// Fast O(1) lookup for card rendering (avoids disk hashing during scroll).
+    public func cachedVersionSummary(for skill: Skill) -> SkillVersionSummary? {
+        _ = versionRevision
+        return cachedVersionSummaries[skill.slug.lowercased()]
+    }
+
+    /// Pure O(1) read-only lookup for Inspector views — never blocks the Main Thread with disk I/O.
+    public func versionSummary(for skill: Skill) -> SkillVersionSummary {
+        _ = versionRevision
+        if let cached = cachedVersionSummaries[skill.slug.lowercased()] {
+            return cached
+        }
+        return SkillVersionSummary(
+            slug: skill.slug,
+            state: .clean,
+            currentVersion: nil,
+            latestVersion: nil,
+            declaredVersion: skill.declaredVersion,
+            workingHash: "",
+            history: [],
+            provenance: SkillProvenance(kind: .local)
+        )
+    }
+
+    private func scheduleVersionSummaries(
+        fingerprints: [String: DirectoryFingerprint]? = nil,
+        ensureBaselines: Bool = false,
+        changedSlugs: Set<String> = []
+    ) {
+        if let fingerprints {
+            versionFingerprints = fingerprints
+            generationOfVersionCatalog += 1
+            needsFullVersionRefresh = true
+        }
+        needsVersionBaselines = needsVersionBaselines || ensureBaselines
+        changedVersionSlugs.formUnion(changedSlugs)
+        startVersionWorkIfNeeded()
+    }
+
+    private var canProcessVersionSummaries: Bool { canMutateLibrary && !isCheckingSkillsShUpdates }
+
+    public var canEditSkillVersions: Bool { canMutateLibrary && !isCheckingSkillsShUpdates }
+
+    private func pauseVersionWorkForLibraryWrite() async {
+        versionWorker?.cancel()
+        await versionTask?.value
+    }
+
+    private func startVersionWorkIfNeeded() {
+        guard versionTask == nil, canProcessVersionSummaries,
+              needsFullVersionRefresh || !changedVersionSlugs.isEmpty else { return }
+        versionTask = Task {
+            while canProcessVersionSummaries && (needsFullVersionRefresh || !changedVersionSlugs.isEmpty) {
+                let full = needsFullVersionRefresh
+                let baseline = needsVersionBaselines
+                let generation = generationOfVersionCatalog
+                let skills = full ? scanResult.skills : scanResult.skills.filter { changedVersionSlugs.contains($0.slug.lowercased()) }
+                let fingerprints = versionFingerprints
+                needsFullVersionRefresh = false
+                needsVersionBaselines = false
+                changedVersionSlugs.removeAll()
+
+                let worker = Task.detached(priority: .utility) { [versionStore] () -> [String: SkillVersionSummary]? in
+                    if baseline { versionStore.ensureBaselines(for: skills) }
+                    guard !Task.isCancelled else { return nil }
+                    let summaries = versionStore.allStatuses(for: skills, fingerprintsByRealPath: fingerprints)
+                    return Task.isCancelled ? nil : summaries
+                }
+                versionWorker = worker
+                let summaries = await worker.value
+                versionWorker = nil
+                guard let summaries else {
+                    needsFullVersionRefresh = true
+                    needsVersionBaselines = needsVersionBaselines || baseline
+                    continue
+                }
+                if generation == generationOfVersionCatalog {
+                    if full {
+                        cachedVersionSummaries = summaries
+                    } else {
+                        cachedVersionSummaries.merge(summaries) { _, updated in updated }
+                    }
+                    versionRevision += 1
+                }
+            }
+            versionTask = nil
+            if !hasCheckedSkillsShOnStartup && canProcessVersionSummaries {
+                hasCheckedSkillsShOnStartup = true
+                await checkSkillsShUpdates(silent: true)
+            }
+        }
+    }
+
+    @discardableResult
+    public func publishSkillVersion(_ skill: Skill, note: String?) async -> SkillVersionRecord? {
+        await runLocalVersionAction(skill, verb: "Publish", progress: "Publishing…", success: "Published", symbol: "checkmark.seal.fill") { [versionStore] in
+            try versionStore.publish(slug: skill.slug, skillDir: skill.realPath, note: note)
+        }
+    }
+
+    @discardableResult
+    public func restoreSkillVersion(_ skill: Skill, versionLabel: String) async -> SkillVersionRecord? {
+        await runLocalVersionAction(skill, verb: "Restore", progress: "Restoring…", success: "Restored", symbol: "clock.arrow.circlepath") { [versionStore] in
+            try versionStore.restore(slug: skill.slug, versionQuery: versionLabel, skillDir: skill.realPath)
+        }
+    }
+
+    public func forkSkillsShSkill(_ skill: Skill, note: String? = nil) async {
+        await runLocalVersionAction(skill, verb: "Fork", progress: "Creating fork…", success: "Forked as", symbol: "tuningfork") { [versionStore] in
+            try versionStore.forkFromSkillsSh(slug: skill.slug, skillDir: skill.realPath, note: note)
+        }
+    }
+
+    @discardableResult
+    private func runLocalVersionAction(
+        _ skill: Skill,
+        verb: String,
+        progress: String,
+        success: String,
+        symbol: String,
+        work: @escaping @Sendable () throws -> SkillVersionRecord
+    ) async -> SkillVersionRecord? {
+        guard canEditSkillVersions else { return nil }
+        versionOperationSlug = skill.slug
+        versionOperationTitle = progress
+        defer {
+            versionOperationSlug = nil
+            versionOperationTitle = nil
+            startVersionWorkIfNeeded()
+        }
+        await pauseVersionWorkForLibraryWrite()
+        watcher?.suppressNextEvents(for: 2.0)
+        do {
+            let (record, summary) = try await Task.detached(priority: .userInitiated) { [versionStore] in
+                let record = try work()
+                return (record, versionStore.status(for: skill.slug, skillDir: skill.realPath))
+            }.value
+            cachedVersionSummaries[skill.slug.lowercased()] = summary
+            versionRevision += 1
+            statusBanner = nil
+            await refreshScan(reason: .mutation)
+            onToast?(NotchToastPayload(title: "\(success) \(record.label)", subtitle: skill.name, symbol: symbol))
+            return record
+        } catch {
+            statusBanner = error.localizedDescription
+            onToast?(NotchToastPayload(
+                title: "Could Not \(verb)",
+                subtitle: error.localizedDescription,
+                symbol: "exclamationmark.triangle.fill",
+                isWarning: true
+            ))
+            return nil
+        }
+    }
+
+    public func checkSkillsShUpdates(for slug: String? = nil, silent: Bool = false) async {
+        guard canProcessVersionSummaries else { return }
+        isCheckingSkillsShUpdates = true
+        defer {
+            isCheckingSkillsShUpdates = false
+            startVersionWorkIfNeeded()
+        }
+        if !silent {
+            onToast?(NotchToastPayload(
+                title: "Checking for Updates…",
+                subtitle: slug.map { "Checking \($0) on skills.sh" } ?? "Checking skills.sh repos",
+                symbol: "arrow.triangle.2.circlepath",
+                isLoading: true
+            ))
+        }
+        await versionTask?.value
+        let report = await skillsShClient.checkForUpdatesReport(slugs: slug.map { [$0] })
+        let results = report.results
+        if report.persistenceError == nil, !results.isEmpty {
+            scheduleVersionSummaries(changedSlugs: Set(results.map { $0.slug.lowercased() }))
+        }
+
+        guard !silent else { return }
+        let updateCount = results.filter(\.updateAvailable).count
+        let title: String
+        let subtitle: String
+        if let error = report.persistenceError {
+            title = "Could Not Save Update Results"
+            subtitle = error
+        } else if report.failedSkillCount > 0 {
+            title = results.isEmpty ? "Update Check Failed" : "\(updateCount) Updates Available"
+            subtitle = "\(results.count) checked · \(report.failedSkillCount) failed · Try again"
+        } else if results.isEmpty {
+            title = "No skills.sh Skills to Check"
+            subtitle = "Add a managed skill to check for updates."
+        } else {
+            title = updateCount > 0 ? "\(updateCount) Update\(updateCount == 1 ? "" : "s") Available" : "All Up to Date"
+            subtitle = "Checked \(results.count) skills.sh skill\(results.count == 1 ? "" : "s")"
+        }
+        let failed = report.failedSkillCount > 0 || report.persistenceError != nil
+        onToast?(NotchToastPayload(
+            title: title,
+            subtitle: subtitle,
+            symbol: failed ? "exclamationmark.triangle.fill" : (updateCount > 0 ? "arrow.down.circle.fill" : "checkmark.circle.fill"),
+            isWarning: failed
+        ))
+    }
+
+    public func updateSkillsShSkill(_ skill: Skill) async {
+        await replaceSkillFromUpstream(skill, reverting: false)
+    }
+
+    public func revertSkillsShSkill(_ skill: Skill) async {
+        await replaceSkillFromUpstream(skill, reverting: true)
+    }
+
+    private func replaceSkillFromUpstream(_ skill: Skill, reverting: Bool) async {
+        guard canEditSkillVersions else { return }
+        isUpdatingSkillsShSlug = skill.slug
+        defer {
+            isUpdatingSkillsShSlug = nil
+            startVersionWorkIfNeeded()
+        }
+        let operationTitle = "\(reverting ? "Reverting" : "Updating") \(skill.name)…"
+        onToast?(NotchToastPayload(
+            title: operationTitle,
+            subtitle: reverting ? "Restoring clean skills.sh copy" : "Pulling latest from skills.sh",
+            symbol: "arrow.down.circle.fill",
+            isLoading: true
+        ))
+        await pauseVersionWorkForLibraryWrite()
+        watcher?.suppressNextEvents(for: 2.0)
+        do {
+            let summary = try await (reverting
+                ? skillsShClient.revertToUpstream(slug: skill.slug, skillDir: skill.realPath)
+                : skillsShClient.updateSkill(slug: skill.slug, skillDir: skill.realPath))
+            cachedVersionSummaries[skill.slug.lowercased()] = summary
+            versionRevision += 1
+            onToast?(NotchToastPayload(title: operationTitle, subtitle: "Refreshing Library…", symbol: "arrow.down.circle.fill", isLoading: true))
+            await refreshScan(reason: .mutation)
+            onToast?(NotchToastPayload(
+                title: "\(reverting ? "Reverted" : "Updated") \(skill.name)",
+                subtitle: summary.statusBadgeText,
+                symbol: "checkmark.circle.fill"
+            ))
+        } catch {
+            onToast?(NotchToastPayload(
+                title: reverting ? "Revert Failed" : "Update Failed",
+                subtitle: error.localizedDescription,
+                symbol: "exclamationmark.triangle.fill",
+                isWarning: true
+            ))
+        }
+    }
+
+    struct UpstreamHistoryKey: Hashable {
+        let slug: String
+        let sourceRef: String?
+        let skillPath: String?
+    }
+
+    private var upstreamHistoryCache: [UpstreamHistoryKey: (commits: [UpstreamCommitEntry], fetchedAt: ContinuousClock.Instant)] = [:]
+
+    func upstreamHistoryKey(for skill: Skill, provenance: SkillProvenance) -> UpstreamHistoryKey {
+        UpstreamHistoryKey(slug: skill.slug.lowercased(), sourceRef: provenance.sourceRef, skillPath: provenance.skillPath)
+    }
+
+    func cachedUpstreamHistory(for key: UpstreamHistoryKey) -> [UpstreamCommitEntry]? {
+        upstreamHistoryCache[key]?.commits
+    }
+
+    func fetchSkillsShUpstreamHistory(for skill: Skill, key: UpstreamHistoryKey, force: Bool) async throws {
+        if !force, let cached = upstreamHistoryCache[key],
+           ContinuousClock.now - cached.fetchedAt < .seconds(120) { return }
+
+        let commits = try await skillsShClient.fetchUpstreamHistory(for: skill.slug, limit: 8)
+        try Task.checkCancellation()
+        upstreamHistoryCache[key] = (commits, .now)
+    }
+
+    public func fetchSkillsShUpstreamDiff(for skill: Skill) async throws -> SkillDiffResult {
+        try await skillsShClient.fetchUpstreamDiff(for: skill.slug, skillDir: skill.realPath)
     }
 
     public func openSkillemetryEvaluation(for skill: Skill) {
         let encoded = skill.slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? skill.slug
-        if let url = URL(string: "http://localhost:7545/?importSkill=\(encoded)") {
+        let summary = versionSummary(for: skill)
+        let versionQuery: String
+        if let cur = summary.currentVersion, !summary.hasUnpublishedChanges {
+            versionQuery = "&version=\(cur.label)"
+        } else {
+            versionQuery = ""
+        }
+        if let url = URL(string: "http://localhost:7545/?importSkill=\(encoded)\(versionQuery)") {
             NSWorkspace.shared.open(url)
         }
     }

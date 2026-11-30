@@ -19,7 +19,7 @@ struct SkillSetModalSheet: View {
     @State private var mode: SyncReconcileMode = .additive
     @State private var selectedHarnesses: Set<String> = ["claude", "grok", "grok-bot", "claude-duet", "muse", "dot"]
     @State private var selectedSlugs: Set<String> = []
-    @State private var skillFilter: String = ""
+    @State private var saveError: String?
 
     private var allHarnesses: [AppDefinition] {
         var base = HarnessCatalog.knownApps(home: model.store.userHome)
@@ -35,20 +35,6 @@ struct SkillSetModalSheet: View {
         return base
     }
 
-    private var deduplicatedSkills: [Skill] {
-        model.deduplicatedSkillsBySlug.map(\.skill)
-    }
-
-    private var visibleSkills: [Skill] {
-        let q = skillFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return deduplicatedSkills }
-        return deduplicatedSkills.filter {
-            $0.name.lowercased().contains(q) ||
-            $0.slug.lowercased().contains(q) ||
-            $0.description.lowercased().contains(q)
-        }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -62,10 +48,11 @@ struct SkillSetModalSheet: View {
                 Spacer()
                 if let existing {
                     Button("Delete Set", role: .destructive) {
-                        model.deleteSkillSet(existing)
-                        close()
+                        saveError = nil
+                        model.deleteSkillSet(existing, onSuccess: { close() }, onFailure: { saveError = $0 })
                     }
                     .controlSize(.small)
+                    .disabled(!model.canMutateLibrary)
                 }
             }
             .padding(.horizontal, 20)
@@ -109,9 +96,9 @@ struct SkillSetModalSheet: View {
                 }
 
                 Section {
-                    TextField("Filter skills…", text: $skillFilter)
+                    TextField("Filter skills…", text: $model.skillSetFilter)
 
-                    ForEach(visibleSkills) { sk in
+                    ForEach(model.skillSetMatches) { sk in
                         Toggle(
                             isOn: Binding(
                                 get: { selectedSlugs.contains(sk.slug) },
@@ -132,10 +119,10 @@ struct SkillSetModalSheet: View {
                     }
                 } header: {
                     HStack {
-                        Text("Included Skills (\(selectedSlugs.count) of \(deduplicatedSkills.count))")
+                        Text("Included Skills (\(selectedSlugs.count) of \(model.deduplicatedSkillsBySlug.count))")
                         Spacer()
                         Button("Select Visible") {
-                            for sk in visibleSkills { selectedSlugs.insert(sk.slug) }
+                            for sk in model.skillSetMatches { selectedSlugs.insert(sk.slug) }
                         }
                         .font(.caption)
                         Button("Clear") {
@@ -150,24 +137,31 @@ struct SkillSetModalSheet: View {
             Divider()
 
             HStack {
+                if let saveError {
+                    Text(saveError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
                 Spacer()
                 Button("Cancel") { close() }
                     .keyboardShortcut(.cancelAction)
 
                 Button("Save & Sync") {
+                    saveError = nil
                     model.saveSkillSet(
                         id: existing?.id,
                         name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                         description: descriptionText,
                         skillSlugs: Array(selectedSlugs),
                         targetHarnesses: Array(selectedHarnesses),
-                        mode: mode
+                        mode: mode,
+                        onSuccess: { close() },
+                        onFailure: { saveError = $0 }
                     )
-                    close()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedSlugs.isEmpty)
+                .disabled(!model.canMutateLibrary || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedSlugs.isEmpty)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -185,6 +179,7 @@ struct SkillSetModalSheet: View {
                 selectedSlugs = Set(initialSlugs)
             }
         }
+        .onDisappear { model.skillSetFilter = "" }
     }
 
     private func deliveryLabel(_ kind: HarnessDeliveryKind) -> String {
@@ -196,10 +191,39 @@ struct SkillSetModalSheet: View {
     }
 }
 
+@MainActor
+@Observable
+private final class FolderProbe {
+    private var completed: (path: String, result: PathProbeResult)?
+    private(set) var checkingPath: String?
+
+    func result(for path: String) -> PathProbeResult? {
+        completed?.path == path ? completed?.result : nil
+    }
+
+    func check(_ path: String, with scanner: SkillScanner) async {
+        guard !Task.isCancelled else { return }
+        completed = nil
+        checkingPath = nil
+        guard !path.isEmpty,
+              (try? await Task.sleep(for: .milliseconds(250))) != nil,
+              !Task.isCancelled else { return }
+
+        checkingPath = path
+        let result = await Task.detached(priority: .userInitiated) {
+            scanner.probeSkillPath(path)
+        }.value
+        guard !Task.isCancelled else { return }
+        completed = (path, result)
+        checkingPath = nil
+    }
+}
+
 // MARK: - 2. Native System Settings-Style Add Harness Sheet (With Live 250ms Path Probe)
 
 struct AddHarnessModalSheet: View {
     @Bindable var model: AppModel
+    @State private var saveError: String?
     var onDismiss: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
@@ -213,9 +237,11 @@ struct AddHarnessModalSheet: View {
     @State private var customLabel: String = ""
     @State private var customPath: String = "~/.cursor/skills"
     @State private var createFolder: Bool = true
-    @State private var probeResult: PathProbeResult?
-    @State private var isProbing: Bool = false
-    @State private var probeTask: Task<Void, Never>?
+    @State private var folderProbe = FolderProbe()
+
+    private var trimmedPath: String {
+        customPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private var activePreset: HarnessPreset {
         presets.first { $0.key == selectedPresetKey } ?? presets[0]
@@ -253,7 +279,6 @@ struct AddHarnessModalSheet: View {
                     }
                     .onChange(of: selectedPresetKey) { _, _ in
                         customPath = activePreset.defaultPath
-                        triggerDebouncedProbe(for: activePreset.defaultPath)
                     }
 
                     if selectedPresetKey == "custom" {
@@ -269,9 +294,6 @@ struct AddHarnessModalSheet: View {
                     HStack {
                         TextField("Skills Directory", text: $customPath)
                             .font(.system(.body, design: .monospaced))
-                            .onChange(of: customPath) { _, val in
-                                triggerDebouncedProbe(for: val)
-                            }
 
                         Button("Browse…") {
                             let panel = NSOpenPanel()
@@ -286,11 +308,9 @@ struct AddHarnessModalSheet: View {
 
                     Toggle("Create directory if missing", isOn: $createFolder)
 
-                    if isProbing {
-                        LabeledContent("Status") {
-                            ProgressView().controlSize(.small)
-                        }
-                    } else if let probe = probeResult {
+                    if folderProbe.checkingPath == trimmedPath {
+                        ProgressView("Checking folder…").controlSize(.small)
+                    } else if let probe = folderProbe.result(for: trimmedPath) {
                         if probe.exists && probe.skillCount > 0 {
                             LabeledContent("Detected") {
                                 Label("\(probe.skillCount) skill\(probe.skillCount == 1 ? "" : "s") found", systemImage: "checkmark.circle.fill")
@@ -336,11 +356,17 @@ struct AddHarnessModalSheet: View {
             Divider()
 
             HStack {
+                if let saveError {
+                    Text(saveError).font(.caption).foregroundStyle(.red)
+                } else if let progress = model.pendingMutation {
+                    ProgressView(progress).controlSize(.small)
+                }
                 Spacer()
                 Button("Cancel") { close() }
                     .keyboardShortcut(.cancelAction)
 
                 Button("Add Harness") {
+                    saveError = nil
                     let finalKey: String
                     let finalLabel: String
                     if selectedPresetKey == "custom" {
@@ -356,42 +382,22 @@ struct AddHarnessModalSheet: View {
                         label: finalLabel,
                         globalPath: customPath,
                         deliveryKind: activePreset.deliveryKind,
-                        createFolder: createFolder
+                        createFolder: createFolder,
+                        onSuccess: { close() },
+                        onFailure: { saveError = $0 }
                     )
-                    close()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(customPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(trimmedPath.isEmpty || !model.canMutateLibrary)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
             .background(.bar)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            triggerDebouncedProbe(for: customPath)
-        }
-    }
-
-    private func triggerDebouncedProbe(for path: String) {
-        probeTask?.cancel()
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            probeResult = nil
-            return
-        }
-        isProbing = true
-        let scanner = model.scanner
-        probeTask = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            let result = await Task.detached { scanner.probeSkillPath(trimmed) }.value
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self.probeResult = result
-                self.isProbing = false
-            }
+        .task(id: trimmedPath) {
+            await folderProbe.check(trimmedPath, with: model.scanner)
         }
     }
 }
@@ -408,22 +414,7 @@ struct CommandKModalSheet: View {
         if let onDismiss { onDismiss() } else { dismiss() }
     }
 
-    @State private var query: String = ""
     @State private var selectedSkillId: String?
-
-    private var matches: [(skill: Skill, locationCount: Int)] {
-        let base = model.deduplicatedSkillsBySlug
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter { item in
-            let sk = item.skill
-            return sk.name.lowercased().contains(q) ||
-                sk.description.lowercased().contains(q) ||
-                sk.slug.lowercased().contains(q) ||
-                sk.store.label.lowercased().contains(q) ||
-                sk.apps.contains { $0.app.lowercased().contains(q) }
-        }
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -432,12 +423,15 @@ struct CommandKModalSheet: View {
                     .font(.title3)
                     .foregroundStyle(.secondary)
 
-                TextField("Jump to skill…", text: $query)
+                TextField("Jump to skill…", text: $model.commandKQuery)
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($isFocused)
                     .onSubmit {
-                        if let target = selectedSkillId ?? matches.first?.skill.id {
+                        if let target = selectedSkillId ?? model.commandKMatches.first?.skill.id {
+                            if model.sidebarSelection == .attention {
+                                model.sidebarSelection = .all
+                            }
                             model.selectedSkillId = target
                             model.isInspectorPresented = true
                             close()
@@ -452,7 +446,7 @@ struct CommandKModalSheet: View {
 
             Divider()
 
-            List(matches, id: \.skill.id, selection: $selectedSkillId) { entry in
+            List(model.commandKMatches, id: \.skill.id, selection: $selectedSkillId) { entry in
                 let sk = entry.skill
                 HStack(spacing: 10) {
                     Image(systemName: "sparkles")
@@ -471,6 +465,9 @@ struct CommandKModalSheet: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
+                    if model.sidebarSelection == .attention {
+                        model.sidebarSelection = .all
+                    }
                     model.selectedSkillId = sk.id
                     model.isInspectorPresented = true
                     close()
@@ -481,8 +478,12 @@ struct CommandKModalSheet: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             isFocused = true
-            selectedSkillId = matches.first?.skill.id
+            selectedSkillId = model.commandKMatches.first?.skill.id
         }
+        .onChange(of: model.commandKQuery) { _, _ in
+            selectedSkillId = model.commandKMatches.first?.skill.id
+        }
+        .onDisappear { model.commandKQuery = "" }
     }
 }
 
@@ -562,7 +563,12 @@ struct WatchFoldersSheet: View {
     }
 
     @State private var folderInput: String = ""
-    @State private var probe: PathProbeResult?
+    @State private var folderProbe = FolderProbe()
+    @State private var saveError: String?
+
+    private var trimmedPath: String {
+        folderInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -587,10 +593,6 @@ struct WatchFoldersSheet: View {
                     HStack {
                         TextField("~/my-skills", text: $folderInput)
                             .font(.system(.body, design: .monospaced))
-                            .onChange(of: folderInput) { _, val in
-                                let trimmed = val.trimmingCharacters(in: .whitespaces)
-                                probe = trimmed.isEmpty ? nil : model.scanner.probeSkillPath(trimmed)
-                            }
 
                         Button("Browse…") {
                             let panel = NSOpenPanel()
@@ -602,16 +604,18 @@ struct WatchFoldersSheet: View {
                         }
 
                         Button("Add") {
-                            let clean = folderInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else { return }
-                            model.addWatchFolder(clean)
-                            folderInput = ""
-                            probe = nil
+                            let submitted = trimmedPath
+                            saveError = nil
+                            model.addWatchFolder(submitted, onSuccess: {
+                                if trimmedPath == submitted { folderInput = "" }
+                            }, onFailure: { saveError = $0 })
                         }
-                        .disabled(folderInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(trimmedPath.isEmpty || !model.canMutateLibrary)
                     }
 
-                    if let probe {
+                    if folderProbe.checkingPath == trimmedPath {
+                        ProgressView("Checking folder…").controlSize(.small)
+                    } else if let probe = folderProbe.result(for: trimmedPath) {
                         LabeledContent("Detected") {
                             Text(probe.exists ? "\(probe.skillCount) skill(s)" : "Folder not found")
                                 .foregroundStyle(probe.exists ? .green : .orange)
@@ -637,12 +641,14 @@ struct WatchFoldersSheet: View {
                                 .buttonStyle(.plain)
 
                                 Button(role: .destructive) {
-                                    model.removeWatchFolder(folder)
+                                    saveError = nil
+                                    model.removeWatchFolder(folder, onFailure: { saveError = $0 })
                                 } label: {
                                     Image(systemName: "minus.circle.fill")
                                         .foregroundStyle(.red)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(!model.canMutateLibrary)
                             }
                         }
                     }
@@ -653,6 +659,11 @@ struct WatchFoldersSheet: View {
             Divider()
 
             HStack {
+                if let saveError {
+                    Text(saveError).font(.caption).foregroundStyle(.red)
+                } else if let progress = model.pendingMutation {
+                    ProgressView(progress).controlSize(.small)
+                }
                 Spacer()
                 Button("Done") { close() }
                     .buttonStyle(.borderedProminent)
@@ -663,5 +674,8 @@ struct WatchFoldersSheet: View {
             .background(.bar)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: trimmedPath) {
+            await folderProbe.check(trimmedPath, with: model.scanner)
+        }
     }
 }

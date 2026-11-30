@@ -1,94 +1,67 @@
 import SwiftUI
 import SkillShelfCore
 
-/// Pure macOS 26 Tahoe `NavigationSplitView` supporting Apple Shortcuts-style Cards Gallery (+ native trailing `.inspector`), 3-Column Master-Detail List, and `Table` Harness Matrix.
+struct SkillMutationProgress: View {
+    var body: some View {
+        ProgressView()
+            .controlSize(.mini)
+            .accessibilityLabel("Updating skill")
+    }
+}
+
+/// The Library keeps one navigation shell for Cards, List, and Flagged.
 struct LibraryWindowView: View {
     @Bindable var model: AppModel
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var cardsScroll = BrowserScrollOffset()
+    @State private var listScroll = BrowserScrollOffset()
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isInspectorOverlayPresented: Bool {
-        model.isInspectorPresented && model.sidebarSelection != .attention && model.browserLayoutMode != .list && model.selectedSkill != nil
+        model.isInspectorPresented && model.selectedSkill != nil
+    }
+
+    private var showingSplitListMode: Bool {
+        model.sidebarSelection == .attention || model.browserLayoutMode == .list
     }
 
     var body: some View {
-        Group {
-            if model.sidebarSelection == .attention {
-                // 3-Column Flagged Triage Master-Detail
-                NavigationSplitView(columnVisibility: $columnVisibility) {
-                    sidebarList
-                        .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
-                } content: {
-                    middleContentColumn
-                        .navigationSplitViewColumnWidth(min: 330, ideal: 370, max: 450)
-                        .navigationTitle(model.navigationHeadline.title)
-                        .navigationSubtitle(model.navigationHeadline.subtitle)
-                        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search skills")
-                } detail: {
-                    detailInspectorColumn
-                        .navigationSplitViewColumnWidth(min: 430, ideal: 560)
-                        .toolbar { windowToolbarContent }
-                }
-            } else if model.browserLayoutMode == .cards {
-                // 2-Column Full-Width Apple Shortcuts-Style Cards Gallery
-                NavigationSplitView(columnVisibility: $columnVisibility) {
-                    sidebarList
-                        .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
-                } detail: {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebarList
+                .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
+        } detail: {
+            Group {
+                if showingSplitListMode {
+                    HSplitView {
+                        middleContentColumn
+                            .frame(minWidth: 320, idealWidth: 370, maxWidth: 460)
+                        detailInspectorColumn
+                            .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
                     cardsGalleryColumn
-                        .navigationTitle(model.navigationHeadline.title)
-                        .navigationSubtitle(model.navigationHeadline.subtitle)
-                        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search skills")
-                        .toolbar { windowToolbarContent }
-                }
-            } else if model.browserLayoutMode == .matrix {
-                // 2-Column Full-Width Cross-Harness Native `Table`
-                NavigationSplitView(columnVisibility: $columnVisibility) {
-                    sidebarList
-                        .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
-                } detail: {
-                    matrixContentColumn
-                        .navigationTitle(model.navigationHeadline.title)
-                        .navigationSubtitle(model.navigationHeadline.subtitle)
-                        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search skills")
-                        .toolbar { windowToolbarContent }
-                }
-            } else {
-                // 3-Column Master-Detail List Mode
-                NavigationSplitView(columnVisibility: $columnVisibility) {
-                    sidebarList
-                        .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
-                } content: {
-                    middleContentColumn
-                        .navigationSplitViewColumnWidth(min: 340, ideal: 380, max: 460)
-                        .navigationTitle(model.navigationHeadline.title)
-                        .navigationSubtitle(model.navigationHeadline.subtitle)
-                        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search skills")
-                } detail: {
-                    detailInspectorColumn
-                        .navigationSplitViewColumnWidth(min: 430, ideal: 560)
-                        .toolbar { windowToolbarContent }
                 }
             }
-        }
-        .onChange(of: model.selectedSkillId) { _, newValue in
-            if model.browserLayoutMode == .matrix && newValue != nil {
-                // Keep matrix selection synced cleanly
-            }
+            .navigationTitle(model.navigationHeadline.title)
+            .navigationSubtitle(model.navigationHeadline.subtitle)
+            .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search skills")
+            .toolbar { windowToolbarContent }
         }
         // In-window GPU-composited modal overlays (replaces macOS AppKit `.sheet()` slow linear fade/scale)
         .overlay {
-            FastModalHost(
-                isPresented: isInspectorOverlayPresented,
-                maxWidth: 1120,
-                maxHeight: 780,
-                onDismiss: { model.isInspectorPresented = false }
-            ) {
-                if let skill = model.selectedSkill {
-                    SkillDetailPane(model: model, skill: skill) {
-                        model.isInspectorPresented = false
+            if !showingSplitListMode {
+                FastModalHost(
+                    isPresented: isInspectorOverlayPresented,
+                    maxWidth: 1120,
+                    maxHeight: 780,
+                    onDismiss: { model.isInspectorPresented = false }
+                ) {
+                    if let skill = model.selectedSkill {
+                        SkillDetailPane(model: model, skill: skill) {
+                            model.isInspectorPresented = false
+                        }
                     }
                 }
             }
@@ -135,6 +108,7 @@ struct LibraryWindowView: View {
         .overlay {
             FastItemModalHost(
                 item: model.activeDiffContext,
+                itemRevision: model.activeDiffContext?.diff == nil ? 0 : 1,
                 maxWidth: 960,
                 maxHeight: 600,
                 onDismiss: { model.activeDiffContext = nil }
@@ -212,6 +186,7 @@ struct LibraryWindowView: View {
                             .tag(SidebarSelection.set(set.id))
                             .contextMenu {
                                 Button("Sync Set") { model.syncNow(setId: set.id) }
+                                    .disabled(!model.canMutateLibrary)
                                 Button("Edit Set…") {
                                     model.editingSkillSet = set
                                     model.showingSkillSetSheet = true
@@ -222,16 +197,19 @@ struct LibraryWindowView: View {
                                 Button("Save Export Script (.py)…") {
                                     model.saveSetInstallerViaDialog(set)
                                 }
+                                .disabled(!model.canMutateLibrary)
                                 Button("Save Export Archive (.zip)…") {
                                     model.saveExportZipViaDialog(
                                         sourceZipTildePath: set.exportZip ?? "~/.skillemetry/exports/sets/\(set.id).zip",
                                         suggestedFilename: "\(set.id)-skills.zip"
                                     )
                                 }
+                                .disabled(!model.canMutateLibrary)
                                 Divider()
                                 Button("Delete Set", role: .destructive) {
                                     model.deleteSkillSet(set)
                                 }
+                                .disabled(!model.canMutateLibrary)
                             }
                     }
                 }
@@ -328,6 +306,7 @@ struct LibraryWindowView: View {
             Button("Remove Custom Override", role: .destructive) {
                 model.removeCustomHarness(key: app.key)
             }
+            .disabled(!model.canMutateLibrary)
         }
     }
 
@@ -340,10 +319,9 @@ struct LibraryWindowView: View {
                 Picker("View", selection: $model.browserLayoutMode) {
                     Label("Cards", systemImage: "square.grid.2x2").tag(BrowserLayoutMode.cards)
                     Label("List", systemImage: "list.bullet").tag(BrowserLayoutMode.list)
-                    Label("Matrix", systemImage: "tablecells").tag(BrowserLayoutMode.matrix)
                 }
                 .pickerStyle(.segmented)
-                .help("Switch between Cards, List, and Harness Matrix")
+                .help("Switch between Cards (⌘1) and List (⌘2)")
             }
 
             Menu {
@@ -356,10 +334,11 @@ struct LibraryWindowView: View {
                 Toggle(
                     "Auto-Sync Watcher",
                     isOn: Binding(
-                        get: { model.state.syncSettings?.autoSyncWatcher ?? false },
+                        get: { model.autoSyncWatcherEnabled },
                         set: { model.setAutoSyncWatcher($0) }
                     )
                 )
+                .disabled(!model.canMutateLibrary)
                 Button(model.isSelectingSkills ? "Finish Selecting Skills" : "Select Multiple Skills…") {
                     model.isSelectingSkills.toggle()
                     if !model.isSelectingSkills { model.selectedSkillSlugs.removeAll() }
@@ -404,7 +383,7 @@ struct LibraryWindowView: View {
                 Label(model.rescanActionTitle, systemImage: "arrow.clockwise")
             }
             .labelStyle(.titleAndIcon)
-            .disabled(model.isScanning)
+            .disabled(model.isScanning || model.isSyncing)
             .help(model.rescanActionHelp)
         }
 
@@ -418,23 +397,8 @@ struct LibraryWindowView: View {
             }
             .labelStyle(.titleAndIcon)
             .buttonStyle(.glassProminent)
-            .disabled(model.isSyncing)
+            .disabled(!model.canMutateLibrary || model.isFindingSkills)
             .help(model.syncActionHelp)
-        }
-
-        if model.sidebarSelection != .attention && (model.browserLayoutMode == .cards || model.browserLayoutMode == .matrix) {
-            ToolbarSpacer(.fixed)
-
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    model.isInspectorPresented.toggle()
-                } label: {
-                    Label("Inspect", systemImage: "doc.text.magnifyingglass")
-                }
-                .labelStyle(.titleAndIcon)
-                .disabled(model.selectedSkill == nil)
-                .help(model.inspectActionHelp)
-            }
         }
     }
 
@@ -448,7 +412,7 @@ struct LibraryWindowView: View {
             statusBannersBar
 
             if grouped.packs.isEmpty && grouped.standalone.isEmpty {
-                ContentUnavailableView.search(text: model.searchText)
+                emptySkillsContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -506,7 +470,7 @@ struct LibraryWindowView: View {
 
                                         LazyVGrid(columns: gridColumns, spacing: 20) {
                                             ForEach(pack.skills) { sk in
-                                                let activeHarnesses: [MergedHarnessBadge] = sk.apps
+                                                let activeHarnesses: [MergedHarnessBadge] = model.skillAppEntries(for: sk)
                                                     .filter { $0.enabled && $0.kind != .broken }
                                                     .map { MergedHarnessBadge(harnessKey: $0.app, label: HarnessCatalog.appLabel(for: $0.app)) }
                                                 NativeSkillCard(
@@ -566,23 +530,11 @@ struct LibraryWindowView: View {
                     .padding(28)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .modifier(RestoreBrowserScroll(offset: cardsScroll))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    @ViewBuilder
-    private var trailingSkillInspector: some View {
-        if let skill = model.selectedSkill {
-            SkillDetailPane(model: model, skill: skill)
-        } else {
-            ContentUnavailableView(
-                "Select a Skill",
-                systemImage: "sparkles",
-                description: Text("Click any skill card to inspect SKILL.md and configure harnesses.")
-            )
-        }
     }
 
     // MARK: - Column 2: Master List Mode (Skills or Flagged Issues)
@@ -592,7 +544,10 @@ struct LibraryWindowView: View {
         VStack(spacing: 0) {
             statusBannersBar
 
-            if model.sidebarSelection == .attention {
+            if model.sidebarSelection == .attention && model.isFindingSkills {
+                emptySkillsContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.sidebarSelection == .attention {
                 FlaggedIssuesListColumn(model: model)
             } else {
                 skillsMasterList
@@ -602,6 +557,18 @@ struct LibraryWindowView: View {
 
     @ViewBuilder
     private var statusBannersBar: some View {
+        if let progress = model.syncProgress ?? model.pendingMutation ?? (model.revealingSkillZipID == nil ? model.exportProgress : nil) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(progress).font(.callout)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(.regularMaterial)
+            Divider()
+        }
+
         if let err = model.statusBanner {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.circle.fill")
@@ -620,7 +587,7 @@ struct LibraryWindowView: View {
             Divider()
         }
 
-        if let summary = model.lastSyncSummary {
+        if model.syncProgress == nil, let summary = model.lastSyncSummary {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
@@ -746,74 +713,136 @@ struct LibraryWindowView: View {
         }
     }
 
+    @ViewBuilder
+    private var emptySkillsContent: some View {
+        if model.isFindingSkills {
+            ProgressView("Finding skills…")
+        } else if model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ContentUnavailableView("No Skills", systemImage: "shippingbox")
+        } else {
+            ContentUnavailableView.search(text: model.searchText)
+        }
+    }
+
     private var skillsMasterList: some View {
         let grouped = model.groupedBrowserContent
-        return List(selection: $model.selectedSkillId) {
+        return Group {
             if grouped.packs.isEmpty && grouped.standalone.isEmpty {
-                ContentUnavailableView.search(text: model.searchText)
+                emptySkillsContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ForEach(grouped.packs) { pack in
-                    Section {
-                        ForEach(pack.skills) { skill in
-                            skillMasterRow(
-                                skill: skill,
-                                locationCount: 1,
-                                hasDrift: skill.apps.contains { $0.drifted == true },
-                                repoInfo: nil
-                            )
-                            .tag(skill.id)
-                        }
-                    } header: {
-                        HStack {
-                            Label(pack.label, systemImage: "shippingbox.fill")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            let anyOn = pack.skills.contains { sk in sk.apps.contains { $0.enabled && $0.kind != .broken } }
-                            Toggle(
-                                "",
-                                isOn: Binding(
-                                    get: { anyOn },
-                                    set: { _ in model.requestTogglePack(pack) }
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(grouped.packs) { pack in
+                            HStack {
+                                Label(pack.label, systemImage: "shippingbox.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Toggle(
+                                    "Enable \(pack.label)",
+                                    isOn: Binding(
+                                        get: { model.isPackMasterEnabled(pack) },
+                                        set: { _ in model.requestTogglePack(pack) }
+                                    )
                                 )
-                            )
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .disabled(!model.canMutateLibrary)
+                                if pack.skills.contains(where: model.isSkillMutationPending) {
+                                    SkillMutationProgress()
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 10)
+                            .padding(.bottom, 4)
+
+                            ForEach(pack.skills) { skill in
+                                selectableMasterRow(
+                                    skill: skill,
+                                    locationCount: 1,
+                                    hasDrift: skill.apps.contains { $0.drifted == true },
+                                    repoInfo: nil
+                                )
+                            }
+                        }
+
+                        if !grouped.standalone.isEmpty {
+                            Text(grouped.packs.isEmpty ? "Skills" : "Standalone")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.top, grouped.packs.isEmpty ? 8 : 14)
+                                .padding(.bottom, 4)
+
+                            ForEach(grouped.standalone) { item in
+                                selectableMasterRow(
+                                    skill: item.skill,
+                                    locationCount: item.variants.count,
+                                    hasDrift: item.hasDrift,
+                                    repoInfo: item.repoInfo
+                                )
+                            }
                         }
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
                 }
-
-                Section(grouped.packs.isEmpty ? "Skills" : "Standalone") {
-                    ForEach(grouped.standalone) { item in
-                        skillMasterRow(
-                            skill: item.skill,
-                            locationCount: item.variants.count,
-                            hasDrift: item.hasDrift,
-                            repoInfo: item.repoInfo
-                        )
-                        .tag(item.skill.id)
-                    }
-                }
+                .modifier(RestoreBrowserScroll(offset: listScroll))
+                .background(Color(nsColor: .controlBackgroundColor))
             }
         }
-        .listStyle(.inset)
+    }
+
+    private func selectableMasterRow(
+        skill: Skill,
+        locationCount: Int,
+        hasDrift: Bool,
+        repoInfo: SkillRepoInfo?
+    ) -> some View {
+        let isSelected = model.selectedSkillId == skill.id
+        return skillMasterRow(
+            skill: skill,
+            locationCount: locationCount,
+            hasDrift: hasDrift,
+            repoInfo: repoInfo,
+            isSelected: isSelected
+        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.accentColor : Color.clear)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
     }
 
     private func skillMasterRow(
         skill: Skill,
         locationCount: Int,
         hasDrift: Bool,
-        repoInfo: SkillRepoInfo?
+        repoInfo: SkillRepoInfo?,
+        isSelected: Bool = false
     ) -> some View {
-        let isOn = skill.apps.contains { $0.enabled && $0.kind != .broken } || (repoInfo?.harnesses.isEmpty == false)
+        let hasActiveApp = model.isSkillMasterEnabled(skill)
+        let isOn = hasActiveApp || (repoInfo?.harnesses.isEmpty == false)
         let isSelectedForBatch = model.selectedSkillSlugs.contains(skill.slug)
-        let subtitleBase = repoInfo?.path ?? skill.store.label
+        let versionSummary = model.cachedVersionSummary(for: skill)
+        let isSkillsSh = versionSummary?.provenance.kind == .skillsSh
+        let subtitleBase: String = {
+            if let repo = repoInfo { return repo.path }
+            if isSkillsSh, let src = versionSummary?.provenance.sourceRef, !src.isEmpty { return src }
+            return skill.store.label
+        }()
         let subtitle = locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase
+        let rowCutoutColor = Color(nsColor: .controlBackgroundColor)
 
         return HStack(spacing: 10) {
             if model.isSelectingSkills {
                 Toggle(
-                    "",
+                    "Select \(skill.name) for a skill set",
                     isOn: Binding(
                         get: { isSelectedForBatch },
                         set: { on in
@@ -825,57 +854,127 @@ struct LibraryWindowView: View {
                 .labelsHidden()
             }
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isOn ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10))
-                    .frame(width: 24, height: 24)
+            Button {
+                model.selectedSkillId = skill.id
+            } label: {
+                HStack(spacing: 10) {
+                    ZStack(alignment: .bottomTrailing) {
+                        ZStack {
+                            if isSkillsSh {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(
+                                        isOn
+                                            ? LinearGradient(
+                                                colors: [Color(white: 0.14), Color(white: 0.08)],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                            : LinearGradient(
+                                                colors: [Color.secondary.opacity(0.14), Color.secondary.opacity(0.12)],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                    )
+                                    .frame(width: 26, height: 26)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(Color.white.opacity(isOn ? 0.14 : 0.06), lineWidth: 1)
+                                    )
+                                BrandIconView(appKey: "skills.sh", size: 11.5)
+                                    .foregroundStyle(isOn ? .white : .secondary)
+                            } else {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(isOn ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10))
+                                    .frame(width: 26, height: 26)
 
-                if let appKey = skill.store.appKey {
-                    BrandIconView(appKey: appKey, size: 13)
-                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
-                } else if skill.store.key == "shared" {
-                    BrandIconView(appKey: "skills.sh", size: 12)
-                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
-                } else {
-                    Image(systemName: repoInfo != nil ? "folder.fill" : "sparkles")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
-                }
-            }
+                                if let appKey = skill.store.appKey {
+                                    BrandIconView(appKey: appKey, size: 13)
+                                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+                                } else {
+                                    Image(systemName: repoInfo != nil ? "folder.fill" : "sparkles")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+                                }
+                            }
+                        }
 
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(skill.name)
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
-
-                    if hasDrift {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                            .help("Copies have drifted")
+                        if let summary = versionSummary, isSkillsSh {
+                            Group {
+                                if summary.isForkedFromSkillsSh {
+                                    ZStack {
+                                        Circle().fill(Color.purple).frame(width: 12, height: 12)
+                                        Image(systemName: "tuningfork")
+                                            .font(.system(size: 6.5, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .overlay(Circle().strokeBorder(rowCutoutColor, lineWidth: 1.5))
+                                } else if summary.state == .updateAvailable {
+                                    ZStack {
+                                        Circle().fill(Color.accentColor).frame(width: 12, height: 12)
+                                        Image(systemName: "arrow.down")
+                                            .font(.system(size: 6.5, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .overlay(Circle().strokeBorder(rowCutoutColor, lineWidth: 1.5))
+                                } else if summary.state == .localEdits {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 8.5, height: 8.5)
+                                        .overlay(Circle().strokeBorder(rowCutoutColor, lineWidth: 1.5))
+                                } else {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 8.5, height: 8.5)
+                                        .overlay(Circle().strokeBorder(rowCutoutColor, lineWidth: 1.5))
+                                }
+                            }
+                            .offset(x: 3, y: 3)
+                        }
                     }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(skill.name)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                .lineLimit(1)
+
+                            if hasDrift {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.orange)
+                                    .help("Copies have drifted")
+                            }
+                        }
+
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(isSelected ? Color.white.opacity(0.82) : Color.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer(minLength: 4)
                 }
-
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 1))
+            .accessibilityLabel("Select \(skill.name)")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
 
-            Spacer(minLength: 4)
+            if model.isSkillMutationPending(skill) { SkillMutationProgress() }
 
             Toggle(
-                "",
+                "Enable \(skill.name)",
                 isOn: Binding(
-                    get: { isOn },
+                    get: { hasActiveApp },
                     set: { _ in model.requestToggleSkillMaster(skill) }
                 )
             )
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.mini)
+            .disabled(!model.canMutateLibrary)
         }
         .padding(.vertical, 3)
         .contextMenu {
@@ -900,11 +999,13 @@ struct LibraryWindowView: View {
             Button("\(enabled ? "Disable" : "Enable") in \(app.label)") {
                 model.requestToggleSkillApp(skill, appKey: app.key)
             }
+            .disabled(!model.canMutateLibrary)
         }
         Divider()
         Button("Delete Skill…", role: .destructive) {
             model.requestDeleteSkill(skill)
         }
+        .disabled(!model.canMutateLibrary)
     }
 
     // MARK: - Column 3: Detail / Inspector Column (List & Flagged Modes)
@@ -938,36 +1039,63 @@ struct LibraryWindowView: View {
         let items = model.flatCollapsedSkills
         let apps = Array(model.primaryHarnesses.prefix(7))
 
-        return Table(items, selection: $model.selectedSkillId) {
-            TableColumn("Skill") { item in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.skill.name)
-                        .font(.body.weight(.medium))
-                    Text(item.skill.store.label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 2)
-            }
-            .width(min: 190, ideal: 240)
+        return VStack(spacing: 0) {
+            statusBannersBar
 
-            TableColumnForEach(apps) { app in
-                TableColumn(app.label) { (item: CollapsedSkillItem) in
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { model.isSkillEnabled(item.skill, in: app.key) },
-                            set: { _ in model.requestToggleSkillApp(item.skill, appKey: app.key) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
+            Table(items, selection: $model.selectedSkillId) {
+                TableColumn("Skill") { item in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.skill.name)
+                            .font(.body.weight(.medium))
+                        Text(item.skill.store.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
                 }
-                .width(min: 80, ideal: 100)
+                .width(min: 190, ideal: 240)
+
+                TableColumnForEach(apps) { app in
+                    TableColumn(app.label) { (item: CollapsedSkillItem) in
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { model.isSkillEnabled(item.skill, in: app.key) },
+                                set: { _ in model.requestToggleSkillApp(item.skill, appKey: app.key) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                    }
+                    .width(min: 80, ideal: 100)
+                }
             }
+            .alternatingRowBackgrounds()
         }
-        .alternatingRowBackgrounds()
+    }
+}
+
+/// Holds the last offset across layout changes without invalidating the Library as it scrolls.
+private final class BrowserScrollOffset {
+    var y: CGFloat = 0
+}
+
+private struct RestoreBrowserScroll: ViewModifier {
+    let offset: BrowserScrollOffset
+    @State private var position = ScrollPosition()
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position)
+            .onAppear {
+                position.scrollTo(y: offset.y)
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+            } action: { _, y in
+                offset.y = y
+            }
     }
 }
 
@@ -984,57 +1112,64 @@ private struct NativePackCard: View {
     @State private var isHovered: Bool = false
 
     private var activeSkillCount: Int {
-        pack.skills.filter { sk in sk.apps.contains { $0.enabled && $0.kind != .broken } }.count
-    }
-
-    private var anyOn: Bool {
-        activeSkillCount > 0
+        pack.skills.count(where: model.isSkillMasterEnabled)
     }
 
     var body: some View {
         HStack(alignment: .center, spacing: 15) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.indigo.gradient)
-                    .frame(width: 46, height: 46)
-                Image(systemName: "shippingbox.fill")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(pack.label)
-                    .font(.system(size: 16, weight: .semibold))
-                    .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    Text("\(pack.skills.count) skills · \(activeSkillCount) active")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-
-                    Text("·")
-                        .foregroundStyle(.tertiary)
-
-                    HStack(spacing: 3) {
-                        Text(isExpanded ? "Hide" : "Show")
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+            Button(action: onToggleExpand) {
+                HStack(spacing: 15) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.indigo.gradient)
+                            .frame(width: 46, height: 46)
+                        Image(systemName: "shippingbox.fill")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(.white)
                     }
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            .layoutPriority(1)
 
-            Spacer(minLength: 10)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(pack.label)
+                            .font(.system(size: 16, weight: .semibold))
+                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            Text("\(pack.skills.count) skills · \(activeSkillCount) active")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+
+                            HStack(spacing: 3) {
+                                Text(isExpanded ? "Hide" : "Show")
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                            }
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .layoutPriority(1)
+
+                    Spacer(minLength: 10)
+                }
+                .padding(.leading, 22)
+                .padding(.vertical, 22)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 1))
+            .accessibilityLabel("\(isExpanded ? "Hide" : "Show") \(pack.label)")
+
+            if pack.skills.contains(where: model.isSkillMutationPending) { SkillMutationProgress() }
 
             Toggle(
-                "",
+                "Enable \(pack.label)",
                 isOn: Binding(
-                    get: { anyOn },
+                    get: { model.isPackMasterEnabled(pack) },
                     set: { _ in onTogglePack() }
                 )
             )
@@ -1042,8 +1177,9 @@ private struct NativePackCard: View {
             .toggleStyle(.switch)
             .controlSize(.regular)
             .fixedSize()
+            .disabled(!model.canMutateLibrary)
         }
-        .padding(22)
+        .padding(.trailing, 22)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(cardFill)
@@ -1057,9 +1193,6 @@ private struct NativePackCard: View {
         )
         .shadow(color: colorScheme == .light ? .black.opacity(0.04) : .clear, radius: 6, y: 2)
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onTapGesture {
-            onToggleExpand()
-        }
         .onHover { hovering in
             withAnimation(SkillemetryMotion.hover) {
                 isHovered = hovering
@@ -1071,11 +1204,13 @@ private struct NativePackCard: View {
                 Button("\(enabled ? "Disable" : "Enable") in \(app.label)") {
                     model.requestTogglePackApp(pack, appKey: app.key)
                 }
+                .disabled(!model.canMutateLibrary)
             }
             Divider()
             Button("Save Export Script (.py)…") {
                 model.savePackInstallerViaDialog(pack)
             }
+            .disabled(!model.canMutateLibrary)
         }
     }
 
@@ -1101,8 +1236,12 @@ private struct NativeSkillCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered: Bool = false
 
+    private var hasActiveApp: Bool {
+        model.isSkillMasterEnabled(skill)
+    }
+
     private var isOn: Bool {
-        !activeHarnesses.isEmpty
+        hasActiveApp || !activeHarnesses.isEmpty
     }
 
     private var isSelected: Bool {
@@ -1113,11 +1252,61 @@ private struct NativeSkillCard: View {
         model.selectedSkillSlugs.contains(skill.slug)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            // Card Header: Icon + Full Title + Optional Scope/Drift Pill + Master Toggle
-            HStack(alignment: .center, spacing: 14) {
-                ZStack {
+    private var versionSummary: SkillVersionSummary? {
+        model.cachedVersionSummary(for: skill)
+    }
+
+    private var isSkillsShOrigin: Bool {
+        versionSummary?.provenance.kind == .skillsSh
+    }
+
+    private var iconTileTooltip: String {
+        guard let summary = versionSummary, summary.provenance.kind == .skillsSh else {
+            return skill.store.label
+        }
+        let repo = summary.provenance.sourceRef ?? "skills.sh"
+        if summary.isForkedFromSkillsSh {
+            let ver = summary.currentVersion?.label ?? "v1"
+            return "Forked from a skills.sh skill originally maintained in \(repo) — now tracking your own versions (\(ver))."
+        }
+        switch summary.state {
+        case .updateAvailable:
+            return "This skill is a skills.sh skill maintained from \(repo). An update is available."
+        case .localEdits:
+            return "This skill is a skills.sh skill maintained from \(repo), with local edits."
+        default:
+            return "This skill is a skills.sh skill maintained from \(repo) (up to date)."
+        }
+    }
+
+    @ViewBuilder
+    private var iconTileView: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                if isSkillsShOrigin {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            isOn
+                                ? LinearGradient(
+                                    colors: [Color(white: 0.14), Color(white: 0.08)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                : LinearGradient(
+                                    colors: [Color.secondary.opacity(0.16), Color.secondary.opacity(0.14)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                        )
+                        .frame(width: 44, height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.white.opacity(isOn ? 0.14 : 0.06), lineWidth: 1)
+                        )
+
+                    BrandIconView(appKey: "skills.sh", size: 18)
+                        .foregroundStyle(isOn ? .white : .secondary)
+                } else {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(isOn ? Color.accentColor.gradient : Color.secondary.opacity(0.18).gradient)
                         .frame(width: 44, height: 44)
@@ -1125,15 +1314,157 @@ private struct NativeSkillCard: View {
                     if let appKey = skill.store.appKey {
                         BrandIconView(appKey: appKey, size: 19)
                             .foregroundStyle(isOn ? .white : .secondary)
-                    } else if skill.store.key == "shared" {
-                        BrandIconView(appKey: "skills.sh", size: 18)
-                            .foregroundStyle(isOn ? .white : .secondary)
                     } else {
                         Image(systemName: repoInfo != nil ? "folder.fill" : "sparkles")
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(isOn ? .white : .secondary)
                     }
                 }
+            }
+
+            if let summary = versionSummary, summary.provenance.kind == .skillsSh {
+                skillsShMiniBadge(summary: summary)
+                    .offset(x: 4, y: 4)
+            }
+        }
+        .help(iconTileTooltip)
+    }
+
+    @ViewBuilder
+    private func skillsShMiniBadge(summary: SkillVersionSummary) -> some View {
+        if summary.isForkedFromSkillsSh {
+            ZStack {
+                Circle()
+                    .fill(Color.purple)
+                    .frame(width: 18, height: 18)
+                Image(systemName: "tuningfork")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .overlay(Circle().strokeBorder(cardFill, lineWidth: 2))
+        } else if summary.state == .updateAvailable {
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 18, height: 18)
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .overlay(Circle().strokeBorder(cardFill, lineWidth: 2))
+        } else if summary.state == .localEdits {
+            Circle()
+                .fill(Color.orange)
+                .frame(width: 12, height: 12)
+                .overlay(Circle().strokeBorder(cardFill, lineWidth: 2))
+        } else {
+            Circle()
+                .fill(Color.green)
+                .frame(width: 12, height: 12)
+                .overlay(Circle().strokeBorder(cardFill, lineWidth: 2))
+        }
+    }
+
+    var body: some View {
+        Button(action: toggleInspector) {
+            cardContent
+                .padding(24)
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 1))
+        .accessibilityLabel("Inspect \(skill.name)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .overlay(alignment: .topTrailing) {
+            cardControls
+                .frame(height: 44)
+                .padding(24)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.18 : 0.08),
+                    lineWidth: isSelected ? 2 : 1
+                )
+        )
+        .shadow(color: colorScheme == .light ? .black.opacity(0.04) : .clear, radius: 7, y: 2)
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onHover { hovering in
+            withAnimation(SkillemetryMotion.hover) {
+                isHovered = hovering
+            }
+        }
+        .contextMenu {
+            Button("Inspect Skill") {
+                model.selectedSkillId = skill.id
+                model.isInspectorPresented = true
+            }
+            Divider()
+            Button("Reveal in Finder") { model.store.revealInFinder(skill.realPath) }
+            Button("Open SKILL.md") { model.store.openInDefaultEditor(skill.realPath) }
+            Button("Copy Prompt") { model.copyToPasteboard(skill.prompt, label: "Prompt") }
+            Button("Copy Path") { model.copyToPasteboard(PathUtils.toTilde(skill.realPath, home: model.store.userHome), label: "Path") }
+            Divider()
+            Button("Delete Skill…", role: .destructive) {
+                model.requestDeleteSkill(skill)
+            }
+        }
+    }
+
+    private var isMutationPending: Bool {
+        !model.isSelectingSkills && model.isSkillMutationPending(skill)
+    }
+
+    private var cardControls: some View {
+        HStack(spacing: 8) {
+            if model.isSelectingSkills {
+                Toggle(
+                    "Select \(skill.name) for a skill set",
+                    isOn: Binding(
+                        get: { isSelectedForBatch },
+                        set: { on in
+                            if on { model.selectedSkillSlugs.insert(skill.slug) }
+                            else { model.selectedSkillSlugs.remove(skill.slug) }
+                        }
+                    )
+                )
+                .labelsHidden()
+                .fixedSize()
+            } else {
+                if isMutationPending { SkillMutationProgress() }
+                Toggle(
+                    "Enable \(skill.name)",
+                    isOn: Binding(
+                        get: { hasActiveApp },
+                        set: { _ in model.requestToggleSkillMaster(skill) }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.regular)
+                .fixedSize()
+                .disabled(!model.canMutateLibrary)
+            }
+        }
+    }
+
+    private func toggleInspector() {
+        if isSelected {
+            model.isInspectorPresented = false
+        } else {
+            model.selectedSkillId = skill.id
+            model.isInspectorPresented = true
+        }
+    }
+
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // Card Header: Icon + Full Title + Optional Scope/Drift Pill + Master Toggle
+            HStack(alignment: .center, spacing: 14) {
+                iconTileView
 
                 VStack(alignment: .leading, spacing: 3.5) {
                     Text(skill.name)
@@ -1162,38 +1493,25 @@ private struct NativeSkillCard: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(hasDrift ? Color.orange : Color.secondary)
                         }
+                    } else if let sourceRef = versionSummary?.provenance.sourceRef,
+                              versionSummary?.provenance.kind == .skillsSh,
+                              !sourceRef.isEmpty {
+                        Text(sourceRef)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(
+                                versionSummary?.isForkedFromSkillsSh == true
+                                    ? (colorScheme == .dark ? Color(red: 0.84, green: 0.56, blue: 1.0) : Color.purple)
+                                    : (colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
+                            )
+                            .lineLimit(1)
                     }
                 }
                 .layoutPriority(1)
 
                 Spacer(minLength: 8)
 
-                if model.isSelectingSkills {
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { isSelectedForBatch },
-                            set: { on in
-                                if on { model.selectedSkillSlugs.insert(skill.slug) }
-                                else { model.selectedSkillSlugs.remove(skill.slug) }
-                            }
-                        )
-                    )
-                    .labelsHidden()
-                    .fixedSize()
-                } else {
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { isOn },
-                            set: { _ in model.requestToggleSkillMaster(skill) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.regular)
-                    .fixedSize()
-                }
+                // The switch overlays the header as a sibling of the Inspector button.
+                Color.clear.frame(width: isMutationPending ? 72 : 48)
             }
 
             // Concise 3-Line Human Summary (stripped of verbose trigger boilerplate)
@@ -1243,48 +1561,6 @@ private struct NativeSkillCard: View {
                 }
 
                 Spacer(minLength: 4)
-            }
-        }
-        .padding(24)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(cardFill)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(
-                    isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.18 : 0.08),
-                    lineWidth: isSelected ? 2 : 1
-                )
-        )
-        .shadow(color: colorScheme == .light ? .black.opacity(0.04) : .clear, radius: 7, y: 2)
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onTapGesture {
-            if model.selectedSkillId == skill.id && model.isInspectorPresented {
-                model.isInspectorPresented = false
-            } else {
-                model.selectedSkillId = skill.id
-                model.isInspectorPresented = true
-            }
-        }
-        .onHover { hovering in
-            withAnimation(SkillemetryMotion.hover) {
-                isHovered = hovering
-            }
-        }
-        .contextMenu {
-            Button("Inspect Skill") {
-                model.selectedSkillId = skill.id
-                model.isInspectorPresented = true
-            }
-            Divider()
-            Button("Reveal in Finder") { model.store.revealInFinder(skill.realPath) }
-            Button("Open SKILL.md") { model.store.openInDefaultEditor(skill.realPath) }
-            Button("Copy Prompt") { model.copyToPasteboard(skill.prompt, label: "Prompt") }
-            Button("Copy Path") { model.copyToPasteboard(PathUtils.toTilde(skill.realPath, home: model.store.userHome), label: "Path") }
-            Divider()
-            Button("Delete Skill…", role: .destructive) {
-                model.requestDeleteSkill(skill)
             }
         }
     }

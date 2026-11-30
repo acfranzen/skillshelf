@@ -25,6 +25,10 @@ private enum MarkdownParseCache {
     }
 
     static func inlineAttributed(for raw: String) -> AttributedString? {
+        // Fast path: plain text with no Markdown punctuation skips libcmark/AttributedString entirely
+        guard raw.contains(where: { $0 == "*" || $0 == "`" || $0 == "_" || $0 == "[" || $0 == "~" || $0 == "\\" }) else {
+            return nil
+        }
         let key = raw.hashValue
         if let hit = inlineByText[key], hit.raw == raw {
             return hit.attributed
@@ -46,6 +50,8 @@ private enum MarkdownParseCache {
 struct MarkdownDocumentView: View {
     let source: String
     private let blocks: [MarkdownBlock]
+    @State private var tableOffsets: [Int: CGFloat] = [:]
+    private static let tableBatchSize = 16
 
     init(source: String) {
         self.source = source
@@ -60,13 +66,40 @@ struct MarkdownDocumentView: View {
                     .italic()
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                    renderBlock(block)
+                ForEach(blocks.indices, id: \.self) { index in
+                    let block = blocks[index]
+                    if case let .table(headers, rows) = block, rows.count > Self.tableBatchSize {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(0..<((rows.count + Self.tableBatchSize - 1) / Self.tableBatchSize), id: \.self) { batch in
+                                let start = batch * Self.tableBatchSize
+                                let end = min(start + Self.tableBatchSize, rows.count)
+                                MarkdownTableScroll(
+                                    showsIndicators: end == rows.count,
+                                    sharedOffset: Binding(
+                                        get: { tableOffsets[index, default: 0] },
+                                        set: { tableOffsets[index] = $0 }
+                                    )
+                                ) {
+                                    tableContents(headers: headers, rows: rows[start..<end], columnWidth: 180)
+                                }
+                                .textSelection(.enabled)
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 9)
+                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                    } else {
+                        renderBlock(block)
+                            .textSelection(.enabled)
+                    }
                 }
             }
         }
-        .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: source) { tableOffsets.removeAll() }
     }
 
     @ViewBuilder
@@ -113,13 +146,11 @@ struct MarkdownDocumentView: View {
                         .padding(14)
                 }
             }
-            .background(
+            .background(Color.primary.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(0.04))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
-                    )
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
             )
 
         case .bulletList(let items):
@@ -166,42 +197,52 @@ struct MarkdownDocumentView: View {
 
         case .table(let headers, let rows):
             ScrollView(.horizontal, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 0) {
-                        ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
-                            inlineMarkdownText(h)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .frame(minWidth: 125, maxWidth: 260, alignment: .leading)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                        }
-                    }
-                    .background(Color.primary.opacity(0.06))
-
-                    ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                        Divider().opacity(0.4)
-                        HStack(spacing: 0) {
-                            ForEach(0..<headers.count, id: \.self) { cIdx in
-                                let cell = cIdx < row.count ? row[cIdx] : ""
-                                inlineMarkdownText(cell)
-                                    .font(.system(size: 13.5))
-                                    .frame(minWidth: 125, maxWidth: 260, alignment: .leading)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                            }
-                        }
-                        .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
-                    }
-                }
+                tableContents(headers: headers, rows: rows[...])
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 9)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 9))
             }
 
         case .rule:
             Divider().padding(.vertical, 6)
+        }
+    }
+
+    private func tableContents(
+        headers: [String], rows: ArraySlice<[String]>, columnWidth: CGFloat? = nil
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if rows.startIndex == 0 {
+                HStack(spacing: 0) {
+                    ForEach(headers.indices, id: \.self) { index in
+                        inlineMarkdownText(headers[index])
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .frame(minWidth: columnWidth ?? 125, maxWidth: columnWidth ?? 260, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                    }
+                }
+                .background(Color.primary.opacity(0.06))
+            }
+
+            ForEach(rows.indices, id: \.self) { index in
+                VStack(spacing: 0) {
+                    Divider().opacity(0.4)
+                    HStack(spacing: 0) {
+                        ForEach(headers.indices, id: \.self) { column in
+                            let row = rows[index]
+                            inlineMarkdownText(column < row.count ? row[column] : "")
+                                .font(.system(size: 13.5))
+                                .frame(minWidth: columnWidth ?? 125, maxWidth: columnWidth ?? 260, alignment: .leading)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                        }
+                    }
+                    .background(index.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+                }
+            }
         }
     }
 
@@ -219,6 +260,41 @@ struct MarkdownDocumentView: View {
             return Text(attr)
         }
         return Text(raw)
+    }
+}
+
+/// Each vertically lazy batch exposes the same horizontal position.
+private struct MarkdownTableScroll<Rows: View>: View {
+    let showsIndicators: Bool
+    @Binding var sharedOffset: CGFloat
+    @ViewBuilder let rows: () -> Rows
+    @State private var position = ScrollPosition()
+    @State private var isUserScrolling = false
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: showsIndicators, content: rows)
+            .scrollPosition($position)
+            .onChange(of: sharedOffset, initial: true) {
+                if !isUserScrolling {
+                    position.scrollTo(x: sharedOffset)
+                }
+            }
+            .onScrollPhaseChange { _, phase, context in
+                switch phase {
+                case .tracking, .interacting, .decelerating:
+                    isUserScrolling = true
+                case .idle where isUserScrolling:
+                    sharedOffset = max(0, context.geometry.contentOffset.x + context.geometry.contentInsets.leading)
+                    isUserScrolling = false
+                default:
+                    isUserScrolling = false
+                }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                max(0, geometry.contentOffset.x + geometry.contentInsets.leading)
+            } action: { _, x in
+                if isUserScrolling { sharedOffset = x }
+            }
     }
 }
 

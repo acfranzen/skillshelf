@@ -317,4 +317,326 @@ struct SkillShelfCoreTests {
         #expect(reloaded.syncSettings?.autoSyncWatcher == true)
         #expect(reloaded.syncSettings?.notificationsEnabled == false)
     }
+
+    @Test("Parses nested metadata.version, falls back to top-level version, and upserts non-destructively")
+    func frontmatterMetadataVersionReadWrite() {
+        let specContent = """
+        ---
+        name: blog-writer
+        description: Writes technical blog posts.
+        metadata:
+          author: realie
+          version: "1.4.0"
+        ---
+
+        # Blog Writer
+        Body text stays intact.
+        """
+        let parsedSpec = FrontmatterParser.parse(specContent)
+        #expect(FrontmatterParser.extractVersion(from: parsedSpec.data) == "1.4.0")
+
+        let legacyContent = """
+        ---
+        name: legacy-skill
+        description: Legacy top-level version.
+        version: "0.9.2"
+        ---
+
+        # Legacy
+        """
+        let parsedLegacy = FrontmatterParser.parse(legacyContent)
+        #expect(FrontmatterParser.extractVersion(from: parsedLegacy.data) == "0.9.2")
+
+        // Update existing metadata.version in place
+        let updatedSpec = FrontmatterParser.upsertMetadataVersion(in: specContent, version: "2.0.0")
+        let reparsedSpec = FrontmatterParser.parse(updatedSpec)
+        #expect(FrontmatterParser.extractVersion(from: reparsedSpec.data) == "2.0.0")
+        #expect(updatedSpec.contains("author: realie"))
+        #expect(updatedSpec.contains("Body text stays intact."))
+
+        // Insert metadata block when missing
+        let inserted = FrontmatterParser.upsertMetadataVersion(in: legacyContent, version: "1.0.0")
+        let reparsedInserted = FrontmatterParser.parse(inserted)
+        #expect(FrontmatterParser.extractVersion(from: reparsedInserted.data) == "1.0.0")
+        #expect(inserted.contains("# Legacy"))
+    }
+
+    @Test("Publishes immutable snapshots, detects drafts, diffs versions, and restores safely")
+    func versionStoreLifecycle() throws {
+        let (root, store) = try makeIsolatedSandbox()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let skillDir = "\(root)/.agents/skills/demo-skill"
+        try FileManager.default.createDirectory(atPath: skillDir, withIntermediateDirectories: true)
+        let skillMd = "\(skillDir)/SKILL.md"
+        try """
+        ---
+        name: demo-skill
+        description: Demo skill for versioning tests.
+        ---
+
+        # Demo Skill
+        Step 1: Say hello.
+        """.write(toFile: skillMd, atomically: true, encoding: .utf8)
+
+        let versionStore = SkillVersionStore(store: store)
+
+        // 1. Starts unpublished
+        let initial = versionStore.status(for: "demo-skill", skillDir: skillDir)
+        #expect(initial.state == .unpublished)
+        #expect(initial.statusBadgeText == "Draft")
+
+        // 2. Publish v1
+        let v1 = try versionStore.publish(slug: "demo-skill", skillDir: skillDir, note: "Initial release")
+        #expect(v1.versionNumber == 1)
+        #expect(v1.label == "v1")
+        #expect(v1.semver == "1.0.0")
+        #expect(v1.parentHash == nil)
+        #expect(FileManager.default.fileExists(atPath: PathUtils.expandTilde(v1.archivePath, home: store.userHome)))
+
+        let afterV1 = versionStore.status(for: "demo-skill", skillDir: skillDir)
+        #expect(afterV1.state == .clean)
+        #expect(afterV1.statusBadgeText == "v1 · Up to date")
+
+        // Duplicate publish without edits is rejected
+        #expect(throws: SkillVersionError.self) {
+            try versionStore.publish(slug: "demo-skill", skillDir: skillDir)
+        }
+
+        // 3. Edit working copy -> Draft ahead of v1
+        try """
+        ---
+        name: demo-skill
+        description: Demo skill for versioning tests.
+        metadata:
+          version: "1.0.0"
+        ---
+
+        # Demo Skill
+        Step 1: Say hello.
+        Step 2: Run checks.
+        """.write(toFile: skillMd, atomically: true, encoding: .utf8)
+
+        let draftStatus = versionStore.status(for: "demo-skill", skillDir: skillDir)
+        #expect(draftStatus.state == .draft)
+        #expect(draftStatus.statusBadgeText == "Draft ahead of v1")
+
+        let draftDiff = try versionStore.diff(slug: "demo-skill", skillDir: skillDir)
+        #expect(draftDiff.additions == 1)
+        #expect(draftDiff.unified.contains("+ Step 2: Run checks."))
+
+        // 4. Publish v2
+        let v2 = try versionStore.publish(slug: "demo-skill", skillDir: skillDir, note: "Add check step")
+        #expect(v2.versionNumber == 2)
+        #expect(v2.parentHash == v1.contentHash)
+
+        // 5. Make an unsaved draft edit, then restore v1 -> draft should be silently backed up
+        try """
+        ---
+        name: demo-skill
+        description: Demo skill for versioning tests.
+        ---
+
+        # Unsaved Experiment
+        """.write(toFile: skillMd, atomically: true, encoding: .utf8)
+
+        let restored = try versionStore.restore(slug: "demo-skill", versionQuery: "v1", skillDir: skillDir)
+        #expect(restored.versionNumber == 1)
+
+        let restoredText = try String(contentsOfFile: skillMd, encoding: .utf8)
+        #expect(restoredText.contains("Step 1: Say hello."))
+        #expect(!restoredText.contains("Step 2: Run checks."))
+
+        let backups = (try? FileManager.default.contentsOfDirectory(atPath: store.backupsDir(for: "demo-skill"))) ?? []
+        #expect(backups.contains { $0.hasPrefix("pre-restore-") })
+
+        let postRestore = versionStore.status(for: "demo-skill", skillDir: skillDir)
+        #expect(postRestore.state == .clean)
+        #expect(postRestore.currentVersion?.versionNumber == 1)
+    }
+
+    @Test("Auto-baselines untracked skills as v1 without modifying SKILL.md")
+    func autoBaselineSilentV1() throws {
+        let (root, store) = try makeIsolatedSandbox()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let skillDir = "\(root)/.agents/skills/calm-skill"
+        try FileManager.default.createDirectory(atPath: skillDir, withIntermediateDirectories: true)
+        let skillMd = "\(skillDir)/SKILL.md"
+        let original = """
+        ---
+        name: calm-skill
+        description: Already working skill.
+        ---
+
+        # Calm Skill
+        Works out of the box.
+        """
+        try original.write(toFile: skillMd, atomically: true, encoding: .utf8)
+
+        let skill = Skill(
+            id: "calm-skill",
+            name: "Calm Skill",
+            slug: "calm-skill",
+            description: "Already working skill.",
+            prompt: "# Calm Skill\nWorks out of the box.",
+            realPath: skillDir,
+            store: SkillStore(key: "shared", label: "Shared Vault", path: "\(root)/.agents/skills", category: .shared),
+            updatedAt: PathUtils.isoTimestamp(),
+            fileCount: 1,
+            sizeBytes: original.utf8.count,
+            apps: []
+        )
+
+        let versionStore = SkillVersionStore(store: store)
+        let added = versionStore.ensureBaselines(for: [skill])
+        #expect(added == 1)
+        #expect(versionStore.ensureBaselines(for: [skill]) == 0)
+
+        let afterDisk = try String(contentsOfFile: skillMd, encoding: .utf8)
+        #expect(afterDisk == original)
+
+        let status = versionStore.status(for: "calm-skill", skillDir: skillDir)
+        #expect(status.state == .clean)
+        #expect(status.statusBadgeText == "v1 · Up to date")
+
+        try (original + "\nExtra line.").write(toFile: skillMd, atomically: true, encoding: .utf8)
+        let editedStatus = versionStore.status(for: "calm-skill", skillDir: skillDir)
+        #expect(editedStatus.state == .draft)
+        #expect(editedStatus.statusBadgeText == "Draft ahead of v1")
+    }
+
+    @Test("Recognizes skills.sh lockfile provenance and flags updateAvailable when upstream hash differs")
+    func skillsShLockfileProvenanceAndUpdateDetection() throws {
+        let (root, store) = try makeIsolatedSandbox()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let skillDir = "\(root)/.agents/skills/apple-design"
+        try FileManager.default.createDirectory(atPath: skillDir, withIntermediateDirectories: true)
+        try """
+        ---
+        name: apple-design
+        description: Apple design principles.
+        ---
+
+        # Apple Design
+        """.write(toFile: "\(skillDir)/SKILL.md", atomically: true, encoding: .utf8)
+
+        let lockJson = """
+        {
+          "version": 3,
+          "skills": {
+            "apple-design": {
+              "source": "emilkowalski/skill",
+              "sourceType": "github",
+              "sourceUrl": "https://github.com/emilkowalski/skill.git",
+              "skillPath": "skills/apple-design/SKILL.md",
+              "skillFolderHash": "e9f5b472dfb28d8cf29f64001b6c01ef94b8168b",
+              "installedAt": "2026-07-27T17:09:49.712Z",
+              "updatedAt": "2026-08-11T20:20:19.871Z"
+            }
+          }
+        }
+        """
+        try lockJson.write(toFile: "\(root)/.agents/.skill-lock.json", atomically: true, encoding: .utf8)
+
+        let client = SkillsShClient(store: store)
+        let entry = client.lockEntry(for: "apple-design")
+        #expect(entry?.source == "emilkowalski/skill")
+        #expect(entry?.skillFolderPath == "skills/apple-design")
+        #expect(entry?.githubRepoSlug == "emilkowalski/skill")
+
+        let versionStore = SkillVersionStore(store: store)
+        let skill = Skill(
+            id: "apple-design",
+            name: "Apple Design",
+            slug: "apple-design",
+            description: "Apple design principles.",
+            prompt: "# Apple Design",
+            realPath: skillDir,
+            store: SkillStore(key: "shared", label: "Shared Vault", path: "\(root)/.agents/skills", category: .shared),
+            updatedAt: "2026-08-11T20:20:19.871Z",
+            fileCount: 1,
+            sizeBytes: 80,
+            apps: []
+        )
+
+        // ensureBaselines must NOT create a local v1 for skills.sh skills
+        _ = versionStore.ensureBaselines(for: [skill])
+        let initial = versionStore.status(for: "apple-design", skillDir: skillDir)
+        #expect(initial.isManagedBySkillsSh == true)
+        #expect(initial.history.isEmpty)
+        #expect(initial.state == .clean)
+        #expect(initial.statusBadgeText.hasPrefix("skills.sh · "))
+
+        // Simulate upstream GitHub tree returning a newer SHA -> Update available
+        var index = versionStore.loadIndex()
+        var history = index.skills["apple-design"] ?? SkillVersionHistory(slug: "apple-design")
+        history.provenance.upstreamHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        index.skills["apple-design"] = history
+        try versionStore.saveIndex(index)
+
+        let updatedStatus = versionStore.status(for: "apple-design", skillDir: skillDir)
+        #expect(updatedStatus.state == .updateAvailable)
+        #expect(updatedStatus.statusBadgeText == "Update available")
+
+        // Local edit on unforked skills.sh skill -> .localEdits
+        try """
+        ---
+        name: apple-design
+        description: Apple design principles.
+        ---
+
+        # Apple Design (Customized)
+        """.write(toFile: "\(skillDir)/SKILL.md", atomically: true, encoding: .utf8)
+
+        let editedStatus = versionStore.status(for: "apple-design", skillDir: skillDir)
+        #expect(editedStatus.state == .localEdits)
+        #expect(editedStatus.statusBadgeText == "Local edits")
+
+        // Forking establishes v1 and stops nagging about upstream updates in header
+        let forkedV1 = try versionStore.forkFromSkillsSh(slug: "apple-design", skillDir: skillDir)
+        #expect(forkedV1.versionNumber == 1)
+        let forkedStatus = versionStore.status(for: "apple-design", skillDir: skillDir)
+        #expect(forkedStatus.isForkedFromSkillsSh == true)
+        #expect(forkedStatus.state == .clean)
+        #expect(forkedStatus.statusBadgeText == "v1 · Up to date")
+    }
+
+    @Test("Detects and removes broken vault symlinks and blocks enabling missing targets")
+    func brokenVaultSymlinkTriageAndRemoval() async throws {
+        let (root, store) = try makeIsolatedSandbox()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        try FileManager.default.createDirectory(atPath: "\(root)/.agents/skills", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: "\(root)/.codex/skills", withIntermediateDirectories: true)
+        let brokenVaultLink = "\(root)/.agents/skills/cap"
+        try FileManager.default.createSymbolicLink(
+            atPath: brokenVaultLink,
+            withDestinationPath: "\(root)/.claude/skills/cap"
+        )
+
+        let scanner = SkillScanner(store: store)
+        let triage = SkillTriage(store: store)
+        let scan1 = await scanner.scanMachineSkills(includeHomeRepositories: false)
+
+        let brokenSkill = try #require(scan1.skills.first { $0.slug == "cap" })
+        #expect(brokenSkill.apps.contains { $0.kind == .broken && $0.path == "~/.agents/skills/cap" })
+        #expect(!brokenSkill.apps.contains { $0.app == "codex" && $0.kind == .link })
+
+        let enableRes = store.toggleSkillApp(skillId: brokenSkill.id, app: "claude", enabled: true, scanResult: scan1)
+        #expect(!enableRes.success)
+
+        let issues = triage.detectIssues(in: scan1)
+        let brokenIssue = try #require(issues.first { $0.type == .broken && $0.slug == "cap" })
+        let brokenLoc = try #require(brokenIssue.locations.first { $0.kind == "broken" })
+        #expect(brokenLoc.path == "~/.agents/skills/cap")
+
+        let removeRes = triage.removeBrokenSkill(targetPath: brokenLoc.path)
+        #expect(removeRes.success)
+        #expect(!ShelfStore.isSymbolicLink(atPath: brokenVaultLink))
+
+        let scan2 = await scanner.scanMachineSkills(includeHomeRepositories: false)
+        #expect(triage.detectIssues(in: scan2).filter { $0.type == .broken }.isEmpty)
+    }
 }

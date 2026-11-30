@@ -44,6 +44,8 @@ Open the full window to browse everything as cards (`⌘1`), a list (`⌘2`), or
 ### Useful alerts only
 SkillShelf watches your folders in the background and only sends a Mac notification when a new skill shows up on disk or two copies of a skill fall out of sync. Click the notification to jump straight to it.
 
+Rescans keep your current results visible. Skill switches show when a change is pending, and sync reports its current phase so you can keep browsing while it runs.
+
 ## Terminal commands
 
 ```bash
@@ -54,6 +56,7 @@ skillshelf toggle <skill> <app|all> <on|off>
 skillshelf sync [--set <name>] [--harness <apps>] [--skills <names>] [--mirror]
 skillshelf export [skill] [--set <name>] [--copy]
 skillshelf set list|save|delete
+skillshelf version list|publish|restore|diff <slug> [--note "..."]
 skillshelf watch-folders [list|add <dir>|remove <dir>]
 ```
 
@@ -66,3 +69,5 @@ swift test
 ./Scripts/package_app.sh --install
 open /Applications/SkillShelf.app
 ```
+
+For release comparisons, run the [manual performance suite](docs/performance-suite.md).

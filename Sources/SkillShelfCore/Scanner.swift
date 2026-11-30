@@ -97,7 +97,8 @@ public struct SkillScanner: Sendable {
                     visitedDirs.insert(resolved)
                     walk(resolved, relPrefix: rel, depth: depth + 1)
                 } else {
-                    if let attrs = try? fm.attributesOfItem(atPath: resolved) {
+                    let attrs = try? fm.attributesOfItem(atPath: resolved)
+                    if let attrs {
                         fileCount += 1
                         if let fileSize = attrs[.size] as? Int {
                             sizeBytes += fileSize
@@ -107,8 +108,7 @@ public struct SkillScanner: Sendable {
                         }
                     }
                     // Hash files up to 2 MB directly; larger binary assets hash size+mtime metadata
-                    if let attrs = try? fm.attributesOfItem(atPath: resolved),
-                       let fSize = attrs[.size] as? Int,
+                    if let attrs, let fSize = attrs[.size] as? Int,
                        fSize > 2_000_000 {
                         let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
                         fileHashes.append((rel: rel, hash: PathUtils.sha256Hex(Data("\(fSize):\(mtime)".utf8))))
@@ -222,31 +222,28 @@ public struct SkillScanner: Sendable {
         return results
     }
 
-    private struct DiscoveredSkillItem: Sendable {
+    private struct SkillLocation: Sendable {
         var foundPath: String
         var isSymlink: Bool
         var symlinkTarget: String?
         var realPath: String
         var isBroken: Bool
+        var detectedAppKey: String?
+    }
+
+    private struct SkillContents: Sendable {
         var frontmatter: [String: JSONValue]
         var name: String
         var slug: String
         var description: String
         var prompt: String
-        var updatedAt: String
-        var fileCount: Int
-        var sizeBytes: Int
-        var contentHash: String
-        var detectedAppKey: String?
-        var store: SkillStore
-        var invalid: Bool?
-        var error: String?
+        var fingerprint: DirectoryFingerprint
     }
 
-    private func inspectSkillDirectory(
+    private func resolveSkillLocation(
         _ skillDirPath: String,
         customHarnesses: [CustomHarness]
-    ) -> DiscoveredSkillItem? {
+    ) -> SkillLocation {
         let fm = FileManager.default
         let home = store.userHome
         let isSymlink = ShelfStore.isSymbolicLink(atPath: skillDirPath)
@@ -279,30 +276,17 @@ public struct SkillScanner: Sendable {
 
         let detectedApp = HarnessCatalog.detectAppFromFoundPath(skillDirPath, customHarnesses: customHarnesses, home: home)
 
-        if isBroken {
-            let slug = (skillDirPath as NSString).lastPathComponent
-            return DiscoveredSkillItem(
-                foundPath: skillDirPath,
-                isSymlink: true,
-                symlinkTarget: symlinkTarget,
-                realPath: realPath,
-                isBroken: true,
-                frontmatter: [:],
-                name: PathUtils.formatTitleCase(slug),
-                slug: slug,
-                description: "Shortcut points to a missing directory on this Mac.",
-                prompt: "",
-                updatedAt: PathUtils.isoTimestamp(),
-                fileCount: 0,
-                sizeBytes: 0,
-                contentHash: "broken",
-                detectedAppKey: detectedApp,
-                store: HarnessCatalog.resolveStore(realPath: realPath, home: home),
-                invalid: true,
-                error: "Broken symlink target"
-            )
-        }
+        return SkillLocation(
+            foundPath: skillDirPath,
+            isSymlink: isSymlink,
+            symlinkTarget: symlinkTarget,
+            realPath: realPath,
+            isBroken: isBroken,
+            detectedAppKey: detectedApp
+        )
+    }
 
+    private static func inspectSkillContents(at realPath: String) -> SkillContents? {
         let skillFile = (realPath as NSString).appendingPathComponent("SKILL.md")
         guard let skillContent = try? String(contentsOfFile: skillFile, encoding: .utf8) else {
             return nil
@@ -322,25 +306,14 @@ public struct SkillScanner: Sendable {
         let prompt = trimmedBody.isEmpty ? skillContent.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedBody
 
         let fp = Self.computeDirectoryFingerprint(at: realPath)
-        let resolvedStore = HarnessCatalog.resolveStore(realPath: realPath, home: home)
 
-        return DiscoveredSkillItem(
-            foundPath: skillDirPath,
-            isSymlink: isSymlink,
-            symlinkTarget: symlinkTarget,
-            realPath: realPath,
-            isBroken: false,
+        return SkillContents(
             frontmatter: parsed.data,
             name: displayName,
             slug: slug,
             description: description,
             prompt: prompt,
-            updatedAt: PathUtils.isoTimestamp(fp.newestMtime),
-            fileCount: fp.fileCount,
-            sizeBytes: fp.sizeBytes,
-            contentHash: fp.contentHash,
-            detectedAppKey: detectedApp,
-            store: resolvedStore
+            fingerprint: fp
         )
     }
 
@@ -348,6 +321,17 @@ public struct SkillScanner: Sendable {
         customWatchRoots: [String]? = nil,
         includeHomeRepositories: Bool = true
     ) async -> ScanResult {
+        await scanMachineSkillsWithFingerprints(
+            customWatchRoots: customWatchRoots,
+            includeHomeRepositories: includeHomeRepositories
+        ).result
+    }
+
+    /// Returns fingerprints for live skill directories, keyed by resolved path.
+    public func scanMachineSkillsWithFingerprints(
+        customWatchRoots: [String]? = nil,
+        includeHomeRepositories: Bool = true
+    ) async -> (result: ScanResult, fingerprintsByRealPath: [String: DirectoryFingerprint]) {
         let fm = FileManager.default
         let home = store.userHome
         let state = store.loadState()
@@ -510,47 +494,64 @@ public struct SkillScanner: Sendable {
         }
 
         let customHarnesses = state.customHarnesses ?? []
-        let sortedDiscovered = Array(discoveredSkillPaths)
-        let items = await withTaskGroup(of: DiscoveredSkillItem?.self) { group -> [DiscoveredSkillItem] in
-            for path in sortedDiscovered {
-                group.addTask {
-                    self.inspectSkillDirectory(path, customHarnesses: customHarnesses)
-                }
-            }
-            var out: [DiscoveredSkillItem] = []
-            for await item in group {
-                if let item { out.append(item) }
-            }
-            return out
+        let locations = discoveredSkillPaths.sorted().map {
+            resolveSkillLocation($0, customHarnesses: customHarnesses)
         }
-
-        var disabledMap: [String: [DisabledSkillRecord]] = [:]
-        for dis in state.disabledSkills {
-            disabledMap[dis.skillId, default: []].append(dis)
+        let byRealPath = Dictionary(grouping: locations, by: \.realPath)
+        let readablePaths = byRealPath.keys.filter { realPath in
+            byRealPath[realPath]?.contains { !$0.isBroken } == true
         }
-
-        var byRealPath: [String: [DiscoveredSkillItem]] = [:]
-        var realPathToHash: [String: String] = [:]
-
-        for item in items {
-            byRealPath[item.realPath, default: []].append(item)
-            if !item.contentHash.isEmpty && item.contentHash != "broken" {
-                realPathToHash[item.realPath] = item.contentHash
+        let contentsByRealPath = await withTaskGroup(of: (String, SkillContents?).self) { group in
+            for realPath in readablePaths {
+                group.addTask { (realPath, Self.inspectSkillContents(at: realPath)) }
             }
+            var contents: [String: SkillContents] = [:]
+            for await (realPath, skill) in group {
+                contents[realPath] = skill
+            }
+            return contents
         }
+        let fingerprintsByRealPath = contentsByRealPath.mapValues(\.fingerprint)
+        var realPathToHash = fingerprintsByRealPath.mapValues(\.contentHash)
 
+        let disabledMap = Dictionary(grouping: state.disabledSkills, by: \.skillId)
         let extraPaths = HarnessCatalog.extraAppPaths(home: home)
+        let availableSharedApps = allAppDefs.filter { app in
+            HarnessCatalog.nativeSharedAgentsApps.contains(app.key) && (
+                fm.fileExists(atPath: app.globalPath) ||
+                extraPaths.contains { $0.app == app.key && fm.fileExists(atPath: $0.path) }
+            )
+        }
         var skillList: [Skill] = []
 
-        for (realPath, group) in byRealPath {
-            let primary = group.first(where: { !$0.isSymlink }) ?? group[0]
+        for (realPath, locations) in byRealPath {
+            let contents = contentsByRealPath[realPath]
+            let group = contents == nil ? locations.filter(\.isBroken) : locations
+            guard let primary = group.first(where: { !$0.isSymlink })
+                ?? group.first(where: { !$0.isBroken }) ?? group.first else { continue }
             let skillId = PathUtils.sha1Prefix(realPath, length: 16)
+            let slug = contents?.slug ?? (primary.foundPath as NSString).lastPathComponent
+            let description = contents?.description ?? "Shortcut points to a missing directory on this Mac."
+            let prompt = contents?.prompt ?? ""
+            let fingerprint = contents?.fingerprint
+            let skillStore = HarnessCatalog.resolveStore(realPath: realPath, home: home)
 
             var appEntries: [SkillAppEntry] = []
             var seenAppKeys = Set<String>()
 
             for member in group {
-                if let appKey = member.detectedAppKey, !seenAppKeys.contains(appKey) {
+                let resolvedAppKey: String?
+                if let appKey = member.detectedAppKey {
+                    resolvedAppKey = appKey
+                } else if member.isBroken {
+                    resolvedAppKey = isVaultSkillPath(member.foundPath)
+                        ? "shared"
+                        : HarnessCatalog.resolveStore(realPath: member.foundPath, home: home).key
+                } else {
+                    resolvedAppKey = nil
+                }
+
+                if let appKey = resolvedAppKey, !seenAppKeys.contains(appKey) {
                     seenAppKeys.insert(appKey)
                     appEntries.append(
                         SkillAppEntry(
@@ -565,23 +566,14 @@ public struct SkillScanner: Sendable {
             }
 
             let disabledForSkill = disabledMap[skillId] ?? []
-            let isSharedSkill = primary.store.key == "shared" || isVaultSkillPath(primary.realPath)
+            let isSharedSkill = skillStore.key == "shared" || isVaultSkillPath(primary.realPath)
 
-            if isSharedSkill {
-                for appDef in allAppDefs {
-                    if seenAppKeys.contains(appDef.key) { continue }
-                    if !HarnessCatalog.nativeSharedAgentsApps.contains(appDef.key) { continue }
-
-                    var appExists = fm.fileExists(atPath: appDef.globalPath)
-                    if !appExists {
-                        appExists = extraPaths.contains { $0.app == appDef.key && fm.fileExists(atPath: $0.path) }
-                    }
-                    guard appExists else { continue }
-
+            if isSharedSkill && !primary.isBroken {
+                for appDef in availableSharedApps where !seenAppKeys.contains(appDef.key) {
                     let isDis = disabledForSkill.contains { $0.app == appDef.key }
                     seenAppKeys.insert(appDef.key)
                     let appLinkPath = PathUtils.toTilde(
-                        (appDef.globalPath as NSString).appendingPathComponent(primary.slug),
+                        (appDef.globalPath as NSString).appendingPathComponent(slug),
                         home: home
                     )
                     appEntries.append(
@@ -611,19 +603,19 @@ public struct SkillScanner: Sendable {
             skillList.append(
                 Skill(
                     id: skillId,
-                    name: primary.name,
-                    slug: primary.slug,
-                    description: primary.description,
-                    prompt: primary.prompt.isEmpty ? primary.description : primary.prompt,
-                    realPath: primary.realPath,
-                    store: primary.store,
-                    updatedAt: primary.updatedAt,
-                    fileCount: primary.fileCount,
-                    sizeBytes: primary.sizeBytes,
+                    name: contents?.name ?? PathUtils.formatTitleCase(slug),
+                    slug: slug,
+                    description: description,
+                    prompt: prompt.isEmpty ? description : prompt,
+                    realPath: realPath,
+                    store: skillStore,
+                    updatedAt: fingerprint.map { PathUtils.isoTimestamp($0.newestMtime) } ?? PathUtils.isoTimestamp(),
+                    fileCount: fingerprint?.fileCount ?? 0,
+                    sizeBytes: fingerprint?.sizeBytes ?? 0,
                     apps: appEntries,
-                    frontmatter: primary.frontmatter,
-                    invalid: primary.invalid,
-                    error: primary.error
+                    frontmatter: contents?.frontmatter ?? [:],
+                    invalid: primary.isBroken ? true : nil,
+                    error: primary.isBroken ? "Broken symlink target" : nil
                 )
             )
         }
@@ -859,6 +851,6 @@ public struct SkillScanner: Sendable {
         )
 
         try? store.saveCachedScan(result)
-        return result
+        return (result, fingerprintsByRealPath)
     }
 }

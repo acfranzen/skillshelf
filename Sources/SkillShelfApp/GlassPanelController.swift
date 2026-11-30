@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Carbon
+import os
 import UserNotifications
 import SkillShelfCore
 
@@ -41,8 +42,17 @@ enum GlassContainerBuilder {
         let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: size))
         glass.cornerRadius = cornerRadius
         glass.autoresizingMask = [.width, .height]
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = cornerRadius
+        glass.layer?.cornerCurve = .continuous
+        glass.layer?.masksToBounds = true
+
         let contentContainer = NSView(frame: NSRect(origin: .zero, size: size))
         contentContainer.autoresizingMask = [.width, .height]
+        contentContainer.wantsLayer = true
+        contentContainer.layer?.cornerRadius = cornerRadius
+        contentContainer.layer?.cornerCurve = .continuous
+        contentContainer.layer?.masksToBounds = true
         contentContainer.addSubview(hosting)
         glass.contentView = contentContainer
         return glass
@@ -130,6 +140,16 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     private var toastAnimationGeneration: Int = 0
     private var menuPanelAnimationGeneration: Int = 0
     private var didRequestNotificationAuth: Bool = false
+    private var interactionEventMonitor: Any?
+
+    private static let interactionSignposter: OSSignposter? = CommandLine.arguments.contains("--trace-interactions")
+        ? OSSignposter(subsystem: "com.skillemetry.skillshelf", category: "Window Interaction")
+        : nil
+
+    private var activeInteractionSignposter: OSSignposter? {
+        guard let signposter = Self.interactionSignposter, signposter.isEnabled else { return nil }
+        return signposter
+    }
 
     private static var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -158,6 +178,21 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     }
 
     func setup() {
+        if let signposter = Self.interactionSignposter, interactionEventMonitor == nil {
+            interactionEventMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .leftMouseUp, .keyDown]
+            ) { event in
+                if signposter.isEnabled {
+                    switch event.type {
+                    case .leftMouseDown: signposter.emitEvent("Input Mouse Down")
+                    case .leftMouseUp: signposter.emitEvent("Input Mouse Up")
+                    case .keyDown: signposter.emitEvent("Input Key Down")
+                    default: break
+                    }
+                }
+                return event
+            }
+        }
         setupStatusItem()
         setupNotificationsIfAvailable()
         GlobalHotKeyCenter.shared.onQuickLauncher = { [weak self] in
@@ -180,7 +215,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             button.title = ""
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
         self.statusItem = item
     }
@@ -243,13 +278,18 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     }
 
     func showMenuPanel() {
+        let signposter = activeInteractionSignposter
+        let phase: StaticString = menuPanel == nil ? "Open Menu Cold" : "Open Menu Warm"
+        let interval = signposter?.beginInterval(phase)
+        defer { if let interval { signposter?.endInterval(phase, interval) } }
+
         launcherPanel?.orderOut(nil)
 
         let size = desiredMenuPanelSize
         if menuPanel == nil {
             let panel = FloatingGlassPanel(
                 contentRect: NSRect(origin: .zero, size: size),
-                styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
+                styleMask: [.nonactivatingPanel, .borderless],
                 backing: .buffered,
                 defer: false
             )
@@ -487,6 +527,12 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             panel.orderOut(nil)
             return
         }
+
+        let signposter = activeInteractionSignposter
+        let phase: StaticString = launcherPanel == nil ? "Open Launcher Cold" : "Open Launcher Warm"
+        let interval = signposter?.beginInterval(phase)
+        defer { if let interval { signposter?.endInterval(phase, interval) } }
+
         if !model.isMenuPinned {
             menuPanel?.orderOut(nil)
         }
@@ -495,7 +541,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         if launcherPanel == nil {
             let panel = FloatingGlassPanel(
                 contentRect: NSRect(origin: .zero, size: size),
-                styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
+                styleMask: [.nonactivatingPanel, .borderless],
                 backing: .buffered,
                 defer: false
             )
@@ -549,11 +595,19 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         let gen = toastAnimationGeneration
         toastState.payload = payload
 
-        let size = NSSize(width: 344, height: 66)
+        guard let screen = NSScreen.main else { return }
+        let fullFrame = screen.frame
+        let safeTop = screen.safeAreaInsets.top
+        let notchHeight: CGFloat = safeTop > 0 ? safeTop : 0
+        toastState.hardwareNotchHeight = notchHeight
+        let chinHeight: CGFloat = 44
+        let islandHeight: CGFloat = notchHeight + chinHeight
+        let size = NSSize(width: 400, height: islandHeight + 12)
+
         if notchPanel == nil {
-            let panel = NSPanel(
+            let panel = UnconstrainedNotchPanel(
                 contentRect: NSRect(origin: .zero, size: size),
-                styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
+                styleMask: [.nonactivatingPanel, .borderless],
                 backing: .buffered,
                 defer: false
             )
@@ -561,7 +615,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             panel.backgroundColor = .clear
             panel.hasShadow = false
             panel.ignoresMouseEvents = true
-            panel.level = .statusBar
+            panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
             panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
 
             let hosting = NSHostingView(rootView: NotchToastView(viewModel: toastState))
@@ -571,29 +625,28 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             self.notchPanel = panel
         }
 
-        guard let panel = notchPanel, let screen = NSScreen.main else { return }
-        let fullFrame = screen.frame
-        let safeTop = screen.safeAreaInsets.top
+        guard let panel = notchPanel else { return }
         let x = round(fullFrame.midX - size.width / 2)
-        let topInset = safeTop > 0 ? safeTop : 26
-        let y = round(fullFrame.maxY - topInset - size.height)
+        // Flush with (+1pt bleed into) the top edge of the screen so it merges seamlessly with the hardware notch
+        let y = round(fullFrame.maxY - size.height + 1)
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        panel.contentView?.frame = NSRect(origin: .zero, size: size)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
 
         if !toastState.isPresented {
-            Task { @MainActor [weak self] in
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.toastAnimationGeneration == gen else { return }
                 self.toastState.isPresented = true
             }
         }
 
+        guard !payload.isLoading else { return }
         toastDismissTask = Task { @MainActor [weak self, weak panel] in
             try? await Task.sleep(for: .seconds(2.6))
             guard let self, !Task.isCancelled, self.toastAnimationGeneration == gen else { return }
             self.toastState.isPresented = false
-            let exitWaitMs = Int((SkillemetryMotion.toastExitDuration * 1000).rounded()) + 35
-            try? await Task.sleep(for: .milliseconds(exitWaitMs))
+            try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled, self.toastAnimationGeneration == gen else { return }
             panel?.orderOut(nil)
         }
@@ -602,7 +655,18 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     // MARK: - On-Demand Full Library Window (`⌘⇧L` — Shows in Dock/⌘Tab While Open)
 
     func showLibraryWindow() {
-        NSApp.setActivationPolicy(.regular)
+        if NSApp.isActive, let libraryWindow, libraryWindow.isKeyWindow, libraryWindow.isVisible {
+            return
+        }
+
+        let signposter = activeInteractionSignposter
+        let phase: StaticString = libraryWindow == nil ? "Open Library Cold" : "Open Library Warm"
+        let interval = signposter?.beginInterval(phase)
+        defer { if let interval { signposter?.endInterval(phase, interval) } }
+
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
 
         if libraryWindow == nil {
             let hostingController = NSHostingController(rootView: LibraryWindowView(model: model))
@@ -619,10 +683,26 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         }
 
         libraryWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if !NSApp.isActive {
+            let activation = signposter?.beginInterval("Request Library Activation")
+            NSApp.activate(ignoringOtherApps: true)
+            if let activation { signposter?.endInterval("Request Library Activation", activation) }
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        activeInteractionSignposter?.emitEvent("Library Became Key")
+    }
+}
+
+/// NSPanel subclass that allows positioning flush at `screen.frame.maxY` over the MacBook notch
+/// without AppKit clamping the window below the menu bar.
+private final class UnconstrainedNotchPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
     }
 }

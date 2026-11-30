@@ -25,10 +25,31 @@ public struct SyncRunOptions: Sendable {
     }
 }
 
+public enum ShelfSyncPhase: Sendable {
+    case scanningSources
+    case consolidating
+    case linkingSkills
+    case buildingExports
+    case refreshingLibrary
+    case writingManifest
+
+    public var label: String {
+        switch self {
+        case .scanningSources: "Scanning sources…"
+        case .consolidating: "Consolidating skills…"
+        case .linkingSkills: "Linking skills…"
+        case .buildingExports: "Building exports…"
+        case .refreshingLibrary: "Refreshing Library…"
+        case .writingManifest: "Writing manifest…"
+        }
+    }
+}
+
 public struct ShelfSyncOutcome: Sendable {
     public var report: SyncReport
     public var result: ScanResult
     public var state: ShelfStateFile
+    public var fingerprintsByRealPath: [String: DirectoryFingerprint]
 }
 
 public struct ShelfSyncEngine: Sendable {
@@ -169,7 +190,17 @@ public struct ShelfSyncEngine: Sendable {
         return "\(home)/.\(harnessKey)/skills"
     }
 
-    public func runSync(options: SyncRunOptions = SyncRunOptions()) async throws -> ShelfSyncOutcome {
+    public func runSync(
+        options: SyncRunOptions = SyncRunOptions(),
+        onProgress: (@Sendable (ShelfSyncPhase) -> Void)? = nil
+    ) async throws -> ShelfSyncOutcome {
+        var lastPhase: ShelfSyncPhase?
+        func reportProgress(_ phase: ShelfSyncPhase) {
+            guard lastPhase != phase else { return }
+            lastPhase = phase
+            onProgress?(phase)
+        }
+
         let fm = FileManager.default
         let home = store.userHome
         var state = store.loadState()
@@ -188,6 +219,7 @@ public struct ShelfSyncEngine: Sendable {
         let exportRoot = ShelfStore.resolveRealPath(rawExportRoot)
 
         let scanner = SkillScanner(store: store)
+        reportProgress(.scanningSources)
         let initialScan = await scanner.scanMachineSkills(includeHomeRepositories: options.includeHomeRepositories)
 
         var skillsBySlug: [String: [Skill]] = [:]
@@ -262,6 +294,9 @@ public struct ShelfSyncEngine: Sendable {
         var fallbackSourceBySlug: [String: String] = [:]
 
         // Step 1: Consolidate scoped skills into canonical vault
+        if options.consolidate && !allScopedSlugs.isEmpty {
+            reportProgress(.consolidating)
+        }
         for slug in allScopedSlugs.sorted() {
             let candidates = skillsBySlug[slug] ?? []
             let vaultSkillDir = (vaultRoot as NSString).appendingPathComponent(slug)
@@ -370,6 +405,7 @@ public struct ShelfSyncEngine: Sendable {
                     }
                 }
 
+                reportProgress(.buildingExports)
                 let artifact = try buildExportBundle(
                     id: hKey,
                     label: HarnessCatalog.appLabel(for: hKey),
@@ -384,6 +420,7 @@ public struct ShelfSyncEngine: Sendable {
                 continue
             }
 
+            reportProgress(.linkingSkills)
             if hKey == "claude-desktop" {
                 for slug in desiredSet.sorted() {
                     let src = fallbackSourceBySlug[slug] ?? "\(vaultRoot)/\(slug)"
@@ -510,6 +547,7 @@ public struct ShelfSyncEngine: Sendable {
         // Step 3: Build export folder + .zip for every synced Skill Set
         var currentSets = state.skillSets ?? []
         for set in setsToSync {
+            reportProgress(.buildingExports)
             let artifact = try buildExportBundle(
                 id: set.id,
                 label: set.name,
@@ -537,13 +575,18 @@ public struct ShelfSyncEngine: Sendable {
         try store.saveState(state)
 
         // Step 4: Refresh scan & write VaultManifest
-        let updatedScan = await scanner.scanMachineSkills(includeHomeRepositories: options.includeHomeRepositories)
+        reportProgress(.refreshingLibrary)
+        let (updatedScan, fingerprints) = await scanner.scanMachineSkillsWithFingerprints(
+            includeHomeRepositories: options.includeHomeRepositories
+        )
+        reportProgress(.writingManifest)
         let vaultSkills = updatedScan.skills.filter {
             let parent = (ShelfStore.resolveRealPath(PathUtils.expandTilde($0.realPath, home: home)) as NSString).deletingLastPathComponent
             return parent == vaultRoot || parent == rawVaultRoot
         }
         let manifestEntries = vaultSkills.map { s -> VaultManifestSkillEntry in
-            let fp = SkillScanner.computeDirectoryFingerprint(at: PathUtils.expandTilde(s.realPath, home: home))
+            let fp = fingerprints[s.realPath]
+                ?? SkillScanner.computeDirectoryFingerprint(at: PathUtils.expandTilde(s.realPath, home: home))
             return VaultManifestSkillEntry(
                 slug: s.slug,
                 name: s.name,
@@ -579,7 +622,12 @@ public struct ShelfSyncEngine: Sendable {
             warnings: warnings
         )
 
-        return ShelfSyncOutcome(report: report, result: updatedScan, state: state)
+        return ShelfSyncOutcome(
+            report: report,
+            result: updatedScan,
+            state: state,
+            fingerprintsByRealPath: fingerprints
+        )
     }
 
     public func exportSingleSkillZip(skill: Skill) throws -> String {
