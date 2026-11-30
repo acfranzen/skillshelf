@@ -67,7 +67,7 @@ enum UISnapshotRenderer {
 
         // 5. Side-by-Side Diff Sheet (Dark Mode)
         if let drift = model.issues.first(where: { $0.type == .drift && $0.locations.count >= 2 }) {
-            model.showDiff(for: drift)
+            await model.showDiff(for: drift)?.value
             if let ctx = model.activeDiffContext {
                 await captureDirectSheetSnapshot(
                     SkillDiffInspectorSheet(context: ctx, model: model, onClose: {}),

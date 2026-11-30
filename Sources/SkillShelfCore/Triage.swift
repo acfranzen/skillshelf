@@ -210,19 +210,25 @@ public struct SkillTriage: Sendable {
     }
 
     public func resetDismissedIssues() {
-        var state = store.loadState()
-        state.dismissedIssues = []
-        try? store.saveState(state)
+        _ = try? updateDismissedIssues(dismissing: nil)
     }
 
     public func dismissIssue(issueId: String) {
+        _ = try? updateDismissedIssues(dismissing: issueId)
+    }
+
+    public func updateDismissedIssues(dismissing issueId: String?) throws -> ShelfStateFile {
         var state = store.loadState()
-        var current = state.dismissedIssues ?? []
-        if !current.contains(issueId) {
+        if let issueId {
+            var current = state.dismissedIssues ?? []
+            guard !current.contains(issueId) else { return state }
             current.append(issueId)
             state.dismissedIssues = current
-            try? store.saveState(state)
+        } else {
+            state.dismissedIssues = []
         }
+        try store.saveState(state)
+        return state
     }
 
     public func computeDiff(fileA: String, fileB: String) -> SkillDiffResult {

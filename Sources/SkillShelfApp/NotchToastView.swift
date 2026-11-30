@@ -19,10 +19,21 @@ struct NotchToastView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: viewModel.payload.symbol)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(viewModel.payload.isWarning ? Color.orange : Color.accentColor)
-                .frame(width: 24, height: 24)
+            Group {
+                if viewModel.payload.isLoading {
+                    if let progress = viewModel.payload.progress {
+                        ProgressView(value: progress)
+                    } else {
+                        ProgressView()
+                    }
+                } else {
+                    Image(systemName: viewModel.payload.symbol)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(viewModel.payload.isWarning ? Color.orange : Color.accentColor)
+                }
+            }
+            .controlSize(.small)
+            .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(viewModel.payload.title)

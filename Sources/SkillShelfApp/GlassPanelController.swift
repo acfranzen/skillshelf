@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Carbon
+import os
 import UserNotifications
 import SkillShelfCore
 
@@ -140,6 +141,16 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     private var toastAnimationGeneration: Int = 0
     private var menuPanelAnimationGeneration: Int = 0
     private var didRequestNotificationAuth: Bool = false
+    private var interactionEventMonitor: Any?
+
+    private static let interactionSignposter: OSSignposter? = CommandLine.arguments.contains("--trace-interactions")
+        ? OSSignposter(subsystem: "com.skillemetry.skillshelf", category: "Window Interaction")
+        : nil
+
+    private var activeInteractionSignposter: OSSignposter? {
+        guard let signposter = Self.interactionSignposter, signposter.isEnabled else { return nil }
+        return signposter
+    }
 
     private static var canUseUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -168,6 +179,21 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     }
 
     func setup() {
+        if let signposter = Self.interactionSignposter, interactionEventMonitor == nil {
+            interactionEventMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .leftMouseUp, .keyDown]
+            ) { event in
+                if signposter.isEnabled {
+                    switch event.type {
+                    case .leftMouseDown: signposter.emitEvent("Input Mouse Down")
+                    case .leftMouseUp: signposter.emitEvent("Input Mouse Up")
+                    case .keyDown: signposter.emitEvent("Input Key Down")
+                    default: break
+                    }
+                }
+                return event
+            }
+        }
         setupStatusItem()
         setupNotificationsIfAvailable()
         GlobalHotKeyCenter.shared.onQuickLauncher = { [weak self] in
@@ -190,7 +216,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             button.title = ""
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
         self.statusItem = item
     }
@@ -256,6 +282,11 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     }
 
     func showMenuPanel() {
+        let signposter = activeInteractionSignposter
+        let phase: StaticString = menuPanel == nil ? "Open Menu Cold" : "Open Menu Warm"
+        let interval = signposter?.beginInterval(phase)
+        defer { if let interval { signposter?.endInterval(phase, interval) } }
+
         updates.checkIfDue()
         launcherPanel?.orderOut(nil)
 
@@ -501,6 +532,12 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             panel.orderOut(nil)
             return
         }
+
+        let signposter = activeInteractionSignposter
+        let phase: StaticString = launcherPanel == nil ? "Open Launcher Cold" : "Open Launcher Warm"
+        let interval = signposter?.beginInterval(phase)
+        defer { if let interval { signposter?.endInterval(phase, interval) } }
+
         if !model.isMenuPinned {
             menuPanel?.orderOut(nil)
         }
@@ -602,6 +639,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             }
         }
 
+        guard !payload.isLoading else { return }
         toastDismissTask = Task { @MainActor [weak self, weak panel] in
             try? await Task.sleep(for: .seconds(2.6))
             guard let self, !Task.isCancelled, self.toastAnimationGeneration == gen else { return }
@@ -616,7 +654,18 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     // MARK: - On-Demand Full Library Window (`⌘⇧L` — Shows in Dock/⌘Tab While Open)
 
     func showLibraryWindow() {
-        NSApp.setActivationPolicy(.regular)
+        if NSApp.isActive, let libraryWindow, libraryWindow.isKeyWindow, libraryWindow.isVisible {
+            return
+        }
+
+        let signposter = activeInteractionSignposter
+        let phase: StaticString = libraryWindow == nil ? "Open Library Cold" : "Open Library Warm"
+        let interval = signposter?.beginInterval(phase)
+        defer { if let interval { signposter?.endInterval(phase, interval) } }
+
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
 
         if libraryWindow == nil {
             let hostingController = NSHostingController(rootView: LibraryWindowView(model: model))
@@ -633,10 +682,18 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         }
 
         libraryWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if !NSApp.isActive {
+            let activation = signposter?.beginInterval("Request Library Activation")
+            NSApp.activate(ignoringOtherApps: true)
+            if let activation { signposter?.endInterval("Request Library Activation", activation) }
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        activeInteractionSignposter?.emitEvent("Library Became Key")
     }
 }

@@ -82,7 +82,7 @@ enum SkillemetryMotion {
     }
 }
 
-/// Tactile press feedback (`scale(0.97)`, 120ms strong ease-out) for custom pill/chip/row buttons.
+/// Immediate press feedback with an eased release for custom buttons.
 struct TactilePressButtonStyle: ButtonStyle {
     var pressedScale: CGFloat = 0.97
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -91,7 +91,7 @@ struct TactilePressButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1.0)
             .opacity(configuration.isPressed ? 0.88 : 1.0)
-            .animation(SkillemetryMotion.press, value: configuration.isPressed)
+            .animation(configuration.isPressed ? nil : SkillemetryMotion.press, value: configuration.isPressed)
     }
 }
 
@@ -144,8 +144,10 @@ struct FastModalHost<ModalContent: View>: View {
                         .onTapGesture { onDismiss() }
                         .transition(isInstant ? .identity : .opacity)
 
+                    let topClearance: CGFloat = 16
+                    let bottomClearance: CGFloat = 24
                     let w = min(maxWidth, max(360, proxy.size.width - 48))
-                    let h = min(maxHeight, max(300, proxy.size.height - 48))
+                    let h = min(maxHeight, max(300, proxy.size.height - topClearance - bottomClearance))
 
                     modalContent()
                         .frame(width: w, height: h)
@@ -160,13 +162,14 @@ struct FastModalHost<ModalContent: View>: View {
                         )
                         .shadow(color: .black.opacity(colorScheme == .dark ? 0.52 : 0.24), radius: 28, y: 12)
                         .compositingGroup()
+                        .padding(.top, topClearance)
+                        .padding(.bottom, bottomClearance)
                         .transition(modalTransition)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(activeAnimation, value: isPresented)
         }
-        .ignoresSafeArea(.container, edges: .top)
         .allowsHitTesting(isPresented)
     }
 }
@@ -174,12 +177,18 @@ struct FastModalHost<ModalContent: View>: View {
 /// Identifiable-item variant of `FastModalHost` that keeps the outgoing item alive during the 110ms exit animation.
 struct FastItemModalHost<Item: Identifiable, ModalContent: View>: View {
     let item: Item?
+    var itemRevision = 0
     let maxWidth: CGFloat
     let maxHeight: CGFloat
     let onDismiss: () -> Void
     @ViewBuilder let modalContent: (Item) -> ModalContent
 
     @State private var retainedItem: Item?
+
+    private struct ItemRevision: Equatable {
+        let id: Item.ID?
+        let revision: Int
+    }
 
     var body: some View {
         FastModalHost(
@@ -193,12 +202,7 @@ struct FastItemModalHost<Item: Identifiable, ModalContent: View>: View {
                 modalContent(current)
             }
         }
-        .onChange(of: item?.id) { _, _ in
-            if let item {
-                retainedItem = item
-            }
-        }
-        .onAppear {
+        .onChange(of: ItemRevision(id: item?.id, revision: itemRevision), initial: true) {
             if let item {
                 retainedItem = item
             }

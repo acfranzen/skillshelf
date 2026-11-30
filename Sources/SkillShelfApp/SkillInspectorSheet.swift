@@ -53,9 +53,10 @@ struct SkillDetailPane: View {
     }
 
     private var hasVariantDrift: Bool {
-        guard allVariants.count > 1 else { return false }
-        let prompts = Set(allVariants.map { $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines) })
-        return prompts.count > 1 || allVariants.contains { v in v.apps.contains { $0.drifted == true } }
+        let variants = allVariants
+        guard variants.count > 1 else { return false }
+        return variants.contains { $0.apps.contains { $0.drifted == true } }
+            || Set(variants.map { $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines) }).count > 1
     }
 
     private var repoInfo: SkillRepoInfo? {
@@ -120,11 +121,6 @@ struct SkillDetailPane: View {
             bottomFooterBar
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: skill.id) {
-            showingPublishPopover = false
-            showingHistoryPopover = false
-            showingUpstreamDiffSheet = false
-        }
     }
 
     // MARK: - Top Header Bar
@@ -168,9 +164,7 @@ struct SkillDetailPane: View {
                             .fontWeight(.medium)
                     }
                     Text("·")
-                    Text("\(max(1, skill.fileCount)) file\(skill.fileCount == 1 ? "" : "s")")
-                    Text("·")
-                    Text(PathUtils.formatBytes(skill.sizeBytes))
+                    Text("\(promptLineCount) line\(promptLineCount == 1 ? "" : "s")")
                     Text("·")
                     Text("Updated \(formattedDate(skill.updatedAt))")
                 }
@@ -182,17 +176,14 @@ struct SkillDetailPane: View {
 
             Spacer(minLength: 12)
 
-            if skill.invalid != true {
-                versionHeaderControls
-                    .id(skill.id)
-            }
+            if skill.invalid != true { versionHeaderControls }
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 18)
         .background(.bar)
     }
 
-    // MARK: - Skill Versions
+    // MARK: - Invisible Versioning Header Controls (Publish + History)
 
     private var versionSummary: SkillVersionSummary {
         model.versionSummary(for: skill)
@@ -203,10 +194,16 @@ struct SkillDetailPane: View {
         return "v\(nextNum)"
     }
 
+    private var promptLineCount: Int {
+        let trimmed = skill.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        return trimmed.components(separatedBy: .newlines).count
+    }
+
     private var versionHeaderControls: some View {
         let summary = versionSummary
         let isUpdatingThis = model.isUpdatingSkillsShSlug == skill.slug
-        let isLoadingVersion = model.cachedVersionSummary(for: skill) == nil
+        let isLoadingVersion = skill.invalid != true && model.cachedVersionSummary(for: skill) == nil
         let versionWork = model.versionOperationSlug == skill.slug
             ? model.versionOperationTitle
             : (isLoadingVersion ? "Loading versions…" : nil)
@@ -413,7 +410,7 @@ struct SkillDetailPane: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
-                        .disabled(!model.canEditSkillVersions)
+                        .disabled(isUpdatingThis)
                     }
                 }
                 .padding(12)
@@ -442,7 +439,7 @@ struct SkillDetailPane: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
-                    .disabled(!model.canEditSkillVersions)
+                    .disabled(isUpdatingThis)
 
                     Button {
                         Task {
@@ -456,7 +453,7 @@ struct SkillDetailPane: View {
                     .buttonStyle(.borderedProminent)
                     .tint(Color.blue)
                     .controlSize(.regular)
-                    .disabled(!model.canEditSkillVersions)
+                    .disabled(isUpdatingThis)
                 }
                 .padding(12)
                 .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -547,7 +544,7 @@ struct SkillDetailPane: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(!model.canEditSkillVersions)
+                        .disabled(isUpdatingThis)
                     } else {
                         Button(model.isCheckingSkillsShUpdates ? "Checking…" : "Check Updates") {
                             Task {
@@ -556,7 +553,7 @@ struct SkillDetailPane: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(!model.canEditSkillVersions)
+                        .disabled(model.isCheckingSkillsShUpdates)
                     }
                 }
 
@@ -571,7 +568,7 @@ struct SkillDetailPane: View {
                 } else if commits == nil || refreshingUpstreamHistory == historyKey {
                     ProgressView("Loading upstream history…").controlSize(.small)
                 }
-                if historyError == nil && refreshingUpstreamHistory != historyKey && commits?.isEmpty == true {
+                if commits?.isEmpty == true {
                     Text("No upstream commits found.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
@@ -658,7 +655,6 @@ struct SkillDetailPane: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color.blue)
-                .disabled(!model.canEditSkillVersions)
             }
             .padding(18)
             .background(.bar)
@@ -716,34 +712,114 @@ struct SkillDetailPane: View {
         }
     }
 
+    private var inspectorIconTooltip: String {
+        let summary = versionSummary
+        guard summary.provenance.kind == .skillsSh else {
+            return skill.store.label
+        }
+        let repo = summary.provenance.sourceRef ?? "skills.sh"
+        if summary.isForkedFromSkillsSh {
+            let ver = summary.currentVersion?.label ?? "v1"
+            return "Forked from a skills.sh skill originally maintained in \(repo) — now tracking your own versions (\(ver))."
+        }
+        switch summary.state {
+        case .updateAvailable:
+            return "This skill is a skills.sh skill maintained from \(repo). An update is available."
+        case .localEdits:
+            return "This skill is a skills.sh skill maintained from \(repo), with local edits."
+        default:
+            return "This skill is a skills.sh skill maintained from \(repo) (up to date)."
+        }
+    }
+
     private var skillIconBadge: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(Color.accentColor.gradient)
-                .frame(width: 44, height: 44)
-            if let appKey = skill.store.appKey {
-                BrandIconView(appKey: appKey, size: 22)
-                    .foregroundStyle(.white)
-            } else if repoInfo != nil || skill.store.key.hasPrefix("workspace:") {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white)
-            } else {
-                BrandIconView(appKey: "skills.sh", size: 20)
-                    .foregroundStyle(.white)
+        let summary = versionSummary
+        let isSkillsSh = summary.provenance.kind == .skillsSh
+        let barCutoutColor = colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color(nsColor: .controlBackgroundColor)
+
+        return ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                if isSkillsSh {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(white: 0.14), Color(white: 0.08)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 44, height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                        )
+                    BrandIconView(appKey: "skills.sh", size: 18)
+                        .foregroundStyle(.white)
+                } else {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.accentColor.gradient)
+                        .frame(width: 44, height: 44)
+                    if let appKey = skill.store.appKey {
+                        BrandIconView(appKey: appKey, size: 20)
+                            .foregroundStyle(.white)
+                    } else if repoInfo != nil || skill.store.key.hasPrefix("workspace:") {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(.white)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                }
+            }
+
+            if isSkillsSh {
+                Group {
+                    if summary.isForkedFromSkillsSh {
+                        ZStack {
+                            Circle().fill(Color.purple).frame(width: 18, height: 18)
+                            Image(systemName: "tuningfork")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .overlay(Circle().strokeBorder(barCutoutColor, lineWidth: 2))
+                    } else if summary.state == .updateAvailable {
+                        ZStack {
+                            Circle().fill(Color.accentColor).frame(width: 18, height: 18)
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .overlay(Circle().strokeBorder(barCutoutColor, lineWidth: 2))
+                    } else if summary.state == .localEdits {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 12, height: 12)
+                            .overlay(Circle().strokeBorder(barCutoutColor, lineWidth: 2))
+                    } else {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 12, height: 12)
+                            .overlay(Circle().strokeBorder(barCutoutColor, lineWidth: 2))
+                    }
+                }
+                .offset(x: 4, y: 4)
             }
         }
+        .help(inspectorIconTooltip)
     }
 
     // MARK: - Multi-Location Switcher Bar
 
     private var multiLocationSwitcherBar: some View {
-        HStack(spacing: 12) {
+        let hasDrift = hasVariantDrift
+        return HStack(spacing: 12) {
             Text("Locations (\(allVariants.count))")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.secondary)
 
-            if hasVariantDrift {
+            if hasDrift {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11.5))
@@ -779,15 +855,17 @@ struct SkillDetailPane: View {
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                                         .strokeBorder(isCurrent ? Color.accentColor : cardBorderColor, lineWidth: 1)
                                 )
+                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                         .buttonStyle(TactilePressButtonStyle())
+                        .accessibilityAddTraits(isCurrent ? .isSelected : [])
                     }
                 }
             }
 
             Spacer()
 
-            if hasVariantDrift && allVariants.count >= 2 {
+            if hasDrift && allVariants.count >= 2 {
                 Button("Compare Drift…") {
                     model.showDiffBetweenVariants(allVariants[0], allVariants[1])
                 }
@@ -879,7 +957,8 @@ struct SkillDetailPane: View {
 
                 Spacer()
 
-                Text("\(skill.activeHarnessCount) active")
+                let activeCount = model.skillAppEntries(for: skill).count { $0.enabled && $0.kind != .broken }
+                Text("\(activeCount) active")
                     .font(.system(size: 13.5))
                     .foregroundStyle(.secondary)
             }
@@ -888,9 +967,7 @@ struct SkillDetailPane: View {
                 let universalKeys = HarnessCatalog.nativeSharedAgentsApps
                 let universalApps = model.primaryHarnesses.filter { universalKeys.contains($0.key) }
                 let dedicatedApps = model.primaryHarnesses.filter { !universalKeys.contains($0.key) }
-                let isUniversalActive = skill.apps.contains {
-                    universalKeys.contains($0.app) && $0.enabled && $0.kind != .broken
-                }
+                let isUniversalActive = universalApps.contains { model.isSkillEnabled(skill, in: $0.key) }
 
                 VStack(alignment: .leading, spacing: 14) {
                     // Universal Harnesses Card
@@ -921,6 +998,7 @@ struct SkillDetailPane: View {
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .tint(Color.accentColor)
+                            .disabled(!model.canMutateLibrary)
                         }
 
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 8)], alignment: .leading, spacing: 8) {
@@ -1017,8 +1095,8 @@ struct SkillDetailPane: View {
     }
 
     private func harnessSwitchRow(_ app: DetectedApp) -> some View {
-        let entry = skill.apps.first { $0.app == app.key }
-        let isEnabled = entry?.enabled == true && entry?.kind != .broken
+        let entry = model.skillAppEntries(for: skill).first { $0.app == app.key }
+        let isEnabled = model.isSkillEnabled(skill, in: app.key)
         let pathText = entry?.path ?? "\(app.path)/\(skill.slug)"
 
         return HStack(spacing: 12) {
@@ -1059,6 +1137,7 @@ struct SkillDetailPane: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .tint(Color.accentColor)
+            .disabled(!model.canMutateLibrary)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
@@ -1085,13 +1164,12 @@ struct SkillDetailPane: View {
 
                 Spacer()
 
-                Picker("Format", selection: $showRawPrompt) {
+                Picker("Instructions Format", selection: $showRawPrompt) {
                     Text("Rendered").tag(false)
                     Text("Raw").tag(true)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .controlSize(.regular)
                 .frame(width: 154)
 
                 Button {
@@ -1162,11 +1240,10 @@ struct SkillDetailPane: View {
                 Button("Copy Skill Path") {
                     model.copyToPasteboard(skill.realPath, label: "Path")
                 }
-                if let zipURL = model.prepareSkillZipURL(skill) {
-                    Button("Reveal .zip Archive") {
-                        model.store.revealInFinder(zipURL.path)
-                    }
+                Button("Reveal .zip Archive") {
+                    model.revealSkillZip(skill)
                 }
+                .disabled(!model.canMutateLibrary)
                 Divider()
                 Button("Delete Skill…", role: .destructive) {
                     model.requestDeleteSkill(skill)
@@ -1179,6 +1256,13 @@ struct SkillDetailPane: View {
             .buttonStyle(.bordered)
             .controlSize(.large)
             .help("More actions")
+
+            if model.isSkillMutationPending(skill), let progress = model.pendingMutation {
+                ProgressView(progress).controlSize(.small)
+            } else if model.revealingSkillZipID == skill.id, let progress = model.exportProgress {
+                ProgressView(progress)
+                    .controlSize(.small)
+            }
 
             Spacer()
 
