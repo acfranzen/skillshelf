@@ -180,7 +180,7 @@ struct MenuBarPopoverView: View {
                 Text("SkillShelf")
                     .font(.headline)
                     .lineLimit(1)
-                Text("\(model.uniqueSkillCount) skills · \(model.scanResult.summary.totalApps) harnesses")
+                Text(model.syncProgress ?? model.pendingMutation ?? (model.isScanning ? model.rescanActionTitle : "\(model.uniqueSkillCount) skills · \(model.scanResult.summary.totalApps) harnesses"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -197,7 +197,8 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(model.isScanning)
+                .disabled(model.isScanning || model.isSyncing)
+                .accessibilityLabel(model.rescanActionTitle)
                 .help(model.rescanActionHelp)
 
                 Button {
@@ -207,7 +208,7 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(model.isSyncing)
+                .disabled(!model.canMutateLibrary || model.isFindingSkills)
                 .help(model.syncActionHelp)
 
                 Button {
@@ -479,7 +480,10 @@ struct MenuBarPopoverView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 3) {
-                    if items.isEmpty {
+                    if items.isEmpty && model.isFindingSkills {
+                        ProgressView("Finding skills…")
+                            .padding(.vertical, 24)
+                    } else if items.isEmpty {
                         ContentUnavailableView.search(text: model.menuSearchText)
                             .padding(.vertical, 24)
                     } else {
@@ -505,29 +509,33 @@ struct MenuBarPopoverView: View {
         let isKeyboardHighlighted = index == clampedSelectedIndex
 
         return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(skill.name)
-                        .font(.callout.weight(isQuickLooking ? .semibold : .medium))
-                        .lineLimit(1)
-                    if skill.hasAttention {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-                }
-                Text(skill.store.label)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture {
+            Button {
                 toggleQuickLook(for: skill)
+            } label: {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(skill.name)
+                            .font(.callout.weight(isQuickLooking ? .semibold : .medium))
+                            .lineLimit(1)
+                        if skill.hasAttention {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Text(skill.store.label)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 1))
+            .accessibilityAddTraits(isQuickLooking ? .isSelected : [])
 
             HStack(spacing: 4) {
+                if model.isSkillMutationPending(skill) { SkillMutationProgress() }
                 ForEach(topToggleApps) { app in
                     let isOn = model.isSkillEnabled(skill, in: app.key)
                     Button {
@@ -542,6 +550,7 @@ struct MenuBarPopoverView: View {
                             )
                     }
                     .buttonStyle(TactilePressButtonStyle())
+                    .disabled(!model.canMutateLibrary)
                     .help("\(app.label): \(isOn ? "Active" : "Disabled")")
                 }
             }
@@ -582,7 +591,7 @@ struct MenuBarPopoverView: View {
             Toggle(
                 "Auto-Sync",
                 isOn: Binding(
-                    get: { model.state.syncSettings?.autoSyncWatcher ?? false },
+                    get: { model.autoSyncWatcherEnabled },
                     set: { model.setAutoSyncWatcher($0) }
                 )
             )
@@ -590,6 +599,7 @@ struct MenuBarPopoverView: View {
             .controlSize(.mini)
             .font(.caption)
             .help("Automatically sync saved Skill Sets when local skill files change")
+            .disabled(!model.canMutateLibrary)
 
             Toggle(
                 "Alerts",
@@ -602,6 +612,7 @@ struct MenuBarPopoverView: View {
             .controlSize(.mini)
             .font(.caption)
             .help("macOS notifications for new skills and flagged drift or broken links")
+            .disabled(!model.canMutateLibrary)
 
             Toggle(
                 "Login",
@@ -614,6 +625,7 @@ struct MenuBarPopoverView: View {
             .controlSize(.mini)
             .font(.caption)
             .help("Start SkillShelf quietly in the menu bar when you log in")
+            .disabled(model.isChangingLaunchAtLogin)
 
             Spacer(minLength: 4)
 
@@ -721,6 +733,7 @@ struct MenuBarPopoverView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
+                    if model.isSkillMutationPending(skill) { SkillMutationProgress() }
                     ForEach(model.primaryHarnesses.prefix(10)) { app in
                         let enabled = model.isSkillEnabled(skill, in: app.key)
                         Button {
@@ -741,6 +754,7 @@ struct MenuBarPopoverView: View {
                             )
                         }
                         .buttonStyle(TactilePressButtonStyle())
+                        .disabled(!model.canMutateLibrary)
                         .help("\(enabled ? "Disable" : "Enable") in \(app.label)")
                     }
                 }

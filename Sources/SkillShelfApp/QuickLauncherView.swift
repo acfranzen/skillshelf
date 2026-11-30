@@ -55,7 +55,10 @@ struct QuickLauncherView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 2) {
-                            if results.isEmpty {
+                            if results.isEmpty && model.isFindingSkills {
+                                ProgressView("Finding skills…")
+                                    .padding(.vertical, 36)
+                            } else if results.isEmpty {
                                 ContentUnavailableView.search(text: model.launcherQuery)
                                     .padding(.vertical, 36)
                             } else {
@@ -136,10 +139,15 @@ struct QuickLauncherView: View {
                     Button {
                         model.requestToggleSkillMaster(skill, requireConfirmationOnDisable: false)
                     } label: {
-                        shortcutHint("⌘T", "Toggle")
+                        if model.isSkillMutationPending(skill) {
+                            SkillMutationProgress()
+                        } else {
+                            shortcutHint("⌘T", "Toggle")
+                        }
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut("t", modifiers: [.command])
+                    .disabled(!model.canMutateLibrary)
 
                     Button {
                         model.copyToPasteboard(skill.prompt, label: "Prompt")
@@ -254,6 +262,7 @@ struct QuickLauncherView: View {
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.mini)
+                            .disabled(!model.canMutateLibrary)
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 6)

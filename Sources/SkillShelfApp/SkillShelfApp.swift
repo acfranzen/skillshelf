@@ -35,11 +35,11 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
 
         setupMainMenu()
         coordinator.setup()
-        appModel.start(launchArguments: args)
+        let startup = appModel.start(launchArguments: args)
 
         if let snapshotDir = snapshotDirArg {
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(900))
+                await startup.value
                 await UISnapshotRenderer.renderAll(model: appModel, outputDir: snapshotDir)
                 NSApp.terminate(nil)
             }
@@ -185,19 +185,19 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func newSkillSetAction() {
-        shell.showLibraryWindow()
         model.editingSkillSet = nil
         model.showingSkillSetSheet = true
+        shell.showLibraryWindow()
     }
 
     @objc private func addHarnessAction() {
-        shell.showLibraryWindow()
         model.showingAddHarnessSheet = true
+        shell.showLibraryWindow()
     }
 
     @objc private func watchFoldersAction() {
-        shell.showLibraryWindow()
         model.showingWatchFoldersSheet = true
+        shell.showLibraryWindow()
     }
 
     @objc private func rescanMenuAction() {
@@ -209,36 +209,36 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func commandKMenuAction() {
-        shell.showLibraryWindow()
         model.showingCommandK = true
+        shell.showLibraryWindow()
     }
 
     @objc private func showCardsView() {
-        shell.showLibraryWindow()
         if model.sidebarSelection == .attention { model.sidebarSelection = .all }
         model.browserLayoutMode = .cards
+        shell.showLibraryWindow()
     }
 
     @objc private func showListView() {
-        shell.showLibraryWindow()
         if model.sidebarSelection == .attention { model.sidebarSelection = .all }
         model.browserLayoutMode = .list
+        shell.showLibraryWindow()
     }
 
     @objc private func showMatrixView() {
-        shell.showLibraryWindow()
         if model.sidebarSelection == .attention { model.sidebarSelection = .all }
         model.browserLayoutMode = .matrix
+        shell.showLibraryWindow()
     }
 
     @objc private func showFlaggedView() {
-        shell.showLibraryWindow()
         model.sidebarSelection = .attention
+        shell.showLibraryWindow()
     }
 
     @objc private func toggleInspectorAction() {
-        shell.showLibraryWindow()
         model.isInspectorPresented.toggle()
+        shell.showLibraryWindow()
     }
 
     @objc private func openLibraryMenuAction() {

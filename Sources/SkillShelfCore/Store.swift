@@ -4,10 +4,12 @@ import AppKit
 public struct ToggleSkillResult: Sendable {
     public var success: Bool
     public var error: String?
+    public var appChanges: [String: [SkillAppEntry]]
 
-    public init(success: Bool, error: String? = nil) {
+    public init(success: Bool, error: String? = nil, appChanges: [String: [SkillAppEntry]] = [:]) {
         self.success = success
         self.error = error
+        self.appChanges = appChanges
     }
 }
 
@@ -164,12 +166,17 @@ public struct ShelfStore: Sendable {
     }
 
     public func syncSkillToClaudeDesktop(skill: Skill, enable: Bool) -> Bool {
+        syncClaudeDesktopSkill(skill: skill, enable: enable) != nil
+    }
+
+    private func syncClaudeDesktopSkill(skill: Skill, enable: Bool) -> String? {
         let fm = FileManager.default
         let sessionsRoot = "\(userHome)/Library/Application Support/Claude/local-agent-mode-sessions/skills-plugin"
         guard fm.fileExists(atPath: sessionsRoot),
               let orgs = try? fm.contentsOfDirectory(atPath: sessionsRoot)
-        else { return false }
+        else { return nil }
 
+        var updatedPath: String?
         for org in orgs where !org.hasPrefix(".") {
             let orgPath = (sessionsRoot as NSString).appendingPathComponent(org)
             guard let users = try? fm.contentsOfDirectory(atPath: orgPath) else { continue }
@@ -213,12 +220,13 @@ public struct ShelfStore: Sendable {
                     jsonObj["lastUpdated"] = Int(Date().timeIntervalSince1970 * 1000)
                     let outData = try JSONSerialization.data(withJSONObject: jsonObj, options: [.prettyPrinted, .sortedKeys])
                     try atomicWrite(data: outData, to: manifestPath)
+                    if updatedPath == nil { updatedPath = destSkillDir }
                 } catch {
                     continue
                 }
             }
         }
-        return true
+        return updatedPath
     }
 
     public func toggleSkillApp(
@@ -230,10 +238,22 @@ public struct ShelfStore: Sendable {
         guard let targetSkill = scanResult.skills.first(where: { $0.id == skillId }) else {
             return ToggleSkillResult(success: false, error: "Skill not found in current scan.")
         }
+        return toggleSkillApp(skill: targetSkill, app: app, enabled: enabled, scanResult: scanResult)
+    }
+
+    public func toggleSkillApp(skill targetSkill: Skill, app: String, enabled: Bool, scanResult: ScanResult) -> ToggleSkillResult {
+        let skillId = targetSkill.id
+        let appEntry = targetSkill.apps.first { $0.app == app }
+        func confirmed(path: String, kind: SkillAppKind) -> ToggleSkillResult {
+            let entry = SkillAppEntry(app: app, path: PathUtils.toTilde(path, home: userHome), kind: kind, enabled: enabled)
+            return ToggleSkillResult(success: true, appChanges: [skillId: [entry]])
+        }
 
         if app == "claude-desktop" {
-            let ok = syncSkillToClaudeDesktop(skill: targetSkill, enable: enabled)
-            return ToggleSkillResult(success: ok, error: ok ? nil : "Claude Desktop skills folder was not found.")
+            if let path = syncClaudeDesktopSkill(skill: targetSkill, enable: enabled) {
+                return confirmed(path: path, kind: .copy)
+            }
+            return ToggleSkillResult(success: false, error: "Claude Desktop skills folder was not found.")
         }
 
         var state = loadState()
@@ -277,13 +297,11 @@ public struct ShelfStore: Sendable {
                 cloudMap[app] = currentSlugs.sorted()
                 state.cloudTargetSkills = cloudMap
                 try saveState(state)
-                return ToggleSkillResult(success: true)
+                return confirmed(path: destSkillDir, kind: .copy)
             } catch {
                 return ToggleSkillResult(success: false, error: error.localizedDescription)
             }
         }
-
-        let appEntry = targetSkill.apps.first { $0.app == app }
 
         if !enabled {
             guard let appEntry else {
@@ -293,6 +311,10 @@ public struct ShelfStore: Sendable {
             let isLink = Self.isSymbolicLink(atPath: fullAppPath)
 
             if !isLink && !fm.fileExists(atPath: fullAppPath) {
+                // Keep the original link target or quarantine path on a repeated disable.
+                if let prior = state.disabledSkills.first(where: { $0.skillId == skillId && $0.app == app }) {
+                    return confirmed(path: prior.originalPath, kind: prior.isSymlink ? .link : .copy)
+                }
                 // Virtual shared skill entry (e.g. ~/.agents/skills auto-loaded by Codex/Cursor/Gemini)
                 state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
                 state.disabledSkills.append(
@@ -307,8 +329,12 @@ public struct ShelfStore: Sendable {
                         disabledAt: now
                     )
                 )
-                try? saveState(state)
-                return ToggleSkillResult(success: true)
+                do {
+                    try saveState(state)
+                    return confirmed(path: fullAppPath, kind: .link)
+                } catch {
+                    return ToggleSkillResult(success: false, error: error.localizedDescription)
+                }
             }
 
             do {
@@ -370,7 +396,7 @@ public struct ShelfStore: Sendable {
                     }
                 }
                 try saveState(state)
-                return ToggleSkillResult(success: true)
+                return confirmed(path: fullAppPath, kind: isLink ? .link : .copy)
             } catch {
                 return ToggleSkillResult(success: false, error: error.localizedDescription)
             }
@@ -384,6 +410,12 @@ public struct ShelfStore: Sendable {
                 try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
                 if disabledRecord.isSymlink, let target = disabledRecord.symlinkTarget, !target.isEmpty {
                     let expandedTarget = PathUtils.expandTilde(target, home: userHome)
+                    let destinationPath = expandedTarget.hasPrefix("/")
+                        ? expandedTarget
+                        : (parentDir as NSString).appendingPathComponent(expandedTarget)
+                    guard fm.fileExists(atPath: destinationPath) else {
+                        return ToggleSkillResult(success: false, error: "Source skill folder is missing on disk. Repair or remove the broken shortcut instead.")
+                    }
                     if fm.fileExists(atPath: originalFullPath) || Self.isSymbolicLink(atPath: originalFullPath) {
                         try fm.removeItem(atPath: originalFullPath)
                     }
@@ -397,9 +429,12 @@ public struct ShelfStore: Sendable {
                         try fm.moveItem(atPath: fullQuarantine, toPath: originalFullPath)
                     }
                 }
+                guard fm.fileExists(atPath: originalFullPath) else {
+                    return ToggleSkillResult(success: false, error: "The disabled skill folder is missing on disk.")
+                }
                 state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
                 try saveState(state)
-                return ToggleSkillResult(success: true)
+                return confirmed(path: originalFullPath, kind: disabledRecord.isSymlink ? .link : .copy)
             } catch {
                 return ToggleSkillResult(success: false, error: error.localizedDescription)
             }
@@ -431,7 +466,7 @@ public struct ShelfStore: Sendable {
                 try fm.removeItem(atPath: targetLinkPath)
             }
             try fm.createSymbolicLink(atPath: targetLinkPath, withDestinationPath: realTarget)
-            return ToggleSkillResult(success: true)
+            return confirmed(path: targetLinkPath, kind: .link)
         } catch {
             return ToggleSkillResult(success: false, error: error.localizedDescription)
         }
@@ -442,30 +477,25 @@ public struct ShelfStore: Sendable {
         enabled: Bool,
         scanResult: ScanResult
     ) -> ToggleSkillResult {
+        let targets: [String]
         if skill.apps.isEmpty {
-            if enabled {
-                // Enable across installed primary local harnesses
-                let targets = scanResult.apps.filter { $0.exists && $0.deliveryKind == .localDir }
-                if targets.isEmpty {
-                    return toggleSkillApp(skillId: skill.id, app: "claude", enabled: true, scanResult: scanResult)
-                }
-                for app in targets {
-                    _ = toggleSkillApp(skillId: skill.id, app: app.key, enabled: true, scanResult: scanResult)
-                }
-            }
-            return ToggleSkillResult(success: true)
+            guard enabled else { return ToggleSkillResult(success: true) }
+            let installed = scanResult.apps.filter { $0.exists && $0.deliveryKind == .localDir }.map(\.key)
+            targets = installed.isEmpty ? ["claude"] : installed
+        } else {
+            targets = skill.apps.filter { enabled || $0.enabled }.map(\.app)
         }
 
         var lastError: String?
-        for entry in skill.apps {
-            if enabled || entry.enabled {
-                let res = toggleSkillApp(skillId: skill.id, app: entry.app, enabled: enabled, scanResult: scanResult)
-                if !res.success {
-                    lastError = res.error
-                }
+        var appChanges: [SkillAppEntry] = []
+        for app in targets {
+            let result = toggleSkillApp(skill: skill, app: app, enabled: enabled, scanResult: scanResult)
+            appChanges.append(contentsOf: result.appChanges[skill.id] ?? [])
+            if !result.success {
+                lastError = result.error ?? "Could not update \(skill.name)."
             }
         }
-        return ToggleSkillResult(success: lastError == nil, error: lastError)
+        return ToggleSkillResult(success: lastError == nil, error: lastError, appChanges: [skill.id: appChanges])
     }
 
     public func togglePack(
@@ -474,13 +504,15 @@ public struct ShelfStore: Sendable {
         scanResult: ScanResult
     ) -> ToggleSkillResult {
         var lastError: String?
+        var appChanges: [String: [SkillAppEntry]] = [:]
         for skill in pack.skills {
             let res = toggleSkillMaster(skill: skill, enabled: enabled, scanResult: scanResult)
+            appChanges.merge(res.appChanges) { existing, updated in existing + updated }
             if !res.success {
                 lastError = res.error
             }
         }
-        return ToggleSkillResult(success: lastError == nil, error: lastError)
+        return ToggleSkillResult(success: lastError == nil, error: lastError, appChanges: appChanges)
     }
 
     public func upsertCustomHarness(
