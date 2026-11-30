@@ -209,7 +209,7 @@ public enum FrontmatterParser {
                     let nextIndented = nextLine.hasPrefix("  ") || nextLine.hasPrefix("\t")
                     if nextTrimmed.hasPrefix("-") {
                         currentMode = .list
-                    } else if nextIndented && nextTrimmed.contains(":") {
+                    } else if nextIndented && !Self.scalarOnlyKeys.contains(key.lowercased()) && Self.isNestedMapEntryLine(nextTrimmed) {
                         currentMode = .map
                     } else {
                         currentMode = .multiline
@@ -222,6 +222,20 @@ public enum FrontmatterParser {
 
         flush()
         return ParsedFrontmatter(data: data, body: body)
+    }
+
+    private static let scalarOnlyKeys: Set<String> = ["name", "description", "summary", "license", "version"]
+
+    private static func isNestedMapEntryLine(_ trimmedLine: String) -> Bool {
+        guard let colonIdx = trimmedLine.firstIndex(of: ":") else { return false }
+        let keyPart = trimmedLine[..<colonIdx]
+        guard !keyPart.isEmpty else { return false }
+        let isIdentifier = keyPart.allSatisfy { ch in
+            ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == "."
+        }
+        guard isIdentifier else { return false }
+        let afterColon = trimmedLine.index(after: colonIdx)
+        return afterColon == trimmedLine.endIndex || trimmedLine[afterColon] == " " || trimmedLine[afterColon] == "\t"
     }
 
     /// Dual-read skill version per agentskills.io spec:

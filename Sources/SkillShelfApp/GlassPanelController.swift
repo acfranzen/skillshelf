@@ -600,9 +600,17 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         let gen = toastAnimationGeneration
         toastState.payload = payload
 
-        let size = NSSize(width: 344, height: 66)
+        guard let screen = NSScreen.main else { return }
+        let fullFrame = screen.frame
+        let safeTop = screen.safeAreaInsets.top
+        let notchHeight: CGFloat = safeTop > 0 ? safeTop : 0
+        toastState.hardwareNotchHeight = notchHeight
+        let chinHeight: CGFloat = 44
+        let islandHeight: CGFloat = notchHeight + chinHeight
+        let size = NSSize(width: 400, height: islandHeight + 12)
+
         if notchPanel == nil {
-            let panel = NSPanel(
+            let panel = UnconstrainedNotchPanel(
                 contentRect: NSRect(origin: .zero, size: size),
                 styleMask: [.nonactivatingPanel, .borderless],
                 backing: .buffered,
@@ -612,7 +620,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             panel.backgroundColor = .clear
             panel.hasShadow = false
             panel.ignoresMouseEvents = true
-            panel.level = .statusBar
+            panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
             panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
 
             let hosting = NSHostingView(rootView: NotchToastView(viewModel: toastState))
@@ -622,18 +630,17 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             self.notchPanel = panel
         }
 
-        guard let panel = notchPanel, let screen = NSScreen.main else { return }
-        let fullFrame = screen.frame
-        let safeTop = screen.safeAreaInsets.top
+        guard let panel = notchPanel else { return }
         let x = round(fullFrame.midX - size.width / 2)
-        let topInset = safeTop > 0 ? safeTop : 26
-        let y = round(fullFrame.maxY - topInset - size.height)
+        // Flush with (+1pt bleed into) the top edge of the screen so it merges seamlessly with the hardware notch
+        let y = round(fullFrame.maxY - size.height + 1)
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        panel.contentView?.frame = NSRect(origin: .zero, size: size)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
 
         if !toastState.isPresented {
-            Task { @MainActor [weak self] in
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.toastAnimationGeneration == gen else { return }
                 self.toastState.isPresented = true
             }
@@ -644,8 +651,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             try? await Task.sleep(for: .seconds(2.6))
             guard let self, !Task.isCancelled, self.toastAnimationGeneration == gen else { return }
             self.toastState.isPresented = false
-            let exitWaitMs = Int((SkillemetryMotion.toastExitDuration * 1000).rounded()) + 35
-            try? await Task.sleep(for: .milliseconds(exitWaitMs))
+            try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled, self.toastAnimationGeneration == gen else { return }
             panel?.orderOut(nil)
         }
@@ -695,5 +701,13 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
 
     func windowDidBecomeKey(_ notification: Notification) {
         activeInteractionSignposter?.emitEvent("Library Became Key")
+    }
+}
+
+/// NSPanel subclass that allows positioning flush at `screen.frame.maxY` over the MacBook notch
+/// without AppKit clamping the window below the menu bar.
+private final class UnconstrainedNotchPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
     }
 }

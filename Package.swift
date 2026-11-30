@@ -57,10 +57,13 @@ let package = Package(
                 .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
             ]
         ),
-        .testTarget(name: "SkillShelfAppTests", dependencies: ["SkillShelfApp", "SkillShelfCore"]),
         .testTarget(
             name: "SkillShelfCoreTests",
             dependencies: ["SkillShelfCore"]
+        ),
+        .testTarget(
+            name: "SkillShelfAppTests",
+            dependencies: ["SkillShelfApp", "SkillShelfCore"]
         )
     ] + performanceTargets
 )

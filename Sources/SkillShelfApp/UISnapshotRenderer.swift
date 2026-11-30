@@ -43,16 +43,6 @@ enum UISnapshotRenderer {
             to: "\(outputDir)/03-list-dark.png"
         )
 
-        // 4. Cross-Harness Native `Table` Matrix Mode (Light Mode)
-        model.browserLayoutMode = .matrix
-        await captureUnifiedWindowSnapshot(
-            LibraryWindowView(model: model),
-            title: "SkillShelf",
-            size: CGSize(width: 1280, height: 800),
-            appearance: .aqua,
-            to: "\(outputDir)/04-matrix-table.png"
-        )
-
         // 4. 3-Column Flagged Issues Triage (Select a Drift issue to verify Master Copy picker + Locations)
         model.browserLayoutMode = .list
         model.sidebarSelection = .attention

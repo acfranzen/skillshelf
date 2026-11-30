@@ -359,6 +359,22 @@ struct SkillShelfCoreTests {
         let reparsedInserted = FrontmatterParser.parse(inserted)
         #expect(FrontmatterParser.extractVersion(from: reparsedInserted.data) == "1.0.0")
         #expect(inserted.contains("# Legacy"))
+
+        // Multiline description containing colons stays a string (not misparsed as a nested map)
+        let colonDesc = """
+        ---
+        name: colon-skill
+        description:
+          Use when: user asks about colon parsing.
+          Note: keep this as a scalar string.
+        metadata:
+          version: "2.0.0"
+        ---
+        # Body
+        """
+        let parsedColon = FrontmatterParser.parse(colonDesc)
+        #expect(parsedColon.data["description"]?.stringValue == "Use when: user asks about colon parsing. Note: keep this as a scalar string.")
+        #expect(FrontmatterParser.extractVersion(from: parsedColon.data) == "2.0.0")
     }
 
     @Test("Publishes immutable snapshots, detects drafts, diffs versions, and restores safely")

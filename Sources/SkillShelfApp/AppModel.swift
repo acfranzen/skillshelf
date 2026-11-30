@@ -27,7 +27,6 @@ public enum SkillSortOrder: String, CaseIterable, Identifiable {
 public enum BrowserLayoutMode: String, CaseIterable, Identifiable {
     case cards = "Cards"
     case list = "List"
-    case matrix = "Harness Matrix"
 
     public var id: String { rawValue }
 }
@@ -397,8 +396,6 @@ public final class AppModel {
                 browserLayoutMode = .cards
             } else if value == "list" {
                 browserLayoutMode = .list
-            } else if value == "matrix" {
-                browserLayoutMode = .matrix
             }
         }
         if let searchArg = args.first(where: { $0.hasPrefix("--search=") }) {
@@ -1342,7 +1339,7 @@ public final class AppModel {
     }
 
     public func confirmPendingOperation() {
-        guard let pending = pendingConfirmation else { return }
+        guard canMutateLibrary, let pending = pendingConfirmation else { return }
         pendingConfirmation = nil
         switch pending.kind {
         case .disableApp(let skill, let appKey):

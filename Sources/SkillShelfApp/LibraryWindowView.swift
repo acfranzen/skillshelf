@@ -40,8 +40,6 @@ struct LibraryWindowView: View {
                         detailInspectorColumn
                             .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
                     }
-                } else if model.browserLayoutMode == .matrix {
-                    matrixContentColumn
                 } else {
                     cardsGalleryColumn
                 }
@@ -321,10 +319,9 @@ struct LibraryWindowView: View {
                 Picker("View", selection: $model.browserLayoutMode) {
                     Label("Cards", systemImage: "square.grid.2x2").tag(BrowserLayoutMode.cards)
                     Label("List", systemImage: "list.bullet").tag(BrowserLayoutMode.list)
-                    Label("Matrix", systemImage: "tablecells").tag(BrowserLayoutMode.matrix)
                 }
                 .pickerStyle(.segmented)
-                .help("Switch between Cards (⌘1), List (⌘2), and Harness Matrix (⌘3)")
+                .help("Switch between Cards (⌘1) and List (⌘2)")
             }
 
             Menu {
@@ -342,11 +339,6 @@ struct LibraryWindowView: View {
                     )
                 )
                 .disabled(!model.canMutateLibrary)
-                Button(model.isCheckingSkillsShUpdates ? "Checking skills.sh Updates…" : "Check for skills.sh Updates") {
-                    Task { await model.checkSkillsShUpdates() }
-                }
-                .disabled(!model.canEditSkillVersions)
-
                 Button(model.isSelectingSkills ? "Finish Selecting Skills" : "Select Multiple Skills…") {
                     model.isSelectingSkills.toggle()
                     if !model.isSelectingSkills { model.selectedSkillSlugs.removeAll() }
@@ -755,81 +747,66 @@ struct LibraryWindowView: View {
                 emptySkillsContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical, showsIndicators: true) {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(grouped.packs) { pack in
-                                HStack {
-                                    Label(pack.label, systemImage: "shippingbox.fill")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Toggle(
-                                        "Enable \(pack.label)",
-                                        isOn: Binding(
-                                            get: { model.isPackMasterEnabled(pack) },
-                                            set: { _ in model.requestTogglePack(pack) }
-                                        )
-                                    )
-                                    .labelsHidden()
-                                    .toggleStyle(.switch)
-                                    .controlSize(.mini)
-                                    .disabled(!model.canMutateLibrary)
-                                    if pack.skills.contains(where: model.isSkillMutationPending) {
-                                        SkillMutationProgress()
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.top, 10)
-                                .padding(.bottom, 4)
-
-                                ForEach(pack.skills) { skill in
-                                    selectableMasterRow(
-                                        skill: skill,
-                                        locationCount: 1,
-                                        hasDrift: skill.apps.contains { $0.drifted == true },
-                                        repoInfo: nil
-                                    )
-                                }
-                            }
-
-                            if !grouped.standalone.isEmpty {
-                                Text(grouped.packs.isEmpty ? "Skills" : "Standalone")
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(grouped.packs) { pack in
+                            HStack {
+                                Label(pack.label, systemImage: "shippingbox.fill")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.top, grouped.packs.isEmpty ? 8 : 14)
-                                    .padding(.bottom, 4)
-
-                                ForEach(grouped.standalone) { item in
-                                    selectableMasterRow(
-                                        skill: item.skill,
-                                        locationCount: item.variants.count,
-                                        hasDrift: item.hasDrift,
-                                        repoInfo: item.repoInfo
+                                Spacer()
+                                Toggle(
+                                    "Enable \(pack.label)",
+                                    isOn: Binding(
+                                        get: { model.isPackMasterEnabled(pack) },
+                                        set: { _ in model.requestTogglePack(pack) }
                                     )
+                                )
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .disabled(!model.canMutateLibrary)
+                                if pack.skills.contains(where: model.isSkillMutationPending) {
+                                    SkillMutationProgress()
                                 }
                             }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                    }
-                    .modifier(RestoreBrowserScroll(offset: listScroll))
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    .focusSection()
-                    .onMoveCommand { direction in
-                        guard direction == .up || direction == .down else { return }
-                        let ids = grouped.packs.flatMap(\.skills).map(\.id) + grouped.standalone.map(\.skill.id)
-                        guard !ids.isEmpty else { return }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 10)
+                            .padding(.bottom, 4)
 
-                        let current = model.selectedSkillId.flatMap { ids.firstIndex(of: $0) }
-                        let step = direction == .up ? -1 : 1
-                        let next = current.map { min(max($0 + step, 0), ids.count - 1) }
-                            ?? (direction == .up ? ids.count - 1 : 0)
-                        model.selectedSkillId = ids[next]
-                        proxy.scrollTo(ids[next])
+                            ForEach(pack.skills) { skill in
+                                selectableMasterRow(
+                                    skill: skill,
+                                    locationCount: 1,
+                                    hasDrift: skill.apps.contains { $0.drifted == true },
+                                    repoInfo: nil
+                                )
+                            }
+                        }
+
+                        if !grouped.standalone.isEmpty {
+                            Text(grouped.packs.isEmpty ? "Skills" : "Standalone")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.top, grouped.packs.isEmpty ? 8 : 14)
+                                .padding(.bottom, 4)
+
+                            ForEach(grouped.standalone) { item in
+                                selectableMasterRow(
+                                    skill: item.skill,
+                                    locationCount: item.variants.count,
+                                    hasDrift: item.hasDrift,
+                                    repoInfo: item.repoInfo
+                                )
+                            }
+                        }
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
                 }
+                .modifier(RestoreBrowserScroll(offset: listScroll))
+                .background(Color(nsColor: .controlBackgroundColor))
             }
         }
     }
@@ -855,7 +832,7 @@ struct LibraryWindowView: View {
                 .fill(isSelected ? Color.accentColor : Color.clear)
         )
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .id(skill.id)
+
     }
 
     private func skillMasterRow(
@@ -1106,7 +1083,6 @@ struct LibraryWindowView: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
-                        .disabled(!model.canMutateLibrary)
                     }
                     .width(min: 80, ideal: 100)
                 }
@@ -1198,8 +1174,8 @@ private struct NativePackCard: View {
 
                     Spacer(minLength: 10)
                 }
-                .padding(.leading, isEmbeddedHeader ? 6 : 22)
-                .padding(.vertical, isEmbeddedHeader ? 6 : 22)
+                .padding(.leading, 22)
+                .padding(.vertical, 22)
                 .contentShape(Rectangle())
             }
             .buttonStyle(TactilePressButtonStyle(pressedScale: 1))

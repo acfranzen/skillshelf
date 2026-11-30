@@ -154,11 +154,7 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
         listItem.target = self
         viewMenu.addItem(listItem)
 
-        let matrixItem = NSMenuItem(title: "Harness Matrix", action: #selector(showMatrixView), keyEquivalent: "3")
-        matrixItem.target = self
-        viewMenu.addItem(matrixItem)
-
-        let flaggedItem = NSMenuItem(title: "Flagged Issues", action: #selector(showFlaggedView), keyEquivalent: "4")
+        let flaggedItem = NSMenuItem(title: "Flagged Issues", action: #selector(showFlaggedView), keyEquivalent: "3")
         flaggedItem.target = self
         viewMenu.addItem(flaggedItem)
 
@@ -222,12 +218,6 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showListView() {
         if model.sidebarSelection == .attention { model.sidebarSelection = .all }
         model.browserLayoutMode = .list
-        shell.showLibraryWindow()
-    }
-
-    @objc private func showMatrixView() {
-        if model.sidebarSelection == .attention { model.sidebarSelection = .all }
-        model.browserLayoutMode = .matrix
         shell.showLibraryWindow()
     }
 
