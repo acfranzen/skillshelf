@@ -29,6 +29,9 @@ let package = Package(
             targets: ["SkillShelfCLI"]
         )
     ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1")
+    ],
     targets: [
         .target(
             name: "SkillShelfCore",
@@ -44,15 +47,17 @@ let package = Package(
         ),
         .executableTarget(
             name: "SkillShelfApp",
-            dependencies: ["SkillShelfCore"],
+            dependencies: ["SkillShelfCore", .product(name: "Sparkle", package: "Sparkle")],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("ServiceManagement"),
-                .linkedFramework("UserNotifications")
+                .linkedFramework("UserNotifications"),
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
             ]
         ),
+        .testTarget(name: "SkillShelfAppTests", dependencies: ["SkillShelfApp"]),
         .testTarget(
             name: "SkillShelfCoreTests",
             dependencies: ["SkillShelfCore"]

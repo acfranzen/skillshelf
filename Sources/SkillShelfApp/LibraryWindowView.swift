@@ -418,7 +418,12 @@ struct LibraryWindowView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 30) {
                         if !grouped.packs.isEmpty {
-                            VStack(alignment: .leading, spacing: 16) {
+                            let packSegments = ShelfPack.gallerySegments(
+                                for: grouped.packs,
+                                expandedPackKeys: model.expandedPackKeys
+                            )
+
+                            VStack(alignment: .leading, spacing: 18) {
                                 HStack(spacing: 6) {
                                     Text("Plugin Packs")
                                         .font(.title3.weight(.semibold))
@@ -427,74 +432,74 @@ struct LibraryWindowView: View {
                                         .foregroundStyle(.secondary)
                                 }
 
-                                LazyVGrid(columns: gridColumns, spacing: 22) {
-                                    ForEach(grouped.packs) { pack in
-                                        NativePackCard(
-                                            model: model,
-                                            pack: pack,
-                                            isExpanded: model.expandedPackKeys.contains(pack.id),
-                                            onToggleExpand: {
-                                                let expanding = !model.expandedPackKeys.contains(pack.id)
-                                                withAnimation(SkillemetryMotion.disclosure(expanding: expanding, reduceMotion: reduceMotion)) {
-                                                    if expanding {
-                                                        _ = model.expandedPackKeys.insert(pack.id)
-                                                    } else {
-                                                        _ = model.expandedPackKeys.remove(pack.id)
-                                                    }
-                                                }
-                                            },
-                                            onTogglePack: {
-                                                model.requestTogglePack(pack)
-                                            }
-                                        )
-                                    }
-                                }
-
-                                ForEach(grouped.packs.filter { model.expandedPackKeys.contains($0.id) }) { pack in
-                                    VStack(alignment: .leading, spacing: 14) {
-                                        HStack {
-                                            Label(pack.label, systemImage: "shippingbox.fill")
-                                                .font(.headline)
-                                            Text("· \(pack.skills.count) skills")
-                                                .font(.subheadline)
-                                                .foregroundStyle(.secondary)
-                                            Spacer()
-                                            Button("Collapse") {
-                                                withAnimation(SkillemetryMotion.disclosure(expanding: false, reduceMotion: reduceMotion)) {
-                                                    _ = model.expandedPackKeys.remove(pack.id)
-                                                }
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                        }
-
-                                        LazyVGrid(columns: gridColumns, spacing: 20) {
-                                            ForEach(pack.skills) { sk in
-                                                let activeHarnesses: [MergedHarnessBadge] = model.skillAppEntries(for: sk)
-                                                    .filter { $0.enabled && $0.kind != .broken }
-                                                    .map { MergedHarnessBadge(harnessKey: $0.app, label: HarnessCatalog.appLabel(for: $0.app)) }
-                                                NativeSkillCard(
+                                ForEach(ShelfPack.gallerySegments(for: grouped.packs, expandedPackKeys: model.expandedPackKeys)) { segment in
+                                    switch segment {
+                                    case .collapsedGrid(let collapsedPacks):
+                                        LazyVGrid(columns: gridColumns, spacing: 22) {
+                                            ForEach(collapsedPacks) { pack in
+                                                NativePackCard(
                                                     model: model,
-                                                    skill: sk,
-                                                    summaryText: model.cardSummary(for: sk),
-                                                    activeHarnesses: activeHarnesses,
-                                                    locationCount: 1,
-                                                    hasDrift: sk.apps.contains { $0.drifted == true },
-                                                    repoInfo: nil
+                                                    pack: pack,
+                                                    isExpanded: false,
+                                                    onToggleExpand: {
+                                                        togglePackExpanded(pack)
+                                                    },
+                                                    onTogglePack: {
+                                                        model.requestTogglePack(pack)
+                                                    }
                                                 )
                                             }
                                         }
+                                    case .expandedPack(let pack):
+                                        VStack(alignment: .leading, spacing: 18) {
+                                            NativePackCard(
+                                                model: model,
+                                                pack: pack,
+                                                isExpanded: true,
+                                                isEmbeddedHeader: true,
+                                                onToggleExpand: {
+                                                    togglePackExpanded(pack)
+                                                },
+                                                onTogglePack: {
+                                                    model.requestTogglePack(pack)
+                                                }
+                                            )
+
+                                            Divider()
+                                                .opacity(0.6)
+
+                                            LazyVGrid(columns: gridColumns, spacing: 20) {
+                                                ForEach(pack.skills) { sk in
+                                                    let activeHarnesses: [MergedHarnessBadge] = model.skillAppEntries(for: sk)
+                                                        .filter { $0.enabled && $0.kind != .broken }
+                                                        .map { MergedHarnessBadge(harnessKey: $0.app, label: HarnessCatalog.appLabel(for: $0.app)) }
+                                                    NativeSkillCard(
+                                                        model: model,
+                                                        skill: sk,
+                                                        summaryText: model.cardSummary(for: sk),
+                                                        activeHarnesses: activeHarnesses,
+                                                        locationCount: 1,
+                                                        hasDrift: sk.apps.contains { $0.drifted == true },
+                                                        repoInfo: nil
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        .padding(22)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                                .fill(.quaternary.opacity(0.35))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                                .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1.5)
+                                        )
+                                        .transition(
+                                            reduceMotion
+                                                ? .opacity
+                                                : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
+                                        )
                                     }
-                                    .padding(22)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                            .fill(.quaternary.opacity(0.35))
-                                    )
-                                    .transition(
-                                        reduceMotion
-                                            ? .opacity
-                                            : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
-                                    )
                                 }
                             }
                         }
@@ -535,6 +540,17 @@ struct LibraryWindowView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func togglePackExpanded(_ pack: ShelfPack) {
+        let expanding = !model.expandedPackKeys.contains(pack.id)
+        withAnimation(SkillemetryMotion.disclosure(expanding: expanding, reduceMotion: reduceMotion)) {
+            if expanding {
+                _ = model.expandedPackKeys.insert(pack.id)
+            } else {
+                _ = model.expandedPackKeys.remove(pack.id)
+            }
+        }
     }
 
     // MARK: - Column 2: Master List Mode (Skills or Flagged Issues)
@@ -1105,6 +1121,7 @@ private struct NativePackCard: View {
     let model: AppModel
     let pack: ShelfPack
     let isExpanded: Bool
+    var isEmbeddedHeader: Bool = false
     let onToggleExpand: () -> Void
     let onTogglePack: () -> Void
 
@@ -1179,20 +1196,31 @@ private struct NativePackCard: View {
             .fixedSize()
             .disabled(!model.canMutateLibrary)
         }
-        .padding(.trailing, 22)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(cardFill)
+        .padding(.trailing, isEmbeddedHeader ? 6 : 22)
+        .background {
+            if isEmbeddedHeader {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(isHovered ? 0.05 : 0))
+            } else {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(cardFill)
+            }
+        }
+        .overlay {
+            if !isEmbeddedHeader {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        isExpanded ? Color.accentColor.opacity(0.6) : Color.primary.opacity(isHovered ? 0.16 : 0.08),
+                        lineWidth: isExpanded ? 1.5 : 1
+                    )
+            }
+        }
+        .shadow(
+            color: (!isEmbeddedHeader && colorScheme == .light) ? .black.opacity(0.04) : .clear,
+            radius: 6,
+            y: 2
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(
-                    isExpanded ? Color.accentColor.opacity(0.6) : Color.primary.opacity(isHovered ? 0.16 : 0.08),
-                    lineWidth: isExpanded ? 1.5 : 1
-                )
-        )
-        .shadow(color: colorScheme == .light ? .black.opacity(0.04) : .clear, radius: 6, y: 2)
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: isEmbeddedHeader ? 12 : 18, style: .continuous))
         .onHover { hovering in
             withAnimation(SkillemetryMotion.hover) {
                 isHovered = hovering

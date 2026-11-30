@@ -4,6 +4,7 @@ import SkillShelfCore
 /// CodexBar-inspired anchored Topbar Search + Expandable Quick Look + Alerts Popover hosted inside `NSGlassEffectView`.
 struct MenuBarPopoverView: View {
     @Bindable var model: AppModel
+    var updates: AppUpdates? = nil
     var onClosePopover: () -> Void = {}
     var onOpenLibrary: () -> Void
     var onOpenLauncher: () -> Void
@@ -133,6 +134,23 @@ struct MenuBarPopoverView: View {
         VStack(spacing: 0) {
             headerSection
             Divider()
+
+            if let updates {
+                if case .available = updates.status {
+                    Button { updates.performAction() } label: {
+                        Label(updates.title, systemImage: "arrow.down.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .accessibilityIdentifier("skillshelf.installUpdate")
+                    .buttonStyle(.borderedProminent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                } else if case .failed(let message) = updates.status {
+                    Text(message).font(.caption).padding(.horizontal, 12).padding(.vertical, 4)
+                } else if updates.status == .installing {
+                    Text(updates.title).font(.caption).padding(.vertical, 5)
+                }
+            }
 
             searchField
             Divider()
@@ -610,6 +628,16 @@ struct MenuBarPopoverView: View {
             .disabled(model.isChangingLaunchAtLogin)
 
             Spacer(minLength: 4)
+
+            if let updates {
+                Button { updates.performAction() } label: {
+                    Image(systemName: updates.status == .current ? "checkmark.circle" : "arrow.down.circle")
+                }
+                .buttonStyle(.plain)
+                .disabled(!updates.enabled)
+                .accessibilityLabel(updates.title)
+                .help(updates.title + " — " + updates.hint)
+            }
 
             Button("Quit") {
                 NSApplication.shared.terminate(nil)

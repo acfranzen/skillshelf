@@ -761,3 +761,47 @@ public struct ShelfPack: Sendable, Hashable, Identifiable {
         self.harnesses = harnesses
     }
 }
+
+public enum PackGallerySegment: Sendable, Hashable, Identifiable {
+    case collapsedGrid([ShelfPack])
+    case expandedPack(ShelfPack)
+
+    public var id: String {
+        switch self {
+        case .collapsedGrid(let packs):
+            return "collapsed:" + packs.map(\.id).joined(separator: "|")
+        case .expandedPack(let pack):
+            return "expanded:" + pack.id
+        }
+    }
+}
+
+public extension ShelfPack {
+    /// Splits plugin packs into consecutive collapsed-card grids interrupted by
+    /// each expanded pack so opening a pack pushes subsequent packs below its
+    /// open skill cards instead of detaching expanded trays at the bottom.
+    static func gallerySegments(
+        for packs: [ShelfPack],
+        expandedPackKeys: Set<String>
+    ) -> [PackGallerySegment] {
+        var segments: [PackGallerySegment] = []
+        var collapsedRun: [ShelfPack] = []
+
+        func flushCollapsedRun() {
+            guard !collapsedRun.isEmpty else { return }
+            segments.append(.collapsedGrid(collapsedRun))
+            collapsedRun.removeAll(keepingCapacity: true)
+        }
+
+        for pack in packs {
+            if expandedPackKeys.contains(pack.id) {
+                flushCollapsedRun()
+                segments.append(.expandedPack(pack))
+            } else {
+                collapsedRun.append(pack)
+            }
+        }
+        flushCollapsedRun()
+        return segments
+    }
+}
