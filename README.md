@@ -66,3 +66,16 @@ swift test
 ./Scripts/package_app.sh --install
 open /Applications/SkillShelf.app
 ```
+
+## Publishing a macOS release
+
+Push the commit you want to release, then push a stable version tag on that commit. For example, to release 1.0.2:
+
+```bash
+git tag v1.0.2 <commit>
+git push origin v1.0.2
+```
+
+Only pushed `vMAJOR.MINOR.PATCH` tags trigger the release workflow. Regular pushes to `main` can continue between releases. The hosted Apple silicon runner sets the app version from the tag and its build number from the workflow run. It signs the app and CLI, submits to Apple, staples the ticket, verifies the downloaded ZIP with Gatekeeper, and publishes it on GitHub. It then installs the candidate cask with Homebrew’s default quarantine and merges the verified version and checksum into the tap.
+
+The GitHub Actions environment `release` needs `SIGNING_P12_BASE64` (the base64-encoded Developer ID Application identity), `SIGNING_P12_PASSWORD`, `NOTARY_PASSWORD` (Apple app-specific password for the enrolled account), and `TAP_TOKEN` (fine-grained token for `acfranzen/homebrew-tap` with Contents and Pull requests read/write). Restrict that environment to version tags. If a run stops after uploading, re-run the job in Actions to verify the existing ZIP and finish distribution using the same tag.
