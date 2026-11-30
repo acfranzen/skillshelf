@@ -1,0 +1,118 @@
+name: Release SkillShelf
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'acfranzen/skillshelf' && github.event.created && !github.event.deleted
+    runs-on: macos-26
+    timeout-minutes: 180
+    environment: release
+    env:
+      TAG: ${{ github.ref_name }}
+      SIGN_IDENTITY: 'Developer ID Application: Alexander Franzen (D578L2X347)'
+      NOTARY_PROFILE: skillshelf-notary
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check tag and existing release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$(uname -m)" == arm64 ]]
+          echo "NOTARY_KEYCHAIN=$RUNNER_TEMP/skillshelf-signing.keychain-db" >> "$GITHUB_ENV"
+          asset="SkillShelf-$TAG.zip"
+          release=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)][0]')
+          state=$(jq -r 'if . == null then "new" elif .prerelease then "prerelease" elif .draft then "draft" else "public" end' <<< "$release")
+          uploaded=$(jq -r --arg name "$asset" 'any(.assets[]?; .name == $name and .state == "uploaded")' <<< "$release")
+          [[ "$state" != prerelease && ( "$state" != public || "$uploaded" == true ) ]]
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "uploaded=$uploaded" >> "$GITHUB_OUTPUT"
+
+      - name: Import release credentials
+        if: steps.release.outputs.uploaded == 'false'
+        env:
+          SIGNING_P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
+          SIGNING_P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          umask 077
+          keychain_password=$(openssl rand -hex 32)
+          security create-keychain -p "$keychain_password" "$NOTARY_KEYCHAIN"
+          security set-keychain-settings -lut 10800 "$NOTARY_KEYCHAIN"
+          security unlock-keychain -p "$keychain_password" "$NOTARY_KEYCHAIN"
+          security list-keychains -d user -s "$NOTARY_KEYCHAIN" "$HOME/Library/Keychains/login.keychain-db"
+          p12="$RUNNER_TEMP/skillshelf.p12"
+          trap 'rm -f "$p12"' EXIT
+          printf '%s' "$SIGNING_P12_BASE64" | base64 -D > "$p12"
+          security import "$p12" -k "$NOTARY_KEYCHAIN" -P "$SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+          if ! security find-identity -v -p codesigning "$NOTARY_KEYCHAIN" | grep -Fq "$SIGN_IDENTITY"; then
+            curl -fsS https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            security add-certificates -k "$NOTARY_KEYCHAIN" "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          fi
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$NOTARY_KEYCHAIN" >/dev/null
+          security find-identity -v -p codesigning "$NOTARY_KEYCHAIN" | grep -F "$SIGN_IDENTITY"
+          xcrun notarytool store-credentials "$NOTARY_PROFILE" --keychain "$NOTARY_KEYCHAIN" \
+            --apple-id acfranzen@gmail.com --team-id D578L2X347 --password "$NOTARY_PASSWORD"
+
+      - name: Sign and notarize the tagged version
+        if: steps.release.outputs.uploaded == 'false'
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${TAG#v}" Resources/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $((GITHUB_RUN_NUMBER + 3))" Resources/Info.plist
+          Scripts/release.sh "$TAG" --notarize
+
+      - name: Remove temporary keychain
+        if: always()
+        run: |
+          if [[ -f "$NOTARY_KEYCHAIN" ]]; then security delete-keychain "$NOTARY_KEYCHAIN"; fi
+
+      - name: Upload verified ZIP to a draft
+        if: steps.release.outputs.uploaded == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.release.outputs.state }}
+        run: |
+          Scripts/verify_release_zip.sh "$TAG" "dist/SkillShelf-$TAG.zip"
+          if [[ "$STATE" == new ]]; then
+            gh release create "$TAG" --verify-tag --draft --title "SkillShelf ${TAG#v}" --generate-notes
+          fi
+          gh release upload "$TAG" "dist/SkillShelf-$TAG.zip" --clobber
+
+      - name: Verify uploaded ZIP and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.release.outputs.state }}
+        run: |
+          gh release download "$TAG" -p "SkillShelf-$TAG.zip" -D "$RUNNER_TEMP"
+          asset="$RUNNER_TEMP/SkillShelf-$TAG.zip"
+          Scripts/verify_release_zip.sh "$TAG" "$asset"
+          sha=$(shasum -a 256 "$asset" | cut -d' ' -f1)
+          if [[ -e "dist/SkillShelf-$TAG.zip" ]]; then
+            cmp "dist/SkillShelf-$TAG.zip" "$asset"
+          fi
+          if [[ "$STATE" != public ]]; then gh release edit "$TAG" --draft=false; fi
+          echo "RELEASE_SHA256=$sha" >> "$GITHUB_ENV"
+
+      - name: Test Homebrew installation and update tap
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: Scripts/update_release_tap.sh "$TAG" "$RELEASE_SHA256"

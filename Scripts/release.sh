@@ -37,7 +37,11 @@ ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"
 
 if [ "${NOTARIZE}" = true ]; then
   echo "Submitting ${ZIP_PATH} to Apple notarization (profile: ${NOTARY_PROFILE})..."
-  xcrun notarytool submit "${ZIP_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait
+  notary_args=(--keychain-profile "${NOTARY_PROFILE}" --wait --output-format json)
+  if [ -n "${NOTARY_KEYCHAIN:-}" ]; then notary_args+=(--keychain "${NOTARY_KEYCHAIN}"); fi
+  response=$(xcrun notarytool submit "${ZIP_PATH}" "${notary_args[@]}")
+  printf '%s\n' "${response}"
+  [[ "$(plutil -extract status raw -o - - <<< "${response}")" == Accepted ]]
 
   echo "Stapling notarization ticket to ${APP_BUNDLE}..."
   xcrun stapler staple "${APP_BUNDLE}"
@@ -47,7 +51,7 @@ if [ "${NOTARIZE}" = true ]; then
   ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"
 
   echo "Verifying Gatekeeper assessment..."
-  spctl -a -vvv "${APP_BUNDLE}" || true
+  spctl --assess --type execute -vv "${APP_BUNDLE}"
 fi
 
 SHA256="$(shasum -a 256 "${ZIP_PATH}" | awk '{print $1}')"
