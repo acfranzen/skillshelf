@@ -60,6 +60,7 @@ skillshelf toggle <skill> <app|all> <on|off>
 skillshelf sync [--set <name>] [--harness <apps>] [--skills <names>] [--mirror]
 skillshelf export [skill] [--set <name>] [--copy]
 skillshelf set list|save|delete
+skillshelf version list|publish|restore|diff <slug> [--note "..."]
 skillshelf watch-folders [list|add <dir>|remove <dir>]
 ```
 
