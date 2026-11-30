@@ -410,7 +410,10 @@ public struct ShelfStore: Sendable {
                 try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
                 if disabledRecord.isSymlink, let target = disabledRecord.symlinkTarget, !target.isEmpty {
                     let expandedTarget = PathUtils.expandTilde(target, home: userHome)
-                    guard fm.fileExists(atPath: expandedTarget) else {
+                    let destinationPath = expandedTarget.hasPrefix("/")
+                        ? expandedTarget
+                        : (parentDir as NSString).appendingPathComponent(expandedTarget)
+                    guard fm.fileExists(atPath: destinationPath) else {
                         return ToggleSkillResult(success: false, error: "Source skill folder is missing on disk. Repair or remove the broken shortcut instead.")
                     }
                     if fm.fileExists(atPath: originalFullPath) || Self.isSymbolicLink(atPath: originalFullPath) {

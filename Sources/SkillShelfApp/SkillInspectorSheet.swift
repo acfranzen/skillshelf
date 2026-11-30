@@ -176,7 +176,7 @@ struct SkillDetailPane: View {
 
             Spacer(minLength: 12)
 
-            versionHeaderControls
+            if skill.invalid != true { versionHeaderControls }
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 18)

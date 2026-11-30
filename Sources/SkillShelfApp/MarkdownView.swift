@@ -24,11 +24,11 @@ private enum MarkdownParseCache {
         return parsed
     }
 
+    private static let markdownPunctuation: Set<Character> = ["*", "`", "_", "[", "~", "\\", "&", "<"]
+
     static func inlineAttributed(for raw: String) -> AttributedString? {
-        // Fast path: plain text with no Markdown punctuation skips libcmark/AttributedString entirely
-        guard raw.contains(where: { $0 == "*" || $0 == "`" || $0 == "_" || $0 == "[" || $0 == "~" || $0 == "\\" }) else {
-            return nil
-        }
+        // Plain text can bypass Markdown parsing, but entities and autolinks still need it.
+        guard raw.contains(where: Self.markdownPunctuation.contains) else { return nil }
         let key = raw.hashValue
         if let hit = inlineByText[key], hit.raw == raw {
             return hit.attributed

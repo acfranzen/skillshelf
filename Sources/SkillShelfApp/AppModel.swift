@@ -1339,7 +1339,7 @@ public final class AppModel {
     }
 
     public func confirmPendingOperation() {
-        guard let pending = pendingConfirmation else { return }
+        guard canMutateLibrary, let pending = pendingConfirmation else { return }
         pendingConfirmation = nil
         switch pending.kind {
         case .disableApp(let skill, let appKey):
@@ -1468,9 +1468,18 @@ public final class AppModel {
         }
     }
 
+    private func reportMissingShortcut(for issue: SkillIssue) -> Bool {
+        let message = "No broken shortcut path found for \(issue.name)."
+        statusBanner = message
+        onToast?(NotchToastPayload(title: issue.name, subtitle: message, symbol: "exclamationmark.triangle.fill", isWarning: true))
+        return false
+    }
+
     @discardableResult
     public func repairIssue(_ issue: SkillIssue) -> Bool {
-        guard let location = issue.locations.first(where: { $0.kind == "broken" }) ?? issue.locations.first else { return false }
+        guard let location = issue.locations.first(where: { $0.kind == "broken" }) ?? issue.locations.first else {
+            return reportMissingShortcut(for: issue)
+        }
         return runTriageMutation(
             slug: issue.slug,
             message: "Repairing \(issue.name)…",
@@ -1482,7 +1491,7 @@ public final class AppModel {
     public func removeBrokenIssue(_ issue: SkillIssue) -> Bool {
         let broken = issue.locations.filter { $0.kind == "broken" }
         let targets = broken.isEmpty ? Array(issue.locations.prefix(1)) : broken
-        guard !targets.isEmpty else { return false }
+        guard !targets.isEmpty else { return reportMissingShortcut(for: issue) }
         return runTriageMutation(
             slug: issue.slug,
             message: "Removing broken shortcuts…",

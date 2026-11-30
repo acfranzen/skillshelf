@@ -135,6 +135,22 @@ struct MenuBarPopoverView: View {
             headerSection
             Divider()
 
+            searchField
+            Divider()
+
+            if !model.issues.isEmpty || !model.recentActivities.isEmpty {
+                alertsAndRecentSection
+                Divider()
+            }
+
+            if let sets = model.state.skillSets, !sets.isEmpty {
+                skillSetsStrip(sets)
+                Divider()
+            }
+
+            skillsList
+            Divider()
+
             if let updates {
                 if case .available = updates.status {
                     Button { updates.performAction() } label: {
@@ -151,22 +167,6 @@ struct MenuBarPopoverView: View {
                     Text(updates.title).font(.caption).padding(.vertical, 5)
                 }
             }
-
-            searchField
-            Divider()
-
-            if !model.issues.isEmpty || !model.recentActivities.isEmpty {
-                alertsAndRecentSection
-                Divider()
-            }
-
-            if let sets = model.state.skillSets, !sets.isEmpty {
-                skillSetsStrip(sets)
-                Divider()
-            }
-
-            skillsList
-            Divider()
 
             footerSection
         }

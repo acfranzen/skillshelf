@@ -299,12 +299,11 @@ public struct SkillVersionStore: Sendable {
         let index = loadIndex()
         let lockfile = SkillsShClient(store: store).loadLockfile()
         let lockByLower = Dictionary(uniqueKeysWithValues: lockfile.skills.map { ($0.key.lowercased(), $0.value) })
+        let bestBySlug = Self.bestSkillsBySlug(from: skills)
 
         var out: [String: SkillVersionSummary] = [:]
-        for skill in skills where skill.invalid != true {
+        for (key, skill) in bestBySlug {
             if Task.isCancelled { break }
-            let key = skill.slug.lowercased()
-            if out[key] != nil { continue }
             let fingerprint = fingerprintsByRealPath[skill.realPath]
             out[key] = computeStatus(
                 for: skill.slug,
@@ -315,6 +314,21 @@ public struct SkillVersionStore: Sendable {
             )
         }
         return out
+    }
+
+    private static func bestSkillsBySlug(from skills: [Skill]) -> [String: Skill] {
+        var bestBySlug: [String: Skill] = [:]
+        for skill in skills where skill.invalid != true {
+            let key = skill.slug.lowercased()
+            if let existing = bestBySlug[key] {
+                if ShelfHierarchyAnalyzer.rankSkillCopy(skill) < ShelfHierarchyAnalyzer.rankSkillCopy(existing) {
+                    bestBySlug[key] = skill
+                }
+            } else {
+                bestBySlug[key] = skill
+            }
+        }
+        return bestBySlug
     }
 
     private func computeStatus(
@@ -412,17 +426,7 @@ public struct SkillVersionStore: Sendable {
         var changed = 0
 
         // Prefer highest-ranked copy per slug (shared vault > app > plugin > project)
-        var bestBySlug: [String: Skill] = [:]
-        for skill in skills where skill.invalid != true {
-            let key = skill.slug.lowercased()
-            if let existing = bestBySlug[key] {
-                if ShelfHierarchyAnalyzer.rankSkillCopy(skill) < ShelfHierarchyAnalyzer.rankSkillCopy(existing) {
-                    bestBySlug[key] = skill
-                }
-            } else {
-                bestBySlug[key] = skill
-            }
-        }
+        let bestBySlug = Self.bestSkillsBySlug(from: skills)
 
         for (key, skill) in bestBySlug {
             if Task.isCancelled { break }
@@ -660,8 +664,8 @@ public struct SkillVersionStore: Sendable {
                     .replacingOccurrences(of: ".", with: "-")
                 let backupPath = (store.backupsDir(for: slug) as NSString)
                     .appendingPathComponent("pre-restore-\(stamp)")
-                try? fm.createDirectory(atPath: store.backupsDir(for: slug), withIntermediateDirectories: true)
-                try? ShelfStore.copyDirectoryDereferencingSymlinks(from: resolvedDir, to: backupPath)
+                try fm.createDirectory(atPath: store.backupsDir(for: slug), withIntermediateDirectories: true)
+                try ShelfStore.copyDirectoryDereferencingSymlinks(from: resolvedDir, to: backupPath)
             }
         }
 

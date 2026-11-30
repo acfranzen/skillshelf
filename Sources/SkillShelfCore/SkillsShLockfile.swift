@@ -378,8 +378,8 @@ public struct SkillsShClient: Sendable {
                 .replacingOccurrences(of: ".", with: "-")
             let backupPath = (store.backupsDir(for: slug) as NSString)
                 .appendingPathComponent("\(backupPrefix)-\(stamp)")
-            try? fm.createDirectory(atPath: store.backupsDir(for: slug), withIntermediateDirectories: true)
-            try? ShelfStore.copyDirectoryDereferencingSymlinks(from: resolvedDir, to: backupPath)
+            try fm.createDirectory(atPath: store.backupsDir(for: slug), withIntermediateDirectories: true)
+            try ShelfStore.copyDirectoryDereferencingSymlinks(from: resolvedDir, to: backupPath)
         }
 
         let preHash = SkillScanner.computeDirectoryFingerprint(at: resolvedDir).contentHash
@@ -407,20 +407,61 @@ public struct SkillsShClient: Sendable {
             guard let repo = entry.githubRepoSlug else {
                 throw SkillsShError.invalidRepositorySource(entry.source)
             }
-            let remotePath = entry.skillPath?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? "SKILL.md"
-            guard let rawUrl = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/\(remotePath)") else {
-                throw SkillsShError.invalidRepositorySource(repo)
-            }
-            let data = try await githubGet(url: rawUrl, acceptRaw: true)
-            let localSkillMd = (resolvedDir as NSString).appendingPathComponent("SKILL.md")
-            try ZipArchiveWriter.writeDataAtomically(data, to: localSkillMd)
-
-            if let treeMap = try? await fetchRepoTreeHashes(repo: repo) {
-                let folder = entry.skillFolderPath
-                if let newSha = folder.isEmpty ? treeMap["__ROOT__"] : treeMap[folder] {
-                    resolvedUpstreamSha = newSha
-                    updateLockfileHash(slug: slug, newHash: newSha)
+            let snapshot = try await fetchRepoTree(repo: repo)
+            let folder = entry.skillFolderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let prefix = folder.isEmpty ? "" : "\(folder)/"
+            let remoteFiles: [(repoPath: String, relativePath: String)] = snapshot.blobPaths.compactMap { path in
+                if prefix.isEmpty {
+                    return (path, path)
                 }
+                guard path.hasPrefix(prefix) else { return nil }
+                let rel = String(path.dropFirst(prefix.count))
+                return rel.isEmpty ? nil : (path, rel)
+            }
+            guard remoteFiles.contains(where: { $0.relativePath == "SKILL.md" }) else {
+                throw SkillsShError.networkFailed("Upstream skill directory is missing SKILL.md.")
+            }
+
+            let tempStage = (NSTemporaryDirectory() as NSString)
+                .appendingPathComponent("skillshelf-upstream-\(UUID().uuidString)")
+            defer { try? fm.removeItem(atPath: tempStage) }
+            try fm.createDirectory(atPath: tempStage, withIntermediateDirectories: true)
+
+            for file in remoteFiles {
+                let components = file.relativePath.split(separator: "/")
+                guard !file.relativePath.hasPrefix("/"),
+                      !components.contains(".."),
+                      !components.contains(".")
+                else { continue }
+                guard let encodedPath = file.repoPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                      let rawUrl = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/\(encodedPath)")
+                else {
+                    throw SkillsShError.invalidRepositorySource(repo)
+                }
+                let data = try await githubGet(url: rawUrl, acceptRaw: true)
+                let stagedPath = (tempStage as NSString).appendingPathComponent(file.relativePath)
+                let parentDir = (stagedPath as NSString).deletingLastPathComponent
+                try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+                try ZipArchiveWriter.writeDataAtomically(data, to: stagedPath)
+            }
+
+            // Replace directory contents in place so symlinks pointing to `resolvedDir` remain valid.
+            try fm.createDirectory(atPath: resolvedDir, withIntermediateDirectories: true)
+            let existingItems = try fm.contentsOfDirectory(atPath: resolvedDir)
+            for item in existingItems {
+                let itemPath = (resolvedDir as NSString).appendingPathComponent(item)
+                try fm.removeItem(atPath: itemPath)
+            }
+            let stagedItems = try fm.contentsOfDirectory(atPath: tempStage)
+            for item in stagedItems {
+                let src = (tempStage as NSString).appendingPathComponent(item)
+                let dst = (resolvedDir as NSString).appendingPathComponent(item)
+                try fm.copyItem(atPath: src, toPath: dst)
+            }
+
+            if let newSha = folder.isEmpty ? snapshot.treeHashes["__ROOT__"] : snapshot.treeHashes[folder] {
+                resolvedUpstreamSha = newSha
+                updateLockfileHash(slug: slug, newHash: newSha)
             }
         }
 
@@ -450,7 +491,16 @@ public struct SkillsShClient: Sendable {
 
     // MARK: - Helpers
 
+    private struct RepoTreeSnapshot {
+        var treeHashes: [String: String]
+        var blobPaths: [String]
+    }
+
     private func fetchRepoTreeHashes(repo: String) async throws -> [String: String] {
+        try await fetchRepoTree(repo: repo).treeHashes
+    }
+
+    private func fetchRepoTree(repo: String) async throws -> RepoTreeSnapshot {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/git/trees/HEAD?recursive=1") else {
             throw SkillsShError.invalidRepositorySource(repo)
         }
@@ -466,10 +516,15 @@ public struct SkillsShClient: Sendable {
         }
         let decoded = try JSONDecoder().decode(TreeResponse.self, from: data)
         var map: [String: String] = ["__ROOT__": decoded.sha]
-        for item in decoded.tree where item.type == "tree" {
-            map[item.path] = item.sha
+        var blobs: [String] = []
+        for item in decoded.tree {
+            if item.type == "tree" {
+                map[item.path] = item.sha
+            } else if item.type == "blob" {
+                blobs.append(item.path)
+            }
         }
-        return map
+        return RepoTreeSnapshot(treeHashes: map, blobPaths: blobs)
     }
 
     private func githubGet(url: URL, acceptRaw: Bool = false) async throws -> Data {
@@ -521,15 +576,23 @@ public struct SkillsShClient: Sendable {
     }
 
     private func updateLockfileHash(slug: String, newHash: String) {
-        var lock = loadLockfile()
-        let key = lock.skills.keys.first { $0.lowercased() == slug.lowercased() } ?? slug
-        guard var entry = lock.skills[key] else { return }
-        entry.skillFolderHash = newHash
-        entry.updatedAt = PathUtils.isoTimestamp()
-        lock.skills[key] = entry
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        if let data = try? encoder.encode(lock) {
+        let lockUrl = URL(fileURLWithPath: globalLockfilePath)
+        guard let existingData = try? Data(contentsOf: lockUrl),
+              var root = (try? JSONSerialization.jsonObject(with: existingData)) as? [String: Any],
+              var skills = root["skills"] as? [String: Any]
+        else { return }
+
+        let key = skills.keys.first { $0.lowercased() == slug.lowercased() } ?? slug
+        guard var entry = skills[key] as? [String: Any] else { return }
+        entry["skillFolderHash"] = newHash
+        entry["updatedAt"] = PathUtils.isoTimestamp()
+        skills[key] = entry
+        root["skills"] = skills
+
+        if let data = try? JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ) {
             try? ZipArchiveWriter.writeDataAtomically(data, to: globalLockfilePath)
         }
     }
