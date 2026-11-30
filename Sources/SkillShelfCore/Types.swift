@@ -173,6 +173,10 @@ public struct Skill: Codable, Sendable, Hashable, Identifiable {
     public var activeHarnessCount: Int {
         apps.filter { $0.enabled && $0.kind != .broken }.count
     }
+
+    public var declaredVersion: String? {
+        FrontmatterParser.extractVersion(from: frontmatter)
+    }
 }
 
 public struct AppDefinition: Codable, Sendable, Hashable, Identifiable {

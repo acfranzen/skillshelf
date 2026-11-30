@@ -14,6 +14,7 @@ struct SkillShelfCLI {
         let scanner = SkillScanner(store: store)
         let triage = SkillTriage(store: store)
         let syncEngine = ShelfSyncEngine(store: store)
+        let versionStore = SkillVersionStore(store: store)
 
         switch subcommand {
         case "scan", "summary":
@@ -248,6 +249,210 @@ struct SkillShelfCLI {
                 exit(1)
             }
 
+        case "version", "versions":
+            let action = positionals.count > 1 ? positionals[1] : "list"
+            let resolveSkillDir: (String) async -> (slug: String, dir: String)? = { query in
+                if let explicitPath = flagValue("--path", in: args) {
+                    return (query, PathUtils.expandTilde(explicitPath, home: store.userHome))
+                }
+                let scan: ScanResult
+                if let cached = store.loadCachedScan() {
+                    scan = cached
+                } else {
+                    scan = await scanner.scanMachineSkills()
+                }
+                let q = query.lowercased()
+                let matches = scan.skills.filter {
+                    $0.slug.lowercased() == q || $0.name.lowercased() == q || $0.id.lowercased() == q
+                }.sorted {
+                    ShelfHierarchyAnalyzer.rankSkillCopy($0) < ShelfHierarchyAnalyzer.rankSkillCopy($1)
+                }
+                if let best = matches.first {
+                    return (best.slug, best.realPath)
+                }
+                let state = store.loadState()
+                let vaultRoot = PathUtils.expandTilde(state.syncSettings?.canonicalVaultPath ?? "~/.agents/skills", home: store.userHome)
+                let fallbackDir = (vaultRoot as NSString).appendingPathComponent(query)
+                if FileManager.default.fileExists(atPath: fallbackDir) {
+                    return (query, fallbackDir)
+                }
+                return nil
+            }
+
+            switch action {
+            case "list", "status":
+                if positionals.count > 2 {
+                    guard let resolved = await resolveSkillDir(positionals[2]) else {
+                        fputs("Skill not found: \(positionals[2])\n", stderr)
+                        exit(1)
+                    }
+                    let summary = versionStore.status(for: resolved.slug, skillDir: resolved.dir)
+                    if jsonMode {
+                        printJSON(summary)
+                    } else {
+                        print("\(summary.slug) — \(summary.statusBadgeText)")
+                        if summary.history.isEmpty {
+                            print("  No published versions yet. Run: skillshelf version publish \(summary.slug)")
+                        } else {
+                            for v in summary.history {
+                                let marker = (summary.currentVersion?.versionNumber == v.versionNumber) ? "*" : " "
+                                let noteText = v.note.map { " — \($0)" } ?? ""
+                                print("  \(marker) \(v.label) (\(v.semver))  \(v.publishedAt)\(noteText)")
+                            }
+                        }
+                    }
+                } else {
+                    let index = versionStore.loadIndex()
+                    let entries = index.skills.values.sorted { $0.slug.localizedCaseInsensitiveCompare($1.slug) == .orderedAscending }
+                    if jsonMode {
+                        printJSON(entries)
+                    } else if entries.isEmpty {
+                        print("No published skill versions yet. Run: skillshelf version publish <slug>")
+                    } else {
+                        for entry in entries {
+                            let cur = entry.currentVersion.map { "v\($0)" } ?? "unpublished"
+                            print("• \(entry.slug)\t\(cur)\t(\(entry.versions.count) published)")
+                        }
+                    }
+                }
+
+            case "publish", "save":
+                guard positionals.count > 2 else {
+                    fputs("Usage: skillshelf version publish <slug> [--note \"...\"] [--semver \"1.2.0\"] [--force] [--json]\n", stderr)
+                    exit(1)
+                }
+                guard let resolved = await resolveSkillDir(positionals[2]) else {
+                    fputs("Skill not found: \(positionals[2])\n", stderr)
+                    exit(1)
+                }
+                let note = flagValue("--note", in: args) ?? flagValue("-m", in: args)
+                let semver = flagValue("--semver", in: args)
+                let author = flagValue("--author", in: args)
+                let force = args.contains("--force")
+                do {
+                    let record = try versionStore.publish(
+                        slug: resolved.slug,
+                        skillDir: resolved.dir,
+                        note: note,
+                        semver: semver,
+                        author: author,
+                        force: force
+                    )
+                    _ = await scanner.scanMachineSkills()
+                    if jsonMode {
+                        printJSON(record)
+                    } else {
+                        let notePart = record.note.map { " — \($0)" } ?? ""
+                        print("Published \(resolved.slug) \(record.label) (\(record.semver))\(notePart)")
+                    }
+                } catch {
+                    fputs("Publish failed: \(error.localizedDescription)\n", stderr)
+                    exit(1)
+                }
+
+            case "restore", "rollback":
+                guard positionals.count > 3 else {
+                    fputs("Usage: skillshelf version restore <slug> <v1|1|1.0.0> [--json]\n", stderr)
+                    exit(1)
+                }
+                guard let resolved = await resolveSkillDir(positionals[2]) else {
+                    fputs("Skill not found: \(positionals[2])\n", stderr)
+                    exit(1)
+                }
+                do {
+                    let restored = try versionStore.restore(
+                        slug: resolved.slug,
+                        versionQuery: positionals[3],
+                        skillDir: resolved.dir
+                    )
+                    _ = await scanner.scanMachineSkills()
+                    if jsonMode {
+                        printJSON(restored)
+                    } else {
+                        print("Restored \(resolved.slug) to \(restored.label) (\(restored.semver)).")
+                    }
+                } catch {
+                    fputs("Restore failed: \(error.localizedDescription)\n", stderr)
+                    exit(1)
+                }
+
+            case "diff":
+                guard positionals.count > 2 else {
+                    fputs("Usage: skillshelf version diff <slug> [<from>] [<to>] [--json]\n", stderr)
+                    exit(1)
+                }
+                guard let resolved = await resolveSkillDir(positionals[2]) else {
+                    fputs("Skill not found: \(positionals[2])\n", stderr)
+                    exit(1)
+                }
+                let fromVer = positionals.count > 3 ? positionals[3] : nil
+                let toVer = positionals.count > 4 ? positionals[4] : nil
+                do {
+                    let result = try versionStore.diff(
+                        slug: resolved.slug,
+                        skillDir: resolved.dir,
+                        from: fromVer,
+                        to: toVer
+                    )
+                    if jsonMode {
+                        printJSON(result)
+                    } else if result.additions == 0 && result.deletions == 0 {
+                        print("No differences between \(result.fileA) and \(result.fileB).")
+                    } else {
+                        print("--- \(result.fileA)")
+                        print("+++ \(result.fileB) (+\(result.additions) / -\(result.deletions))")
+                        print(result.unified)
+                    }
+                } catch {
+                    fputs("Diff failed: \(error.localizedDescription)\n", stderr)
+                    exit(1)
+                }
+
+            case "check-updates", "check":
+                let client = SkillsShClient(store: store)
+                let targetSlugs = positionals.count > 2 ? Array(positionals.dropFirst(2)) : nil
+                let results = await client.checkForUpdates(slugs: targetSlugs)
+                if jsonMode {
+                    printJSON(results)
+                } else if results.isEmpty {
+                    print("No skills.sh-managed skills found in ~/.agents/.skill-lock.json.")
+                } else {
+                    let updates = results.filter(\.updateAvailable)
+                    print("Checked \(results.count) skills.sh skill(s): \(updates.count) update(s) available.")
+                    for item in results {
+                        let statusText = item.updateAvailable ? "UPDATE AVAILABLE" : "up to date"
+                        print("  • \(item.slug)\t[\(item.source)]\t\(statusText)")
+                    }
+                }
+
+            case "update":
+                guard positionals.count > 2 else {
+                    fputs("Usage: skillshelf version update <slug> [--json]\n", stderr)
+                    exit(1)
+                }
+                guard let resolved = await resolveSkillDir(positionals[2]) else {
+                    fputs("Skill not found: \(positionals[2])\n", stderr)
+                    exit(1)
+                }
+                let client = SkillsShClient(store: store)
+                do {
+                    let summary = try await client.updateSkill(slug: resolved.slug, skillDir: resolved.dir)
+                    _ = await scanner.scanMachineSkills()
+                    if jsonMode {
+                        printJSON(summary)
+                    } else {
+                        print("Updated \(resolved.slug) -> \(summary.statusBadgeText)")
+                    }
+                } catch {
+                    fputs("Update failed: \(error.localizedDescription)\n", stderr)
+                    exit(1)
+                }
+
+            default:
+                fputs("Unknown version action: \(action). Use list, publish, restore, diff, check-updates, or update.\n", stderr)
+                exit(1)
+            }
+
         case "watch-folders":
             let action = positionals.count > 1 ? positionals[1] : "list"
             if action == "add", positionals.count > 2 {
@@ -280,13 +485,14 @@ struct SkillShelfCLI {
               skillshelf sync [--set <id>] [--harness <k1,k2>] [--skills <s1,s2>] [--mirror] [--json]
               skillshelf export [id-or-name] [--set <id>] [--pack <id>] [--harness <key>] [--copy] [--json]
               skillshelf set list|save|delete [--json]
+              skillshelf version list|publish|restore|diff <slug> [--note "..."] [--json]
               skillshelf watch-folders [list|add <dir>|remove <dir>]
             """)
         }
     }
 
     private static func filterPositionals(_ args: [String]) -> [String] {
-        let flagsTakingValues: Set<String> = ["--set", "--pack", "--harness", "--skills", "--name", "--description"]
+        let flagsTakingValues: Set<String> = ["--set", "--pack", "--harness", "--skills", "--name", "--description", "--note", "-m", "--semver", "--author", "--path"]
         var out: [String] = []
         var skipNext = false
         for arg in args {

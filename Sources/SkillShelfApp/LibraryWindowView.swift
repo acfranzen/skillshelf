@@ -360,6 +360,11 @@ struct LibraryWindowView: View {
                         set: { model.setAutoSyncWatcher($0) }
                     )
                 )
+                Button(model.isCheckingSkillsShUpdates ? "Checking skills.sh Updates…" : "Check for skills.sh Updates") {
+                    Task { await model.checkSkillsShUpdates() }
+                }
+                .disabled(!model.canEditSkillVersions)
+
                 Button(model.isSelectingSkills ? "Finish Selecting Skills" : "Select Multiple Skills…") {
                     model.isSelectingSkills.toggle()
                     if !model.isSelectingSkills { model.selectedSkillSlugs.removeAll() }
@@ -1162,7 +1167,7 @@ private struct NativeSkillCard: View {
                     if let appKey = skill.store.appKey {
                         BrandIconView(appKey: appKey, size: 19)
                             .foregroundStyle(isOn ? .white : .secondary)
-                    } else if skill.store.key == "shared" {
+                    } else if model.cachedVersionSummary(for: skill)?.provenance.kind == .skillsSh || skill.store.key == "shared" {
                         BrandIconView(appKey: "skills.sh", size: 18)
                             .foregroundStyle(isOn ? .white : .secondary)
                     } else {
@@ -1199,6 +1204,12 @@ private struct NativeSkillCard: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(hasDrift ? Color.orange : Color.secondary)
                         }
+                    }
+                    if let version = model.cachedVersionSummary(for: skill), version.provenance.kind == .skillsSh {
+                        Text(version.isForkedFromSkillsSh ? "skills.sh fork" : version.statusBadgeText)
+                            .font(.caption)
+                            .foregroundStyle(version.state == .updateAvailable ? Color.accentColor : Color.secondary)
+                            .lineLimit(1)
                     }
                 }
                 .layoutPriority(1)

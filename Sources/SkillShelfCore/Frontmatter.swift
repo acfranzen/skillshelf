@@ -108,6 +108,7 @@ public enum FrontmatterParser {
 
         enum BlockMode {
             case list
+            case map
             case folded
             case literal
             case multiline
@@ -117,6 +118,21 @@ public enum FrontmatterParser {
         var currentMode: BlockMode?
         var textBuffer: [String] = []
         var listBuffer: [JSONValue] = []
+        var mapBuffer: [String: JSONValue] = [:]
+
+        func parseScalar(_ rawVal: String) -> JSONValue {
+            if (rawVal.hasPrefix("\"") && rawVal.hasSuffix("\"")) || (rawVal.hasPrefix("'") && rawVal.hasSuffix("'")) {
+                return .string(unquote(rawVal))
+            } else if rawVal.lowercased() == "true" {
+                return .bool(true)
+            } else if rawVal.lowercased() == "false" {
+                return .bool(false)
+            } else if let num = Double(rawVal) {
+                return .number(num)
+            } else {
+                return .string(rawVal)
+            }
+        }
 
         func flush() {
             guard let key = currentKey, let mode = currentMode else { return }
@@ -132,9 +148,12 @@ public enum FrontmatterParser {
                 data[key] = .string(joined)
             case .list:
                 data[key] = .array(listBuffer)
+            case .map:
+                data[key] = .object(mapBuffer)
             }
             textBuffer.removeAll()
             listBuffer.removeAll()
+            mapBuffer.removeAll()
             currentKey = nil
             currentMode = nil
         }
@@ -156,7 +175,16 @@ public enum FrontmatterParser {
                 continue
             }
 
-            if isIndented, currentKey != nil, let mode = currentMode, mode != .list {
+            if isIndented, currentMode == .map, let colonIdx = trimmed.firstIndex(of: ":") {
+                let subKey = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                let subVal = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+                if !subKey.isEmpty {
+                    mapBuffer[subKey] = parseScalar(subVal)
+                }
+                continue
+            }
+
+            if isIndented, currentKey != nil, let mode = currentMode, mode != .list && mode != .map {
                 textBuffer.append(trimmed)
                 continue
             }
@@ -174,30 +202,128 @@ public enum FrontmatterParser {
                     currentMode = .literal
                 } else if rawVal.isEmpty {
                     currentKey = key
-                    let nextTrimmed = (i + 1 < lines.count) ? lines[i + 1].trimmingCharacters(in: .whitespaces) : ""
+                    let nextLine = ((i + 1)..<lines.count)
+                        .map { lines[$0] }
+                        .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.trimmingCharacters(in: .whitespaces).hasPrefix("#") } ?? ""
+                    let nextTrimmed = nextLine.trimmingCharacters(in: .whitespaces)
+                    let nextIndented = nextLine.hasPrefix("  ") || nextLine.hasPrefix("\t")
                     if nextTrimmed.hasPrefix("-") {
                         currentMode = .list
+                    } else if nextIndented && nextTrimmed.contains(":") {
+                        currentMode = .map
                     } else {
                         currentMode = .multiline
                     }
                 } else {
-                    if (rawVal.hasPrefix("\"") && rawVal.hasSuffix("\"")) || (rawVal.hasPrefix("'") && rawVal.hasSuffix("'")) {
-                        data[key] = .string(unquote(rawVal))
-                    } else if rawVal.lowercased() == "true" {
-                        data[key] = .bool(true)
-                    } else if rawVal.lowercased() == "false" {
-                        data[key] = .bool(false)
-                    } else if let num = Double(rawVal) {
-                        data[key] = .number(num)
-                    } else {
-                        data[key] = .string(rawVal)
-                    }
+                    data[key] = parseScalar(rawVal)
                 }
             }
         }
 
         flush()
         return ParsedFrontmatter(data: data, body: body)
+    }
+
+    /// Dual-read skill version per agentskills.io spec:
+    /// 1) `metadata.version` (official standard)
+    /// 2) top-level `version` (legacy / community skills)
+    public static func extractVersion(from data: [String: JSONValue]?) -> String? {
+        guard let data else { return nil }
+        if case .object(let meta) = data["metadata"], let raw = meta["version"] {
+            if let formatted = stringifyVersionScalar(raw) {
+                return formatted
+            }
+        }
+        if let raw = data["version"] {
+            return stringifyVersionScalar(raw)
+        }
+        return nil
+    }
+
+    /// Non-destructively writes or updates `metadata.version: "<version>"` in SKILL.md YAML frontmatter,
+    /// preserving all other frontmatter keys, comments, and Markdown body text.
+    public static func upsertMetadataVersion(in content: String, version: String) -> String {
+        let usesCRLF = content.contains("\r\n")
+        let newline = usesCRLF ? "\r\n" : "\n"
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let escapedVersion = version.replacingOccurrences(of: "\"", with: "\\\"")
+
+        guard normalized.hasPrefix("---\n") else {
+            let block = "---\nmetadata:\n  version: \"\(escapedVersion)\"\n---\n\n"
+            let combined = block + normalized
+            return usesCRLF ? combined.replacingOccurrences(of: "\n", with: newline) : combined
+        }
+
+        let afterOpening = normalized.dropFirst(4)
+        let closingRange = afterOpening.range(of: "\n---\n") ?? afterOpening.range(of: "\n---")
+        guard let range = closingRange else {
+            let block = "---\nmetadata:\n  version: \"\(escapedVersion)\"\n---\n\n"
+            let combined = block + normalized
+            return usesCRLF ? combined.replacingOccurrences(of: "\n", with: newline) : combined
+        }
+
+        let rawYaml = String(afterOpening[..<range.lowerBound])
+        let closingAndBody = String(afterOpening[range.lowerBound...])
+        var lines = rawYaml.components(separatedBy: "\n")
+
+        if let metaIdx = lines.firstIndex(where: { line in
+            !line.hasPrefix(" ") && !line.hasPrefix("\t") &&
+            line.trimmingCharacters(in: .whitespaces).hasPrefix("metadata:")
+        }) {
+            var blockEnd = metaIdx + 1
+            var foundVersionIdx: Int?
+            var detectedIndent = "  "
+
+            while blockEnd < lines.count {
+                let candidate = lines[blockEnd]
+                let trimmed = candidate.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                    blockEnd += 1
+                    continue
+                }
+                let isIndented = candidate.hasPrefix(" ") || candidate.hasPrefix("\t")
+                if !isIndented {
+                    break
+                }
+                if detectedIndent == "  " {
+                    let prefixSpaces = candidate.prefix { $0 == " " || $0 == "\t" }
+                    if !prefixSpaces.isEmpty {
+                        detectedIndent = String(prefixSpaces)
+                    }
+                }
+                if trimmed.hasPrefix("version:") {
+                    foundVersionIdx = blockEnd
+                }
+                blockEnd += 1
+            }
+
+            if let vIdx = foundVersionIdx {
+                lines[vIdx] = "\(detectedIndent)version: \"\(escapedVersion)\""
+            } else {
+                lines.insert("\(detectedIndent)version: \"\(escapedVersion)\"", at: metaIdx + 1)
+            }
+        } else {
+            lines.append("metadata:")
+            lines.append("  version: \"\(escapedVersion)\"")
+        }
+
+        let rebuilt = "---\n" + lines.joined(separator: "\n") + closingAndBody
+        return usesCRLF ? rebuilt.replacingOccurrences(of: "\n", with: newline) : rebuilt
+    }
+
+    private static func stringifyVersionScalar(_ value: JSONValue) -> String? {
+        switch value {
+        case .string(let s):
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .number(let n):
+            if n.rounded() == n {
+                return String(Int(n))
+            }
+            return String(n)
+        default:
+            return nil
+        }
     }
 
     private static func unquote(_ value: String) -> String {

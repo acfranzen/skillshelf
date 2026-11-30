@@ -14,8 +14,24 @@ struct SkillDetailPane: View {
     @State private var showRawPrompt: Bool = false
     @State private var isSummaryExpanded: Bool = false
     @State private var copiedFeedback: Bool = false
+    @State private var showingPublishPopover: Bool = false
+    @State private var publishFailed = false
+    @State private var showingHistoryPopover: Bool = false
+    @State private var publishNote: String = ""
+    @State private var upstreamHistoryError: (key: AppModel.UpstreamHistoryKey, message: String)?
+    @State private var upstreamHistoryRetry = 0
+    @State private var refreshingUpstreamHistory: AppModel.UpstreamHistoryKey?
+    @State private var upstreamDiff: SkillDiffResult?
+    @State private var showingUpstreamDiffSheet = false
+    @State private var upstreamDiffError: String?
+    @State private var upstreamDiffRetry = 0
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct UpstreamHistoryRequest: Equatable {
+        let key: AppModel.UpstreamHistoryKey
+        let retry: Int
+    }
 
     private static let isoFractionalFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -104,6 +120,11 @@ struct SkillDetailPane: View {
             bottomFooterBar
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: skill.id) {
+            showingPublishPopover = false
+            showingHistoryPopover = false
+            showingUpstreamDiffSheet = false
+        }
     }
 
     // MARK: - Top Header Bar
@@ -126,6 +147,22 @@ struct SkillDetailPane: View {
                         Text(repo.path)
                             .fontWeight(.medium)
                             .foregroundStyle(Color.orange)
+                    } else if versionSummary.isForkedFromSkillsSh {
+                        HStack(spacing: 4) {
+                            Image(systemName: "tuningfork")
+                                .font(.system(size: 10.5))
+                            Text(versionSummary.provenance.sourceRef.map { "Forked from skills.sh (\($0))" } ?? "Forked from skills.sh")
+                                .fontWeight(.medium)
+                        }
+                        .foregroundStyle(Color.purple)
+                    } else if versionSummary.isManagedBySkillsSh {
+                        HStack(spacing: 4) {
+                            Image(systemName: "shippingbox.fill")
+                                .font(.system(size: 10.5))
+                            Text(versionSummary.provenance.sourceRef.map { "skills.sh · \($0)" } ?? "skills.sh")
+                                .fontWeight(.medium)
+                        }
+                        .foregroundStyle(colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
                     } else {
                         Text(skill.store.label)
                             .fontWeight(.medium)
@@ -144,10 +181,539 @@ struct SkillDetailPane: View {
             }
 
             Spacer(minLength: 12)
+
+            if skill.invalid != true {
+                versionHeaderControls
+                    .id(skill.id)
+            }
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 18)
         .background(.bar)
+    }
+
+    // MARK: - Skill Versions
+
+    private var versionSummary: SkillVersionSummary {
+        model.versionSummary(for: skill)
+    }
+
+    private var nextPublishLabel: String {
+        let nextNum = (versionSummary.latestVersion?.versionNumber ?? 0) + 1
+        return "v\(nextNum)"
+    }
+
+    private var versionHeaderControls: some View {
+        let summary = versionSummary
+        let isUpdatingThis = model.isUpdatingSkillsShSlug == skill.slug
+        let isLoadingVersion = model.cachedVersionSummary(for: skill) == nil
+        let versionWork = model.versionOperationSlug == skill.slug
+            ? model.versionOperationTitle
+            : (isLoadingVersion ? "Loading versions…" : nil)
+        let isBusy = isUpdatingThis || versionWork != nil
+        let dotColor: Color = {
+            switch summary.state {
+            case .updateAvailable: return .blue
+            case .draft, .unpublished, .localEdits: return .orange
+            case .clean: return .green
+            }
+        }()
+
+        return HStack(spacing: 8) {
+            Button {
+                showingHistoryPopover.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(versionWork ?? "Updating…")
+                            .font(.system(size: 12.5, weight: .medium))
+                    } else {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7, height: 7)
+                        Text(summary.statusBadgeText)
+                            .font(.system(size: 12.5, weight: .medium))
+                        if !summary.history.isEmpty || summary.provenance.kind == .skillsSh {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(isBusy)
+            .help("View version history and updates")
+            .popover(isPresented: $showingHistoryPopover, arrowEdge: .bottom) {
+                versionHistoryPopover(summary: summary)
+            }
+
+            if summary.hasUnpublishedChanges {
+                Button {
+                    publishNote = ""
+                    publishFailed = false
+                    showingPublishPopover = true
+                } label: {
+                    Label("Publish \(nextPublishLabel)", systemImage: "arrow.up.circle.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.accentColor)
+                .controlSize(.regular)
+                .disabled(!model.canEditSkillVersions)
+                .popover(isPresented: $showingPublishPopover, arrowEdge: .bottom) {
+                    publishVersionPopover
+                }
+            }
+        }
+        .sheet(isPresented: $showingUpstreamDiffSheet) {
+            upstreamDiffSheet
+        }
+    }
+
+    private var publishVersionPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Publish \(nextPublishLabel)")
+                .font(.system(size: 15, weight: .semibold))
+
+            Text("Saves a clean snapshot of \(skill.name) so you can compare results in Skillemetry or restore later.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("What changed? (optional)", text: $publishNote)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    submitPublish()
+                }
+
+            if publishFailed, let error = model.statusBanner {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    showingPublishPopover = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+
+                Button(model.versionOperationSlug == skill.slug ? "Publishing…" : "Publish \(nextPublishLabel)") {
+                    submitPublish()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .disabled(!model.canEditSkillVersions)
+            }
+        }
+        .padding(16)
+        .frame(width: 300)
+    }
+
+    private func submitPublish() {
+        guard model.canEditSkillVersions else { return }
+        let trimmed = publishNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            if await model.publishSkillVersion(skill, note: trimmed.isEmpty ? nil : trimmed) != nil {
+                publishNote = ""
+                showingPublishPopover = false
+            } else {
+                publishFailed = true
+            }
+        }
+    }
+
+    private func installedCommitSha(in commits: [UpstreamCommitEntry], updatedAtIso: String?) -> String? {
+        guard let updatedAtIso,
+              let installedDate = Self.isoFractionalFormatter.date(from: updatedAtIso) ?? Self.isoBasicFormatter.date(from: updatedAtIso)
+        else { return nil }
+        for commit in commits {
+            if let commitDate = Self.isoFractionalFormatter.date(from: commit.date) ?? Self.isoBasicFormatter.date(from: commit.date),
+               commitDate <= installedDate.addingTimeInterval(60) {
+                return commit.sha
+            }
+        }
+        return nil
+    }
+
+    private func versionHistoryPopover(summary: SkillVersionSummary) -> some View {
+        let isUpdatingThis = model.isUpdatingSkillsShSlug == skill.slug
+        let historyKey = model.upstreamHistoryKey(for: skill, provenance: summary.provenance)
+        let commits = model.cachedUpstreamHistory(for: historyKey)
+        let historyError = upstreamHistoryError?.key == historyKey ? upstreamHistoryError?.message : nil
+        let installedSha = installedCommitSha(in: commits ?? [], updatedAtIso: summary.provenance.upstreamUpdatedAt)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(summary.isManagedBySkillsSh ? "skills.sh History" : "Version History")
+                    .font(.system(size: 16, weight: .semibold))
+                Spacer()
+                if summary.state == .localEdits {
+                    Text("Local edits")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                } else if summary.state == .updateAvailable {
+                    Text("Update available")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.blue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                } else if summary.isForkedFromSkillsSh {
+                    Text("Forked")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.purple)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.purple.opacity(0.14), in: Capsule())
+                } else if summary.hasUnpublishedChanges {
+                    Text("Draft")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+            }
+
+            if summary.isManagedBySkillsSh && summary.state == .localEdits {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("You edited a skills.sh skill locally")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("Fork it to track your own versions (v1, v2…), or revert back to the clean upstream copy.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Fork as My Skill (v1)") {
+                            showingHistoryPopover = false
+                            Task { await model.forkSkillsShSkill(skill) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.purple)
+                        .controlSize(.regular)
+                        .disabled(!model.canEditSkillVersions)
+
+                        Button(isUpdatingThis ? "Reverting…" : "Revert to skills.sh") {
+                            Task {
+                                showingHistoryPopover = false
+                                await model.revertSkillsShSkill(skill)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .disabled(!model.canEditSkillVersions)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+                )
+            } else if summary.isManagedBySkillsSh && summary.state == .updateAvailable {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("A newer version is available")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("Review what changed on skills.sh or update directly to the latest version.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button("What Changed") {
+                        upstreamDiff = nil
+                        upstreamDiffError = nil
+                        showingHistoryPopover = false
+                        showingUpstreamDiffSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(!model.canEditSkillVersions)
+
+                    Button {
+                        Task {
+                            showingHistoryPopover = false
+                            await model.updateSkillsShSkill(skill)
+                        }
+                    } label: {
+                        Label(isUpdatingThis ? "Updating…" : "Update", systemImage: "arrow.down.circle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color.blue)
+                    .controlSize(.regular)
+                    .disabled(!model.canEditSkillVersions)
+                }
+                .padding(12)
+                .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.blue.opacity(0.22), lineWidth: 1)
+                )
+            }
+
+            if !summary.isManagedBySkillsSh {
+                if summary.history.isEmpty {
+                    Text("No published versions yet. Click Publish to save v1.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(summary.history) { record in
+                                let isCurrent = summary.currentVersion?.versionNumber == record.versionNumber && !summary.hasUnpublishedChanges
+                                HStack(alignment: .top, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(record.label)
+                                                .font(.system(size: 13.5, weight: .semibold))
+                                            Text("·")
+                                                .foregroundStyle(.secondary)
+                                            Text(formattedDate(record.publishedAt))
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(.secondary)
+                                            if isCurrent {
+                                                Text("Current")
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .foregroundStyle(Color.green)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.green.opacity(0.14), in: Capsule())
+                                            }
+                                        }
+                                        if let note = record.note, !note.isEmpty {
+                                            Text(note)
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    Spacer(minLength: 8)
+                                    if !isCurrent {
+                                        Button("Restore") {
+                                            showingHistoryPopover = false
+                                            Task { await model.restoreSkillVersion(skill, versionLabel: record.label) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(!model.canEditSkillVersions)
+                                    }
+                                }
+                                .padding(11)
+                                .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 220)
+                }
+            }
+
+            if summary.provenance.kind == .skillsSh {
+                if !summary.isManagedBySkillsSh {
+                    Divider()
+                }
+
+                HStack {
+                    Label(
+                        summary.isForkedFromSkillsSh
+                            ? (summary.provenance.sourceRef.map { "Forked from skills.sh · \($0)" } ?? "Forked from skills.sh")
+                            : (summary.provenance.sourceRef.map { "skills.sh · \($0)" } ?? "skills.sh"),
+                        systemImage: summary.isForkedFromSkillsSh ? "tuningfork" : "shippingbox.fill"
+                    )
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(summary.isForkedFromSkillsSh ? Color.purple : Color.blue)
+                    Spacer()
+                    if summary.isForkedFromSkillsSh {
+                        Button(isUpdatingThis ? "Resetting…" : "Reset to Upstream") {
+                            Task {
+                                showingHistoryPopover = false
+                                await model.revertSkillsShSkill(skill)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!model.canEditSkillVersions)
+                    } else {
+                        Button(model.isCheckingSkillsShUpdates ? "Checking…" : "Check Updates") {
+                            Task {
+                                await model.checkSkillsShUpdates(for: skill.slug, silent: false)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!model.canEditSkillVersions)
+                    }
+                }
+
+                if let historyError {
+                    HStack {
+                        Text(historyError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Retry") { upstreamHistoryRetry += 1 }
+                    }
+                } else if commits == nil || refreshingUpstreamHistory == historyKey {
+                    ProgressView("Loading upstream history…").controlSize(.small)
+                }
+                if historyError == nil && refreshingUpstreamHistory != historyKey && commits?.isEmpty == true {
+                    Text("No upstream commits found.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                if let commits, !commits.isEmpty {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(commits) { commit in
+                                let isInstalled = summary.isManagedBySkillsSh && installedSha == commit.sha
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text(commit.message)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 4)
+                                        if isInstalled {
+                                            Text("Installed")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(Color.green)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text(commit.author)
+                                        Text("·")
+                                        Text(formattedDate(commit.date))
+                                    }
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                        }
+                    }
+                    .frame(minHeight: 200, maxHeight: 340)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .task(id: UpstreamHistoryRequest(key: historyKey, retry: upstreamHistoryRetry)) {
+            guard showingHistoryPopover, summary.provenance.kind == .skillsSh else { return }
+            let force = historyError != nil
+            upstreamHistoryError = nil
+            refreshingUpstreamHistory = historyKey
+            defer {
+                if !Task.isCancelled { refreshingUpstreamHistory = nil }
+            }
+            do {
+                try await model.fetchSkillsShUpstreamHistory(for: skill, key: historyKey, force: force)
+            } catch {
+                guard !Task.isCancelled else { return }
+                upstreamHistoryError = (historyKey, error.localizedDescription)
+            }
+        }
+    }
+
+    private var upstreamDiffSheet: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("What Changed — \(skill.name)")
+                        .font(.system(size: 16, weight: .semibold))
+                    if let diff = upstreamDiff {
+                        Text("\(diff.fileA) → \(diff.fileB)  (+\(diff.additions) / -\(diff.deletions))")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("Close") {
+                    showingUpstreamDiffSheet = false
+                }
+                .buttonStyle(.bordered)
+
+                Button("Update Now") {
+                    showingUpstreamDiffSheet = false
+                    Task { await model.updateSkillsShSkill(skill) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.blue)
+                .disabled(!model.canEditSkillVersions)
+            }
+            .padding(18)
+            .background(.bar)
+
+            Divider()
+
+            if let diff = upstreamDiff {
+                ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(diff.lines) { line in
+                            HStack(spacing: 8) {
+                                Text(line.type == .add ? "+" : (line.type == .delete ? "-" : " "))
+                                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                    .frame(width: 14)
+                                Text(line.content)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .textSelection(.enabled)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 2)
+                            .background(
+                                line.type == .add ? Color.green.opacity(0.14) :
+                                    (line.type == .delete ? Color.red.opacity(0.14) : Color.clear)
+                            )
+                        }
+                    }
+                    .padding(.vertical, 10)
+                }
+            } else {
+                VStack(spacing: 10) {
+                    if let upstreamDiffError {
+                        Text(upstreamDiffError).foregroundStyle(.secondary)
+                        Button("Retry") {
+                            self.upstreamDiffError = nil
+                            upstreamDiffRetry += 1
+                        }
+                    } else {
+                        ProgressView("Loading changes…").controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: 720, height: 520)
+        .task(id: upstreamDiffRetry) {
+            do {
+                let diff = try await model.fetchSkillsShUpstreamDiff(for: skill)
+                guard !Task.isCancelled else { return }
+                upstreamDiff = diff
+            } catch {
+                guard !Task.isCancelled else { return }
+                upstreamDiffError = error.localizedDescription
+            }
+        }
     }
 
     private var skillIconBadge: some View {
