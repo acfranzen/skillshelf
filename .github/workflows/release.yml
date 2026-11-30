@@ -96,10 +96,11 @@ jobs:
           fi
           gh release upload "$TAG" "dist/SkillShelf-$TAG.zip" --clobber
 
-      - name: Verify uploaded ZIP and publish
+      - name: Verify uploaded ZIP and signed update feed, then publish
         env:
           GH_TOKEN: ${{ github.token }}
           STATE: ${{ steps.release.outputs.state }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           gh release download "$TAG" -p "SkillShelf-$TAG.zip" -D "$RUNNER_TEMP"
           asset="$RUNNER_TEMP/SkillShelf-$TAG.zip"
@@ -108,6 +109,16 @@ jobs:
           if [[ -e "dist/SkillShelf-$TAG.zip" ]]; then
             cmp "dist/SkillShelf-$TAG.zip" "$asset"
           fi
+          # A retried job may skip building entirely. Resolve the pinned signing tools.
+          swift package --force-resolved-versions resolve
+          feed_dir="$RUNNER_TEMP/update-feed"
+          mkdir -p "$feed_dir"
+          has_feed=$(gh release view "$TAG" --json assets --jq 'any(.assets[]; .name == "appcast.xml" and .state == "uploaded")')
+          if [[ "$has_feed" == true ]]; then gh release download "$TAG" -p appcast.xml -D "$feed_dir"; fi
+          Scripts/prepare_update_feed.sh "$asset" "$feed_dir" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/"
+          if [[ "$has_feed" == false ]]; then gh release upload "$TAG" "$feed_dir/appcast.xml"; fi
+          gh release download "$TAG" -p appcast.xml -D "$RUNNER_TEMP"
+          cmp "$feed_dir/appcast.xml" "$RUNNER_TEMP/appcast.xml"
           if [[ "$STATE" != public ]]; then gh release edit "$TAG" --draft=false; fi
           echo "RELEASE_SHA256=$sha" >> "$GITHUB_ENV"
 
