@@ -372,6 +372,11 @@ struct MenuBarPopoverView: View {
                             Button {
                                 if let slug = item.skillSlug {
                                     model.openMenuQuickLook(forSlug: slug)
+                                } else {
+                                    if item.kind == .issue {
+                                        model.sidebarSelection = .attention
+                                    }
+                                    onOpenLibrary()
                                 }
                             } label: {
                                 HStack(spacing: 7) {

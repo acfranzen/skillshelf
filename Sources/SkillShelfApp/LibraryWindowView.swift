@@ -805,7 +805,8 @@ struct LibraryWindowView: View {
         hasDrift: Bool,
         repoInfo: SkillRepoInfo?
     ) -> some View {
-        let isOn = skill.apps.contains { $0.enabled && $0.kind != .broken } || (repoInfo?.harnesses.isEmpty == false)
+        let hasActiveApp = skill.apps.contains { $0.enabled && $0.kind != .broken }
+        let isOn = hasActiveApp || (repoInfo?.harnesses.isEmpty == false)
         let isSelectedForBatch = model.selectedSkillSlugs.contains(skill.slug)
         let subtitleBase = repoInfo?.path ?? skill.store.label
         let subtitle = locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase
@@ -869,7 +870,7 @@ struct LibraryWindowView: View {
             Toggle(
                 "",
                 isOn: Binding(
-                    get: { isOn },
+                    get: { hasActiveApp },
                     set: { _ in model.requestToggleSkillMaster(skill) }
                 )
             )
@@ -938,36 +939,40 @@ struct LibraryWindowView: View {
         let items = model.flatCollapsedSkills
         let apps = Array(model.primaryHarnesses.prefix(7))
 
-        return Table(items, selection: $model.selectedSkillId) {
-            TableColumn("Skill") { item in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.skill.name)
-                        .font(.body.weight(.medium))
-                    Text(item.skill.store.label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 2)
-            }
-            .width(min: 190, ideal: 240)
+        return VStack(spacing: 0) {
+            statusBannersBar
 
-            TableColumnForEach(apps) { app in
-                TableColumn(app.label) { (item: CollapsedSkillItem) in
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { model.isSkillEnabled(item.skill, in: app.key) },
-                            set: { _ in model.requestToggleSkillApp(item.skill, appKey: app.key) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
+            Table(items, selection: $model.selectedSkillId) {
+                TableColumn("Skill") { item in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.skill.name)
+                            .font(.body.weight(.medium))
+                        Text(item.skill.store.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
                 }
-                .width(min: 80, ideal: 100)
+                .width(min: 190, ideal: 240)
+
+                TableColumnForEach(apps) { app in
+                    TableColumn(app.label) { (item: CollapsedSkillItem) in
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { model.isSkillEnabled(item.skill, in: app.key) },
+                                set: { _ in model.requestToggleSkillApp(item.skill, appKey: app.key) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                    }
+                    .width(min: 80, ideal: 100)
+                }
             }
+            .alternatingRowBackgrounds()
         }
-        .alternatingRowBackgrounds()
     }
 }
 
@@ -1101,8 +1106,12 @@ private struct NativeSkillCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered: Bool = false
 
+    private var hasActiveApp: Bool {
+        skill.apps.contains { $0.enabled && $0.kind != .broken }
+    }
+
     private var isOn: Bool {
-        !activeHarnesses.isEmpty
+        hasActiveApp || !activeHarnesses.isEmpty
     }
 
     private var isSelected: Bool {
@@ -1185,7 +1194,7 @@ private struct NativeSkillCard: View {
                     Toggle(
                         "",
                         isOn: Binding(
-                            get: { isOn },
+                            get: { hasActiveApp },
                             set: { _ in model.requestToggleSkillMaster(skill) }
                         )
                     )

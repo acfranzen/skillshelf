@@ -923,7 +923,9 @@ public final class AppModel {
         watcher?.suppressNextEvents(for: 1.8)
         let res = store.toggleSkillApp(skillId: skill.id, app: appKey, enabled: enabled, scanResult: scanResult)
         if !res.success {
-            statusBanner = res.error
+            let msg = res.error ?? "Could not update \(skill.name)."
+            statusBanner = msg
+            onToast?(NotchToastPayload(title: skill.name, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
             return
         }
         statusBanner = nil
@@ -933,6 +935,46 @@ public final class AppModel {
                 NotchToastPayload(
                     title: skill.name,
                     subtitle: "\(enabled ? "Enabled" : "Disabled") in \(HarnessCatalog.appLabel(for: appKey))",
+                    symbol: enabled ? "checkmark.circle.fill" : "minus.circle.fill"
+                )
+            )
+        }
+    }
+
+    public func requestToggleUniversalHarnesses(_ skill: Skill, enabled: Bool) {
+        let universalKeys = HarnessCatalog.nativeSharedAgentsApps
+        let targetKeys = primaryHarnesses
+            .map(\.key)
+            .filter { universalKeys.contains($0) }
+        guard !targetKeys.isEmpty else {
+            let msg = "No universal harnesses installed."
+            statusBanner = msg
+            onToast?(NotchToastPayload(title: skill.name, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
+            return
+        }
+        watcher?.suppressNextEvents(for: 1.8)
+        var succeeded = 0
+        var lastError: String?
+        for appKey in targetKeys {
+            let res = store.toggleSkillApp(skillId: skill.id, app: appKey, enabled: enabled, scanResult: scanResult)
+            if res.success {
+                succeeded += 1
+            } else {
+                lastError = res.error ?? lastError
+            }
+        }
+        if succeeded == 0, let err = lastError {
+            statusBanner = err
+            onToast?(NotchToastPayload(title: skill.name, subtitle: err, symbol: "exclamationmark.triangle.fill"))
+            return
+        }
+        statusBanner = lastError
+        Task {
+            await refreshScan(reason: .mutation)
+            onToast?(
+                NotchToastPayload(
+                    title: skill.name,
+                    subtitle: "\(enabled ? "Enabled" : "Disabled") in Universal Harnesses",
                     symbol: enabled ? "checkmark.circle.fill" : "minus.circle.fill"
                 )
             )
@@ -964,7 +1006,9 @@ public final class AppModel {
         watcher?.suppressNextEvents(for: 1.8)
         let res = store.toggleSkillMaster(skill: skill, enabled: enabled, scanResult: scanResult)
         if !res.success {
-            statusBanner = res.error
+            let msg = res.error ?? "Could not update \(skill.name)."
+            statusBanner = msg
+            onToast?(NotchToastPayload(title: skill.name, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
             return
         }
         Task {
@@ -1109,27 +1153,58 @@ public final class AppModel {
 
     public func repairIssue(_ issue: SkillIssue) -> Bool {
         guard let brokenLoc = issue.locations.first(where: { $0.kind == "broken" }) ?? issue.locations.first else {
+            let msg = "No broken shortcut path found for \(issue.name)."
+            statusBanner = msg
+            onToast?(NotchToastPayload(title: issue.name, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
             return false
         }
         watcher?.suppressNextEvents(for: 1.8)
         let res = triage.repairBrokenSymlink(brokenPath: brokenLoc.path)
         if !res.success {
-            statusBanner = res.error
+            let msg = res.error ?? "Could not repair shortcut for \(issue.name)."
+            statusBanner = msg
+            onToast?(NotchToastPayload(title: issue.name, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
             return false
         }
-        Task { await refreshScan(reason: .mutation) }
+        statusBanner = nil
+        Task {
+            await refreshScan(reason: .mutation)
+            onToast?(NotchToastPayload(title: "Repaired Shortcut", subtitle: issue.name, symbol: "checkmark.circle.fill"))
+        }
         return true
     }
 
     public func removeBrokenIssue(_ issue: SkillIssue) -> Bool {
-        guard let brokenLoc = issue.locations.first(where: { $0.kind == "broken" }) else { return false }
-        watcher?.suppressNextEvents(for: 1.8)
-        let res = triage.removeBrokenSkill(targetPath: brokenLoc.path)
-        if !res.success {
-            statusBanner = res.error
+        let brokenLocs = issue.locations.filter { $0.kind == "broken" }
+        let targets = brokenLocs.isEmpty ? Array(issue.locations.prefix(1)) : brokenLocs
+        guard !targets.isEmpty else {
+            let msg = "No broken shortcut path found for \(issue.name)."
+            statusBanner = msg
+            onToast?(NotchToastPayload(title: issue.name, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
             return false
         }
-        Task { await refreshScan(reason: .mutation) }
+        watcher?.suppressNextEvents(for: 1.8)
+        var lastError: String?
+        var removedAny = false
+        for loc in targets {
+            let res = triage.removeBrokenSkill(targetPath: loc.path)
+            if res.success {
+                removedAny = true
+            } else {
+                lastError = res.error ?? lastError
+            }
+        }
+        if !removedAny {
+            let msg = lastError ?? "Could not remove broken shortcut for \(issue.name)."
+            statusBanner = msg
+            onToast?(NotchToastPayload(title: issue.name, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
+            return false
+        }
+        statusBanner = lastError
+        Task {
+            await refreshScan(reason: .mutation)
+            onToast?(NotchToastPayload(title: "Removed Broken Link", subtitle: issue.name, symbol: "trash.fill"))
+        }
         return true
     }
 
@@ -1327,33 +1402,63 @@ public final class AppModel {
     }
 
     public func removeCustomHarness(key: String) {
-        try? store.removeCustomHarness(key: key)
-        Task { await refreshScan(reason: .mutation) }
+        do {
+            try store.removeCustomHarness(key: key)
+            state = store.loadState()
+            if sidebarSelection == .app(key) {
+                sidebarSelection = .all
+            }
+            Task { await refreshScan(reason: .mutation) }
+        } catch {
+            statusBanner = error.localizedDescription
+        }
     }
 
     public func addWatchFolder(_ folder: String) {
-        try? store.addWatchFolder(folder)
-        Task { await refreshScan(reason: .mutation) }
+        do {
+            try store.addWatchFolder(folder)
+            state = store.loadState()
+            Task { await refreshScan(reason: .mutation) }
+        } catch {
+            statusBanner = error.localizedDescription
+        }
     }
 
     public func removeWatchFolder(_ folder: String) {
-        try? store.removeWatchFolder(folder)
-        Task { await refreshScan(reason: .mutation) }
+        do {
+            try store.removeWatchFolder(folder)
+            state = store.loadState()
+            Task { await refreshScan(reason: .mutation) }
+        } catch {
+            statusBanner = error.localizedDescription
+        }
     }
 
     public func saveExportZipViaDialog(sourceZipTildePath: String, suggestedFilename: String) {
         let resolved = PathUtils.expandTilde(sourceZipTildePath, home: store.userHome)
         guard FileManager.default.fileExists(atPath: resolved) else {
-            statusBanner = "Run Sync first to generate \(suggestedFilename)."
+            let msg = "Run Sync first to generate \(suggestedFilename)."
+            statusBanner = msg
+            onToast?(NotchToastPayload(title: "Export Not Ready", subtitle: msg, symbol: "exclamationmark.triangle.fill"))
             return
         }
+        let sourceURL = URL(fileURLWithPath: resolved).standardizedFileURL
         let savePanel = NSSavePanel()
         savePanel.nameFieldStringValue = suggestedFilename
         savePanel.canCreateDirectories = true
         if savePanel.runModal() == .OK, let destURL = savePanel.url {
-            try? FileManager.default.removeItem(at: destURL)
-            try? FileManager.default.copyItem(at: URL(fileURLWithPath: resolved), to: destURL)
-            onToast?(NotchToastPayload(title: "Saved Export Archive", subtitle: destURL.lastPathComponent, symbol: "arrow.down.circle.fill"))
+            do {
+                if destURL.standardizedFileURL != sourceURL {
+                    if FileManager.default.fileExists(atPath: destURL.path) {
+                        try FileManager.default.removeItem(at: destURL)
+                    }
+                    try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                }
+                onToast?(NotchToastPayload(title: "Saved Export Archive", subtitle: destURL.lastPathComponent, symbol: "arrow.down.circle.fill"))
+            } catch {
+                statusBanner = error.localizedDescription
+                onToast?(NotchToastPayload(title: "Save Failed", subtitle: error.localizedDescription, symbol: "exclamationmark.triangle.fill"))
+            }
         }
     }
 
@@ -1370,9 +1475,22 @@ public final class AppModel {
     public func requestTogglePackApp(_ pack: ShelfPack, appKey: String) {
         let enabled = !isPackEnabled(pack, in: appKey)
         watcher?.suppressNextEvents(for: 2.0)
+        var succeeded = 0
+        var lastError: String?
         for skill in pack.skills {
-            _ = store.toggleSkillApp(skillId: skill.id, app: appKey, enabled: enabled, scanResult: scanResult)
+            let res = store.toggleSkillApp(skillId: skill.id, app: appKey, enabled: enabled, scanResult: scanResult)
+            if res.success {
+                succeeded += 1
+            } else {
+                lastError = res.error ?? lastError
+            }
         }
+        if succeeded == 0, let err = lastError {
+            statusBanner = err
+            onToast?(NotchToastPayload(title: pack.label, subtitle: err, symbol: "exclamationmark.triangle.fill"))
+            return
+        }
+        statusBanner = lastError
         Task {
             await refreshScan(reason: .mutation)
             onToast?(
@@ -1456,19 +1574,29 @@ public final class AppModel {
     }
 
     private func saveInstallerViaDialog(_ fileURL: URL) {
+        let sourceURL = fileURL.standardizedFileURL
         let savePanel = NSSavePanel()
-        savePanel.nameFieldStringValue = fileURL.lastPathComponent
+        savePanel.nameFieldStringValue = sourceURL.lastPathComponent
         savePanel.canCreateDirectories = true
         if savePanel.runModal() == .OK, let destURL = savePanel.url {
-            try? FileManager.default.removeItem(at: destURL)
-            try? FileManager.default.copyItem(at: fileURL, to: destURL)
-            onToast?(
-                NotchToastPayload(
-                    title: "Saved Export Script",
-                    subtitle: destURL.lastPathComponent,
-                    symbol: "arrow.down.circle.fill"
+            do {
+                if destURL.standardizedFileURL != sourceURL {
+                    if FileManager.default.fileExists(atPath: destURL.path) {
+                        try FileManager.default.removeItem(at: destURL)
+                    }
+                    try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                }
+                onToast?(
+                    NotchToastPayload(
+                        title: "Saved Export Script",
+                        subtitle: destURL.lastPathComponent,
+                        symbol: "arrow.down.circle.fill"
+                    )
                 )
-            )
+            } catch {
+                statusBanner = error.localizedDescription
+                onToast?(NotchToastPayload(title: "Save Failed", subtitle: error.localizedDescription, symbol: "exclamationmark.triangle.fill"))
+            }
         }
     }
 

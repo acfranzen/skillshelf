@@ -50,6 +50,14 @@ public struct ShelfStore: Sendable {
         (shelfHome as NSString).appendingPathComponent("manifest.json")
     }
 
+    public var versionsIndexPath: String {
+        (shelfHome as NSString).appendingPathComponent("versions.json")
+    }
+
+    public func versionsDir(for slug: String) -> String {
+        ((shelfHome as NSString).appendingPathComponent("versions") as NSString).appendingPathComponent(slug)
+    }
+
     public func quarantineDir(for app: String) -> String {
         ((shelfHome as NSString).appendingPathComponent("disabled") as NSString).appendingPathComponent(app)
     }
@@ -325,14 +333,14 @@ public struct ShelfStore: Sendable {
                         fullAppPath.contains("/.agents/skills/") ||
                         fullAppPath.contains("/.config/agents/skills/")
 
-                    if isSharedStore {
+                    if isSharedStore && !fm.fileExists(atPath: fullAppPath) {
                         state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
                         state.disabledSkills.append(
                             DisabledSkillRecord(
                                 skillId: skillId,
                                 app: app,
                                 slug: targetSkill.slug,
-                                originalPath: "~/.\(app)/skills/\(targetSkill.slug)",
+                                originalPath: appEntry.path,
                                 quarantinePath: "",
                                 isSymlink: true,
                                 symlinkTarget: targetSkill.realPath,
@@ -410,12 +418,18 @@ public struct ShelfStore: Sendable {
         }
 
         do {
+            let realTarget = PathUtils.expandTilde(targetSkill.realPath, home: userHome)
+            guard fm.fileExists(atPath: realTarget) else {
+                return ToggleSkillResult(
+                    success: false,
+                    error: "Source skill folder is missing on disk. Repair or remove the broken shortcut instead."
+                )
+            }
             try fm.createDirectory(atPath: appGlobalFolder, withIntermediateDirectories: true)
             let targetLinkPath = (appGlobalFolder as NSString).appendingPathComponent(targetSkill.slug)
             if Self.isSymbolicLink(atPath: targetLinkPath) {
                 try fm.removeItem(atPath: targetLinkPath)
             }
-            let realTarget = PathUtils.expandTilde(targetSkill.realPath, home: userHome)
             try fm.createSymbolicLink(atPath: targetLinkPath, withDestinationPath: realTarget)
             return ToggleSkillResult(success: true)
         } catch {

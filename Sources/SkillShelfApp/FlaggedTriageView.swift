@@ -313,7 +313,14 @@ struct SkillDiffInspectorSheet: View {
 
                 Button("Keep \(labelA)") {
                     let dups = context.allDuplicatePaths.filter { $0 != context.pathA }
-                    _ = model.triage.consolidateToShared(slug: context.slug, sourcePath: context.pathA, duplicatePaths: dups)
+                    let res = model.triage.consolidateToShared(slug: context.slug, sourcePath: context.pathA, duplicatePaths: dups)
+                    if !res.success {
+                        let msg = res.error ?? "Could not consolidate \(context.skillName)."
+                        model.statusBanner = msg
+                        model.onToast?(NotchToastPayload(title: context.skillName, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
+                        return
+                    }
+                    model.statusBanner = nil
                     Task { await model.refreshScan(reason: .mutation) }
                     onClose()
                 }
@@ -321,7 +328,14 @@ struct SkillDiffInspectorSheet: View {
 
                 Button("Keep \(labelB)") {
                     let dups = context.allDuplicatePaths.filter { $0 != context.pathB }
-                    _ = model.triage.consolidateToShared(slug: context.slug, sourcePath: context.pathB, duplicatePaths: dups)
+                    let res = model.triage.consolidateToShared(slug: context.slug, sourcePath: context.pathB, duplicatePaths: dups)
+                    if !res.success {
+                        let msg = res.error ?? "Could not consolidate \(context.skillName)."
+                        model.statusBanner = msg
+                        model.onToast?(NotchToastPayload(title: context.skillName, subtitle: msg, symbol: "exclamationmark.triangle.fill"))
+                        return
+                    }
+                    model.statusBanner = nil
                     Task { await model.refreshScan(reason: .mutation) }
                     onClose()
                 }

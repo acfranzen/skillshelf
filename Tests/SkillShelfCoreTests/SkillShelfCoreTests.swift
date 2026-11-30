@@ -317,4 +317,41 @@ struct SkillShelfCoreTests {
         #expect(reloaded.syncSettings?.autoSyncWatcher == true)
         #expect(reloaded.syncSettings?.notificationsEnabled == false)
     }
+
+    @Test("Detects and removes broken vault symlinks and blocks enabling missing targets")
+    func brokenVaultSymlinkTriageAndRemoval() async throws {
+        let (root, store) = try makeIsolatedSandbox()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        try FileManager.default.createDirectory(atPath: "\(root)/.agents/skills", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: "\(root)/.codex/skills", withIntermediateDirectories: true)
+        let brokenVaultLink = "\(root)/.agents/skills/cap"
+        try FileManager.default.createSymbolicLink(
+            atPath: brokenVaultLink,
+            withDestinationPath: "\(root)/.claude/skills/cap"
+        )
+
+        let scanner = SkillScanner(store: store)
+        let triage = SkillTriage(store: store)
+        let scan1 = await scanner.scanMachineSkills(includeHomeRepositories: false)
+
+        let brokenSkill = try #require(scan1.skills.first { $0.slug == "cap" })
+        #expect(brokenSkill.apps.contains { $0.kind == .broken && $0.path == "~/.agents/skills/cap" })
+        #expect(!brokenSkill.apps.contains { $0.app == "codex" && $0.kind == .link })
+
+        let enableRes = store.toggleSkillApp(skillId: brokenSkill.id, app: "claude", enabled: true, scanResult: scan1)
+        #expect(!enableRes.success)
+
+        let issues = triage.detectIssues(in: scan1)
+        let brokenIssue = try #require(issues.first { $0.type == .broken && $0.slug == "cap" })
+        let brokenLoc = try #require(brokenIssue.locations.first { $0.kind == "broken" })
+        #expect(brokenLoc.path == "~/.agents/skills/cap")
+
+        let removeRes = triage.removeBrokenSkill(targetPath: brokenLoc.path)
+        #expect(removeRes.success)
+        #expect(!ShelfStore.isSymbolicLink(atPath: brokenVaultLink))
+
+        let scan2 = await scanner.scanMachineSkills(includeHomeRepositories: false)
+        #expect(triage.detectIssues(in: scan2).filter { $0.type == .broken }.isEmpty)
+    }
 }
