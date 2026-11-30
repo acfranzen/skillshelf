@@ -15,7 +15,7 @@ struct FlightNodeAppIconView: View {
             let rect = CGRect(origin: .zero, size: canvasSize)
             let squircle = Path(roundedRect: rect, cornerRadius: radius, style: .continuous)
 
-            context.clipToLayer { clipped in
+            context.drawLayer { clipped in
                 clipped.clip(to: squircle)
 
                 clipped.fill(
@@ -105,7 +105,13 @@ struct FlightNodeAppIconView: View {
                 clipped.fill(Path(ellipseIn: coreRect), with: .color(.white.opacity(0.99)))
             }
 
-            context.stroke(squircle, with: .color(.white.opacity(0.32)), lineWidth: max(0.6, w * 0.018))
+            let borderWidth = max(0.6, w * 0.018)
+            let borderPath = Path(
+                roundedRect: rect.insetBy(dx: borderWidth / 2, dy: borderWidth / 2),
+                cornerRadius: max(0, radius - borderWidth / 2),
+                style: .continuous
+            )
+            context.stroke(borderPath, with: .color(.white.opacity(0.32)), lineWidth: borderWidth)
         }
         .frame(width: size, height: size)
     }

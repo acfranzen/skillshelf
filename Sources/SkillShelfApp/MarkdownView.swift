@@ -113,13 +113,11 @@ struct MarkdownDocumentView: View {
                         .padding(14)
                 }
             }
-            .background(
+            .background(Color.primary.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(0.04))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
-                    )
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
             )
 
         case .bulletList(let items):
@@ -193,11 +191,11 @@ struct MarkdownDocumentView: View {
                         .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
                     }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 9)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 9))
             }
 
         case .rule:

@@ -115,6 +115,7 @@ enum UISnapshotRenderer {
             QuickLauncherView(model: model, onDismiss: {}, onInspectInLibrary: { _ in })
                 .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous)),
             panelSize: CGSize(width: 660, height: 440),
+            cornerRadius: 20,
             appearance: .darkAqua,
             to: "\(outputDir)/07-spotlight-launcher.png"
         )
@@ -311,6 +312,7 @@ enum UISnapshotRenderer {
     private static func captureFloatingPanelSnapshot<V: View>(
         _ view: V,
         panelSize: CGSize,
+        cornerRadius: CGFloat = 18,
         appearance: NSAppearance.Name,
         to path: String
     ) async {
@@ -327,7 +329,7 @@ enum UISnapshotRenderer {
                 endPoint: .bottomTrailing
             )
             view
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
         }
         .frame(width: canvasSize.width, height: canvasSize.height)

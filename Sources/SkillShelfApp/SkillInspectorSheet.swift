@@ -566,9 +566,9 @@ struct SkillDetailPane: View {
             .background(
                 colorScheme == .dark
                     ? Color(red: 0.095, green: 0.102, blue: 0.114)
-                    : Color(red: 0.992, green: 0.985, blue: 0.974),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    : Color(red: 0.992, green: 0.985, blue: 0.974)
             )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(cardBorderColor, lineWidth: 1)

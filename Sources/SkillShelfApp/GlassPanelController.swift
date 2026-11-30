@@ -41,8 +41,17 @@ enum GlassContainerBuilder {
         let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: size))
         glass.cornerRadius = cornerRadius
         glass.autoresizingMask = [.width, .height]
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = cornerRadius
+        glass.layer?.cornerCurve = .continuous
+        glass.layer?.masksToBounds = true
+
         let contentContainer = NSView(frame: NSRect(origin: .zero, size: size))
         contentContainer.autoresizingMask = [.width, .height]
+        contentContainer.wantsLayer = true
+        contentContainer.layer?.cornerRadius = cornerRadius
+        contentContainer.layer?.cornerCurve = .continuous
+        contentContainer.layer?.masksToBounds = true
         contentContainer.addSubview(hosting)
         glass.contentView = contentContainer
         return glass
@@ -249,7 +258,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         if menuPanel == nil {
             let panel = FloatingGlassPanel(
                 contentRect: NSRect(origin: .zero, size: size),
-                styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
+                styleMask: [.nonactivatingPanel, .borderless],
                 backing: .buffered,
                 defer: false
             )
@@ -495,7 +504,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         if launcherPanel == nil {
             let panel = FloatingGlassPanel(
                 contentRect: NSRect(origin: .zero, size: size),
-                styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
+                styleMask: [.nonactivatingPanel, .borderless],
                 backing: .buffered,
                 defer: false
             )
@@ -553,7 +562,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         if notchPanel == nil {
             let panel = NSPanel(
                 contentRect: NSRect(origin: .zero, size: size),
-                styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
+                styleMask: [.nonactivatingPanel, .borderless],
                 backing: .buffered,
                 defer: false
             )
