@@ -354,4 +354,34 @@ struct SkillShelfCoreTests {
         let scan2 = await scanner.scanMachineSkills(includeHomeRepositories: false)
         #expect(triage.detectIssues(in: scan2).filter { $0.type == .broken }.isEmpty)
     }
+
+    @Test("Splits plugin pack gallery segments so expanded packs push following packs below them")
+    func pluginPackGallerySegmentsSeparateExpandedPacks() {
+        let p1 = ShelfPack(id: "pack-1", name: "pack-1", label: "Chrome DevTools Suite", description: "", skills: [], harnesses: [])
+        let p2 = ShelfPack(id: "pack-2", name: "pack-2", label: "Modern Web Guidance", description: "", skills: [], harnesses: [])
+        let p3 = ShelfPack(id: "pack-3", name: "pack-3", label: "Superpowers Suite", description: "", skills: [], harnesses: [])
+        let packs = [p1, p2, p3]
+
+        #expect(ShelfPack.gallerySegments(for: [], expandedPackKeys: []) == [])
+
+        #expect(
+            ShelfPack.gallerySegments(for: packs, expandedPackKeys: [])
+                == [.collapsedGrid([p1, p2, p3])]
+        )
+
+        #expect(
+            ShelfPack.gallerySegments(for: packs, expandedPackKeys: [p1.id])
+                == [.expandedPack(p1), .collapsedGrid([p2, p3])]
+        )
+
+        #expect(
+            ShelfPack.gallerySegments(for: packs, expandedPackKeys: [p1.id, p2.id])
+                == [.expandedPack(p1), .expandedPack(p2), .collapsedGrid([p3])]
+        )
+
+        #expect(
+            ShelfPack.gallerySegments(for: packs, expandedPackKeys: [p2.id])
+                == [.collapsedGrid([p1]), .expandedPack(p2), .collapsedGrid([p3])]
+        )
+    }
 }
