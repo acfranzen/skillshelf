@@ -19,9 +19,19 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.1</string>
+    <string>1.0.3</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>5</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/acfranzen/skillshelf/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>fwhHc0VwclkWl/d1p2Ntt8pNfOVEGXAT0bVd7slMwTA=</string>
+    <key>SURequireSignedFeed</key>
+    <true/>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
+    <key>SUEnableAutomaticChecks</key>
+    <false/>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>

@@ -129,6 +129,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
 
     let model: AppModel
 
+    let updates = AppUpdates()
     private var statusItem: NSStatusItem?
     private var menuPanel: FloatingGlassPanel?
     private var launcherPanel: FloatingGlassPanel?
@@ -214,6 +215,8 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             menu.addItem(withTitle: "Open SkillShelf Window (⌘⇧L)", action: #selector(openLibraryAction), keyEquivalent: "")
             menu.addItem(withTitle: "Spotlight Search (⌘⇧S)", action: #selector(openLauncherAction), keyEquivalent: "")
             menu.addItem(.separator())
+            let update = menu.addItem(withTitle: updates.title, action: #selector(updateAction), keyEquivalent: "")
+            update.toolTip = updates.hint
             menu.addItem(withTitle: "Rescan Skills", action: #selector(rescanAction), keyEquivalent: "r")
             menu.addItem(withTitle: model.syncActionTitle, action: #selector(syncNowAction), keyEquivalent: "")
             menu.addItem(.separator())
@@ -231,6 +234,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     @objc private func openLauncherAction() { toggleQuickLauncher() }
     @objc private func rescanAction() { Task { await model.refreshScan(reason: .manual) } }
     @objc private func syncNowAction() { model.syncNow() }
+    @objc func updateAction() { updates.performAction() }
     @objc private func quitAction() { NSApp.terminate(nil) }
 
     // MARK: - Anchored Topbar Search + Expandable Quick Look Popover
@@ -252,6 +256,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     }
 
     func showMenuPanel() {
+        updates.checkIfDue()
         launcherPanel?.orderOut(nil)
 
         let size = desiredMenuPanelSize
@@ -279,7 +284,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             }
 
             let view = MenuBarPopoverView(
-                model: model,
+                model: model, updates: updates,
                 onClosePopover: { [weak self] in
                     self?.closeMenuPanel()
                 },
