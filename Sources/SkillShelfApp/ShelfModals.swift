@@ -438,6 +438,9 @@ struct CommandKModalSheet: View {
                     .focused($isFocused)
                     .onSubmit {
                         if let target = selectedSkillId ?? matches.first?.skill.id {
+                            if model.sidebarSelection == .attention {
+                                model.sidebarSelection = .all
+                            }
                             model.selectedSkillId = target
                             model.isInspectorPresented = true
                             close()
@@ -471,6 +474,9 @@ struct CommandKModalSheet: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
+                    if model.sidebarSelection == .attention {
+                        model.sidebarSelection = .all
+                    }
                     model.selectedSkillId = sk.id
                     model.isInspectorPresented = true
                     close()
@@ -481,6 +487,9 @@ struct CommandKModalSheet: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             isFocused = true
+            selectedSkillId = matches.first?.skill.id
+        }
+        .onChange(of: query) { _, _ in
             selectedSkillId = matches.first?.skill.id
         }
     }

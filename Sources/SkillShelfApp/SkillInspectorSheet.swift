@@ -349,7 +349,7 @@ struct SkillDetailPane: View {
                                 "Universal Harnesses",
                                 isOn: Binding(
                                     get: { isUniversalActive },
-                                    set: { _ in model.requestToggleSkillMaster(skill) }
+                                    set: { newValue in model.requestToggleUniversalHarnesses(skill, enabled: newValue) }
                                 )
                             )
                             .labelsHidden()

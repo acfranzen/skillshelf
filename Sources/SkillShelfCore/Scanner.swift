@@ -550,7 +550,18 @@ public struct SkillScanner: Sendable {
             var seenAppKeys = Set<String>()
 
             for member in group {
-                if let appKey = member.detectedAppKey, !seenAppKeys.contains(appKey) {
+                let resolvedAppKey: String?
+                if let appKey = member.detectedAppKey {
+                    resolvedAppKey = appKey
+                } else if member.isBroken {
+                    resolvedAppKey = isVaultSkillPath(member.foundPath)
+                        ? "shared"
+                        : HarnessCatalog.resolveStore(realPath: member.foundPath, home: home).key
+                } else {
+                    resolvedAppKey = nil
+                }
+
+                if let appKey = resolvedAppKey, !seenAppKeys.contains(appKey) {
                     seenAppKeys.insert(appKey)
                     appEntries.append(
                         SkillAppEntry(
@@ -567,7 +578,7 @@ public struct SkillScanner: Sendable {
             let disabledForSkill = disabledMap[skillId] ?? []
             let isSharedSkill = primary.store.key == "shared" || isVaultSkillPath(primary.realPath)
 
-            if isSharedSkill {
+            if isSharedSkill && !primary.isBroken {
                 for appDef in allAppDefs {
                     if seenAppKeys.contains(appDef.key) { continue }
                     if !HarnessCatalog.nativeSharedAgentsApps.contains(appDef.key) { continue }
