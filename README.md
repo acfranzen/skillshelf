@@ -11,7 +11,7 @@ It lives in your top menu bar, stays out of your way, and keeps one shared copy 
 ## Install
 
 ```bash
-brew install --cask --no-quarantine acfranzen/tap/skillshelf
+brew install --cask acfranzen/tap/skillshelf
 ```
 
 This installs `SkillShelf.app` into `/Applications` and adds the `skillshelf` command to your terminal.
