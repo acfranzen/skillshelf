@@ -15,11 +15,17 @@ for arg in "$@"; do
       ;;
   esac
 done
+
 APP_NAME="SkillShelf"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+
+# Auto-detect Developer ID Application identity unless SIGN_IDENTITY is explicitly set.
+if [ -z "${SIGN_IDENTITY:-}" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1 || true)"
+fi
 
 echo "Building SkillShelf (${CONFIG})..."
 cd "${ROOT_DIR}"
@@ -43,8 +49,17 @@ rm -rf "$(dirname "${ICONSET_TMP}")"
 
 echo -n "APPL????" > "${CONTENTS_DIR}/PkgInfo"
 
-codesign --force --sign - "${RESOURCES_DIR}/bin/skillshelf" >/dev/null 2>&1 || true
-codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+if [ -n "${SIGN_IDENTITY}" ]; then
+  echo "Signing with: ${SIGN_IDENTITY}"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${RESOURCES_DIR}/bin/skillshelf"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${MACOS_DIR}/SkillShelf"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
+  codesign --verify --deep --strict "${APP_BUNDLE}"
+else
+  echo "No Developer ID Application certificate found; using ad-hoc signing."
+  codesign --force --sign - "${RESOURCES_DIR}/bin/skillshelf" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+fi
 
 echo "Packaged: ${APP_BUNDLE}"
 echo "CLI binary: ${RESOURCES_DIR}/bin/skillshelf"
@@ -53,6 +68,8 @@ if [ "${INSTALL_TO_APPLICATIONS}" = true ]; then
   DEST_APP="/Applications/${APP_NAME}.app"
   rm -rf "${DEST_APP}"
   ditto "${APP_BUNDLE}" "${DEST_APP}"
-  codesign --force --deep --sign - "${DEST_APP}" >/dev/null 2>&1 || true
+  if [ -z "${SIGN_IDENTITY}" ]; then
+    codesign --force --deep --sign - "${DEST_APP}" >/dev/null 2>&1 || true
+  fi
   echo "Installed: ${DEST_APP}"
 fi
