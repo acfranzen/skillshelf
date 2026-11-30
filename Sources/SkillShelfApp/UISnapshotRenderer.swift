@@ -189,6 +189,17 @@ enum UISnapshotRenderer {
             )
         }
 
+        // 13. Full-Window Dark Hero Shot (1440x860: Sidebar + Unified Toolbar + 3-Column Cards Grid)
+        model.sidebarSelection = .all
+        model.browserLayoutMode = .cards
+        model.isInspectorPresented = false
+        await captureDirectSheetSnapshot(
+            HeroWindowShowcaseView(model: model),
+            size: CGSize(width: 1440, height: 860),
+            appearance: .darkAqua,
+            to: "\(outputDir)/16-hero-window-dark.png"
+        )
+
         model.sidebarSelection = .all
         model.browserLayoutMode = .cards
         model.isInspectorPresented = false
@@ -351,5 +362,140 @@ enum UISnapshotRenderer {
 
         window.orderOut(nil)
         NSApp.appearance = nil
+    }
+}
+
+/// Full-window showcase composition for crisp Retina screenshots (bypasses WindowServer CABackdropLayer limitations in CPU cacheDisplay).
+private struct HeroWindowShowcaseView: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        ZStack {
+            Color(red: 0.11, green: 0.115, blue: 0.125)
+
+            HStack(spacing: 0) {
+                // Floating Liquid Glass Sidebar Column
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 12, height: 12)
+                        Circle().fill(Color(red: 0.99, green: 0.74, blue: 0.18)).frame(width: 12, height: 12)
+                        Circle().fill(Color(red: 0.16, green: 0.78, blue: 0.25)).frame(width: 12, height: 12)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 10)
+
+                    LibraryWindowView(model: model).sidebarList
+                        .scrollContentBackground(.hidden)
+                }
+                .frame(width: 244)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color(white: 0.155))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                )
+                .padding(.vertical, 10)
+                .padding(.leading, 10)
+
+                // Main Unified Toolbar + 3-Column Cards Grid
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(model.navigationHeadline.title)
+                                .font(.system(size: 15, weight: .semibold))
+                            Text(model.navigationHeadline.subtitle)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        // View Mode Segmented Pill
+                        HStack(spacing: 2) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.system(size: 13, weight: .medium))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(Color.white.opacity(0.14)))
+                            Image(systemName: "list.bullet")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                            Image(systemName: "tablecells")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                        }
+                        .padding(3)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75))
+
+                        // Options & Add
+                        toolbarPill {
+                            HStack(spacing: 10) {
+                                Image(systemName: "line.3.horizontal.decrease.circle")
+                                Image(systemName: "plus")
+                            }
+                            .font(.system(size: 13.5))
+                        }
+
+                        // Rescan
+                        toolbarPill {
+                            Label("Rescan", systemImage: "arrow.clockwise")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+
+                        // Primary Blue Sync Sets
+                        Label(model.syncActionTitle, systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                            .background(
+                                Capsule().fill(
+                                    LinearGradient(
+                                        colors: [Color(red: 0.05, green: 0.56, blue: 1.0), Color(red: 0.0, green: 0.44, blue: 0.96)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                            )
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
+
+                        // Inspect
+                        toolbarPill {
+                            Label("Inspect", systemImage: "doc.text.magnifyingglass")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+
+                        // Search icon
+                        toolbarPill {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13))
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 14)
+                    .padding(.bottom, 8)
+
+                    LibraryWindowView(model: model).cardsGalleryColumn
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: 1440, height: 860)
+    }
+
+    private func toolbarPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6.5)
+            .background(Capsule().fill(Color.white.opacity(0.08)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75))
     }
 }
