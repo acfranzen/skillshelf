@@ -432,7 +432,7 @@ struct LibraryWindowView: View {
                                         .foregroundStyle(.secondary)
                                 }
 
-                                ForEach(ShelfPack.gallerySegments(for: grouped.packs, expandedPackKeys: model.expandedPackKeys)) { segment in
+                                ForEach(packSegments) { segment in
                                     switch segment {
                                     case .collapsedGrid(let collapsedPacks):
                                         LazyVGrid(columns: gridColumns, spacing: 22) {
