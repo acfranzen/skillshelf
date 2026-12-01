@@ -42,3 +42,16 @@ The on-screen comparison needs four separate marks for each action: input down/u
 Single and pack toggles release their controls after the disk write and project confirmed harness entries until the newest scan arrives. A scan that overlapped a write cannot replace that confirmed state. Structural edits wait for their catalog update. Cards and List mount one browsing surface at a time, keep separate scroll offsets, and use native press feedback. A key Library skips repeated window activation, and large Markdown tables render in lazy batches.
 
 The opt-in suite observed the single-write controls ready in **2.1 ms median** and the 100-skill pack controls ready in **99.7 ms median**. Their catalog updates finished in **908 ms** and **966 ms**, respectively. One toggle during an existing rescan released the controls in **4.1 ms**. The suite’s 500-skill fixture includes archive payloads. Use that same fixture and suite version to compare releases. The release build, 25 regular tests, and the manual suite passed. Native click-to-frame timing remains unverified. [Performance suite and native trace procedure](performance-suite.md)
+
+## December 1 Library window measurements
+
+On main revision `f842194`, a layout change rebuilt the browser, its native controls, and the selected skill’s inspector. The release benchmark timed layout selection through the next AppKit layout and display pass in a 1280 × 800 window with 500 synthetic skills. Each warm value is the median of 11 switches after the first visit.
+
+| Selected skill | Cards → List, first visit | Cards → List, warm | List → Cards, warm |
+| --- | ---: | ---: | ---: |
+| Short instructions | 477 → 107 ms | 191 → 32 ms | 64 → 25 ms |
+| 160 × 8 Markdown table | 358 → 133 ms | 251 → 42 ms | 67 → 30 ms |
+
+The updated Library creates each pane on its first visit, retains it for return visits, and detaches the inactive pane from the window. The narrow inspector lays out its sections as they approach the viewport. The opt-in benchmark checks the window hierarchy on each switch. Physical mouse input and compositor presentation fall outside these timings. [Run the benchmark](performance-suite.md#cards-and-list-window-benchmark)
+
+In the broader 500-skill release suite, a broad Library search updated its model in 3.5 ms median. Single-skill and 100-skill pack toggles accepted the next write after 2.1 ms and 80 ms median. Startup published the cached catalog at 35 ms and the refreshed catalog at 587 ms in one run.

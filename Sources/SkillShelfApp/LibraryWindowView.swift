@@ -16,9 +16,6 @@ struct LibraryWindowView: View {
     @State private var cardsScroll = BrowserScrollOffset()
     @State private var listScroll = BrowserScrollOffset()
 
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     private var isInspectorOverlayPresented: Bool {
         model.isInspectorPresented && model.selectedSkill != nil
     }
@@ -36,18 +33,9 @@ struct LibraryWindowView: View {
                 if model.sidebarSelection == .discover {
                     DiscoverCatalogView(model: model)
                 } else {
-                    Group {
-                        if showingSplitListMode {
-                            HSplitView {
-                                middleContentColumn
-                                    .frame(minWidth: 320, idealWidth: 370, maxWidth: 460)
-                                detailInspectorColumn
-                                    .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
-                            }
-                        } else {
-                            cardsGalleryColumn
-                        }
-                    }
+                    LibraryLayoutTabs(
+                        model: model, split: showingSplitListMode, cardsScroll: cardsScroll, listScroll: listScroll
+                    )
                     .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search skills")
                 }
             }
@@ -170,6 +158,10 @@ struct LibraryWindowView: View {
         LibrarySidebarView(model: model)
     }
 
+    var cardsGalleryColumn: some View {
+        LibraryBrowserPane(model: model, split: false, cardsScroll: cardsScroll, listScroll: listScroll)
+    }
+
     // MARK: - Native macOS 26 Floating Liquid Glass Toolbar
 
     @ToolbarContentBuilder
@@ -232,6 +224,61 @@ struct LibraryWindowView: View {
                 Label("Add", systemImage: "plus")
             }
             .help("Add a Skill Set, Harness, or Watch Folder")
+        }
+    }
+}
+
+// AppKit detaches the inactive tab from the window. Reuse its controls and scroll view
+// on return without laying out a second browser underneath the visible one.
+private struct LibraryLayoutTabs: NSViewRepresentable {
+    let model: AppModel
+    let split: Bool
+    let cardsScroll: BrowserScrollOffset
+    let listScroll: BrowserScrollOffset
+
+    func makeNSView(context: Context) -> NSTabView {
+        let tabs = NSTabView()
+        tabs.tabViewType = .noTabsNoBorder
+        tabs.drawsBackground = false
+        return tabs
+    }
+
+    func updateNSView(_ tabs: NSTabView, context: Context) {
+        let identifier = split ? "list" : "cards"
+        guard tabs.selectedTabViewItem?.identifier as? String != identifier else { return }
+        let index = tabs.indexOfTabViewItem(withIdentifier: identifier)
+        if index != NSNotFound {
+            tabs.selectTabViewItem(at: index)
+        } else {
+            let item = NSTabViewItem(identifier: identifier)
+            let host = NSHostingView(rootView: LibraryBrowserPane(
+                model: model, split: split, cardsScroll: cardsScroll, listScroll: listScroll
+            ))
+            host.sizingOptions = []
+            item.view = host
+            tabs.addTabViewItem(item)
+            tabs.selectTabViewItem(item)
+        }
+    }
+}
+
+private struct LibraryBrowserPane: View {
+    @Bindable var model: AppModel
+    let split: Bool
+    let cardsScroll: BrowserScrollOffset
+    let listScroll: BrowserScrollOffset
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if split {
+            HSplitView {
+                middleContentColumn
+                    .frame(minWidth: 320, idealWidth: 370, maxWidth: 460)
+                detailInspectorColumn
+                    .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else {
+            cardsGalleryColumn
         }
     }
 
@@ -873,6 +920,7 @@ struct LibraryWindowView: View {
             }
         } else if let skill = model.selectedSkill {
             SkillDetailPane(model: model, skill: skill)
+                .id(skill.id)
         } else {
             ContentUnavailableView(
                 "Select a Skill",
@@ -938,7 +986,7 @@ private struct RestoreBrowserScroll: ViewModifier {
         content
             .scrollPosition($position)
             .onAppear {
-                position.scrollTo(y: offset.y)
+                if offset.y > 0 { position.scrollTo(y: offset.y) }
             }
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
                 max(0, geometry.contentOffset.y + geometry.contentInsets.top)
