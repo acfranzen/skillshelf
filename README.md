@@ -1,54 +1,63 @@
 # SkillShelf
 
-A small Mac app for finding, reading, and syncing your AI agent skills (`SKILL.md`) across Claude Code, Codex, Cursor, Antigravity, Gemini, Grok, and your code folders.
+A small Mac app for finding, reading, updating, and syncing your AI agent skills (`SKILL.md`) across Claude Code, Codex, Cursor, Antigravity, Gemini, Grok, and your code folders.
 
-It lives in your top menu bar, stays out of your way, and keeps one shared copy of your skills in `~/.agents/skills/` so you don't end up with different versions scattered across every AI app.
+It lives in your top menu bar, stays out of your way, keeps one shared copy of your skills in `~/.agents/skills/` so you don't end up with different versions scattered across every AI app, and keeps GitHub and `skills.sh` skills up to date with 1-click diffs and updates.
 
 <p align="center">
-  <img src="docs/screenshots/hero-window.png" alt="SkillShelf full library window showing apps, packs, and skills" width="880" />
+  <img src="docs/screenshots/hero-window.png" alt="SkillShelf full library window showing harnesses, plugin packs, and GitHub-tracked skills" width="880" />
 </p>
 
 ## Install
+
+Requires **macOS 26 (Apple Silicon)**.
 
 ```bash
 brew install --cask acfranzen/tap/skillshelf
 ```
 
-This installs `SkillShelf.app` into `/Applications` and adds the `skillshelf` command to your terminal.
+This installs signed, Apple-notarized `SkillShelf.app` into `/Applications` and adds the `skillshelf` command to your terminal.
 
-Prefer a manual download? Grab the `.zip` from [Releases](https://github.com/acfranzen/skillshelf/releases), unzip it, and drag `SkillShelf.app` into `/Applications`.
+Prefer a manual download? Grab the latest `.zip` from [Releases](https://github.com/acfranzen/skillshelf/releases/latest), unzip it, and drag `SkillShelf.app` into `/Applications`.
 
 ## Update
 
-From 1.0.3 onward, open SkillShelf’s menu bar icon and click **Update to…** when a release is available. SkillShelf reopens after installation. Right-click the icon and choose **Check for Updates…** to check immediately. Homebrew copies stay open during the update and restart with the menu visible after verifying the installed version, and ZIP copies use Sparkle to verify the signed release.
-
-On 1.0.2 or earlier, quit SkillShelf and run `brew update && brew upgrade --cask acfranzen/tap/skillshelf` once, or replace a manually installed copy with the latest release ZIP.
+Open SkillShelf’s menu bar icon and click **Update to…** when a new release is available — SkillShelf installs the update and reopens automatically. Right-click the menu bar icon and choose **Check for Updates…** to check immediately. Homebrew copies upgrade through your tap, and ZIP copies use Sparkle to verify the signed release.
 
 ## What it does
 
 ### Menu bar search & Quick Look
-Click the SkillShelf icon in your top menu bar to search every skill on your Mac. Press `Space` (or click a skill) to read its `SKILL.md` right there, copy the prompt, or flip it on/off in each app. Click the pin icon if you want the small window to stay floating while you work, or click **Window** (`⌘⇧L`) to open the full app.
+Click the SkillShelf icon in your top menu bar to search every skill on your Mac. Press `Space` (or click a skill) to read its `SKILL.md` right there, copy the prompt, or toggle it on/off in each app. Click the pin icon to keep the window floating while you work, or click **Window** (`⌘⇧L`) to open the full library.
 
 <p align="center">
   <img src="docs/screenshots/menubar-quicklook.png" alt="SkillShelf menu bar search and Quick Look" width="840" />
 </p>
 
 ### Quick search from anywhere (`⌘⇧S`)
-Hit `⌘⇧S` in any app to pop open a Spotlight-style search bar. Jump to a skill, toggle it on or off (`⌘T`), copy its prompt (`⌘C`), or show its folder in Finder (`⌘O`).
+Hit `⌘⇧S` in any app to pop open a Spotlight-style search bar. Jump to a skill, toggle it on or off (`⌘T`), copy its prompt (`⌘C`), or show its folder in Finder (`⌘O`). Inside the main window, press `⌘K` to jump straight to any skill.
 
 <p align="center">
   <img src="docs/screenshots/spotlight-launcher.png" alt="SkillShelf quick search bar" width="760" />
 </p>
 
+### Discover & install from `skills.sh` (`⌘4`)
+Open **Discover** (`⌘4`) in the sidebar to browse popular skills or search the `skills.sh` catalog, preview full `SKILL.md` instructions and bundled files before installing, and install straight into your chosen harnesses.
+
+### Automatic GitHub & `skills.sh` updates
+SkillShelf tracks skills installed via `skills.sh` and automatically detects upstream GitHub repositories for skills installed through plugins, git clones, or manual copies:
+
+- **Confidence-scored matching:** Local signals (`.git/config`, Claude/Codex plugin metadata, frontmatter) plus content-verified search match skills back to their upstream `owner/repo` and group multi-skill repos into **Repo Bundles** in **Flagged** (`⌘3`) for 1-click **Link All**.
+- **What Changed & 1-click updates:** Check upstream commits, inspect full-width `SKILL.md` diffs before applying, update in one click, fork into your own local version history, or revert cleanly — linking and unlinking never erases your saved local snapshots.
+
 ### Clean skill reader & sync (`⌘⇧L`)
-Open the full window to browse everything as cards (`⌘1`), a list (`⌘2`), or an app-by-app grid (`⌘3`). Group skills into sets to sync them across apps at once, export `.zip` bundles for web/cloud AI tools, or fix broken links and out-of-sync copies in **Flagged** (`⌘4`). Click any skill to read its instructions cleanly or view the raw `SKILL.md`.
+Open the full window to browse everything as **Cards** (`⌘1`) or a **List** (`⌘2`), triage drift, broken links, and GitHub repo bundles in **Flagged** (`⌘3`), or browse new skills in **Discover** (`⌘4`). Group skills into sets to sync them across apps at once, or export `.zip` bundles for web/cloud AI tools. Click any skill to read its rendered instructions or inspect the raw `SKILL.md`.
 
 When installed copies differ, the skill details show a **Copies differ** card. Use the location menu under the skill name to switch the copy you’re reading, or **Compare SKILL.md** to inspect two copies. Choose which copy to keep and review the affected folders before linking them to the shared vault. **Leave copies separate** closes the review and keeps the status visible.
 
 Use the disclosure controls to collapse sidebar sections. Open **Library … → Edit Sidebar** to drag sections into order or hide a harness. The section **+** buttons open the dialogs for skill sets, harnesses, and watched folders. To restore a hidden harness, choose **Harnesses + → Show in Sidebar**.
 
 <p align="center">
-  <img src="docs/screenshots/skill-inspector.png" alt="SkillShelf skill details and instructions" width="840" />
+  <img src="docs/screenshots/skill-inspector.png" alt="SkillShelf skill details, upstream update indicator, harness switches, and instructions" width="840" />
 </p>
 
 ### Useful alerts only
