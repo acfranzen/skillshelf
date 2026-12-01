@@ -38,7 +38,7 @@ struct LibrarySidebarView: View {
             sectionDisclosure(for: section, isExpanded: isExpanded)
             headerAction(for: section)
                 .frame(width: 24, height: 23)
-                .padding(.trailing, 8)
+                .padding(.trailing, 13)
         }
         .frame(minHeight: 23)
         .contentShape(Rectangle())
