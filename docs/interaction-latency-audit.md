@@ -54,4 +54,6 @@ On main revision `f842194`, a layout change rebuilt the browser, its native cont
 
 The updated Library creates each pane on its first visit, retains it for return visits, and detaches the inactive pane from the window. The narrow inspector lays out its sections as they approach the viewport. The opt-in benchmark checks the window hierarchy on each switch. Physical mouse input and compositor presentation fall outside these timings. [Run the benchmark](performance-suite.md#cards-and-list-window-benchmark)
 
+A separate check sent mouse-down and mouse-up events to the toolbar segments in a three-skill fixture. It verified that List displayed a scrollable pane with a nonzero visible area and that the return click restored Cards. Timing ran from app-local event delivery through AppKit display. Warm Cards → List medians over three return visits fell from 128 to 38 ms for the short skill and from 275 to 61 ms for the large table. First clicks took 135 and 191 ms respectively on the updated build.
+
 In the broader 500-skill release suite, a broad Library search updated its model in 3.5 ms median. Single-skill and 100-skill pack toggles accepted the next write after 2.1 ms and 80 ms median. Startup published the cached catalog at 35 ms and the refreshed catalog at 587 ms in one run.
