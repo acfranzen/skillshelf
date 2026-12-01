@@ -77,6 +77,8 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
 
         appMenu.addItem(withTitle: "About SkillShelf", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
+        let settingsItem = appMenu.addItem(withTitle: "Settings…", action: #selector(DesktopShellCoordinator.settingsAction), keyEquivalent: ",")
+        settingsItem.target = shell
         let update = appMenu.addItem(withTitle: "Check for Updates…", action: #selector(DesktopShellCoordinator.updateAction), keyEquivalent: "")
         update.target = shell
         let cliItem = NSMenuItem(title: "Install 'skillshelf' CLI to ~/.local/bin…", action: #selector(installCLIToLocalBin), keyEquivalent: "")

@@ -1,0 +1,266 @@
+import AppKit
+import SwiftUI
+import SkillShelfCore
+
+/// Dedicated macOS Settings window (`⌘,`) housing toggles and background options
+/// removed from the menu bar search popover.
+struct SettingsWindowView: View {
+    @Bindable var model: AppModel
+    var updates: AppUpdates? = nil
+    var onOpenLibrary: () -> Void
+    var onOpenFlaggedTriage: () -> Void
+
+    enum SettingsTab: String, CaseIterable, Identifiable {
+        case general = "General"
+        case sync = "Sync"
+        case alerts = "Alerts"
+
+        var id: String { rawValue }
+    }
+
+    @State private var selectedTab: SettingsTab = .general
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $selectedTab) {
+                ForEach(SettingsTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch selectedTab {
+                    case .general:
+                        generalSection
+                    case .sync:
+                        syncSection
+                    case .alerts:
+                        alertsSection
+                    }
+                }
+                .padding(18)
+            }
+        }
+        .frame(width: 460, height: 344)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var generalSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            settingsGroup {
+                settingsRow(
+                    title: "Launch at Login",
+                    subtitle: "Start SkillShelf quietly in the menu bar when macOS starts."
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { model.launchAtLogin },
+                            set: { model.setLaunchAtLogin($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(model.isChangingLaunchAtLogin)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingsRow(
+                    title: "Global Search Shortcut",
+                    subtitle: "Open quick search from any app."
+                ) {
+                    Text("⌘⇧S")
+                        .font(.caption.monospaced().weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+
+                if let updates {
+                    Divider().padding(.leading, 14)
+
+                    settingsRow(
+                        title: "Software Updates",
+                        subtitle: updates.hint
+                    ) {
+                        Button(updates.title) {
+                            updates.performAction()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!updates.enabled)
+                    }
+                }
+            }
+
+            settingsGroup {
+                settingsRow(
+                    title: "SkillShelf Library",
+                    subtitle: "Manage harnesses, skill sets, and flagged issues."
+                ) {
+                    Button("Open Window") {
+                        onOpenLibrary()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            HStack {
+                Text("\(model.uniqueSkillCount) skills indexed")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Button("Quit SkillShelf") {
+                    NSApplication.shared.terminate(nil)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private var syncSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            settingsGroup {
+                settingsRow(
+                    title: "Auto-Sync Skill Sets",
+                    subtitle: "Automatically sync saved Skill Sets when skill files change."
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { model.autoSyncWatcherEnabled },
+                            set: { model.setAutoSyncWatcher($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(!model.canMutateLibrary)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingsRow(
+                    title: "Background Watcher",
+                    subtitle: "Watches skill folders only and ignores agent logs, caches, and sessions."
+                ) {
+                    Text("Active")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    Task { await model.refreshScan(reason: .manual) }
+                } label: {
+                    Label(model.rescanActionTitle, systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isScanning || model.isSyncing)
+
+                Button {
+                    model.syncNow()
+                } label: {
+                    Label(model.syncActionTitle, systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!model.canMutateLibrary || model.isFindingSkills)
+
+                Spacer()
+            }
+        }
+    }
+
+    private var alertsSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            settingsGroup {
+                settingsRow(
+                    title: "Drift & New Skill Alerts",
+                    subtitle: "Send macOS notifications for new skills, drift, or broken symlinks."
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { model.notificationsEnabled },
+                            set: { model.setNotificationsEnabled($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(!model.canMutateLibrary)
+                }
+
+                Divider().padding(.leading, 14)
+
+                settingsRow(
+                    title: "Flagged Skills",
+                    subtitle: model.issues.isEmpty
+                        ? "No drift or broken symlinks detected."
+                        : "\(model.issues.count) item\(model.issues.count == 1 ? "" : "s") need attention in the Library."
+                ) {
+                    if !model.issues.isEmpty {
+                        Button("Review") {
+                            onOpenFlaggedTriage()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
+        }
+    }
+
+    private func settingsGroup<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            content()
+        }
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func settingsRow<Trailing: View>(
+        title: String,
+        subtitle: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.callout.weight(.medium))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+}

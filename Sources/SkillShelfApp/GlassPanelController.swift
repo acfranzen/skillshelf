@@ -125,8 +125,8 @@ final class GlobalHotKeyCenter {
 /// Coordinates the minimal Menu Bar `NSStatusItem`, anchored Search + Quick Look `NSPanel`, Spotlight `⌘⇧S` Launcher, native macOS notifications, and on-demand `NSWindow`.
 @MainActor
 final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificationCenterDelegate {
-    static let compactMenuSize = NSSize(width: 458, height: 548)
-    static let expandedMenuSize = NSSize(width: 848, height: 560)
+    static let compactMenuSize = NSSize(width: 416, height: 448)
+    static let expandedMenuSize = NSSize(width: 784, height: 456)
 
     let model: AppModel
 
@@ -136,6 +136,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     private var launcherPanel: FloatingGlassPanel?
     private var notchPanel: NSPanel?
     private var libraryWindow: NSWindow?
+    private var settingsWindow: NSWindow?
     private var toastDismissTask: Task<Void, Never>?
     private var toastState = NotchToastViewModel()
     private var toastAnimationGeneration: Int = 0
@@ -240,6 +241,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             let menu = NSMenu()
             menu.addItem(withTitle: "Open SkillShelf Window (⌘⇧L)", action: #selector(openLibraryAction), keyEquivalent: "")
             menu.addItem(withTitle: "Spotlight Search (⌘⇧S)", action: #selector(openLauncherAction), keyEquivalent: "")
+            menu.addItem(withTitle: "Settings…", action: #selector(settingsAction), keyEquivalent: ",")
             menu.addItem(.separator())
             let update = menu.addItem(withTitle: updates.title, action: #selector(updateAction), keyEquivalent: "")
             update.toolTip = updates.hint
@@ -258,6 +260,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
 
     @objc private func openLibraryAction() { showLibraryWindow() }
     @objc private func openLauncherAction() { toggleQuickLauncher() }
+    @objc func settingsAction() { showSettingsWindow() }
     @objc private func rescanAction() { Task { await model.refreshScan(reason: .manual) } }
     @objc private func syncNowAction() { model.syncNow() }
     @objc func updateAction() { updates.performAction() }
@@ -329,6 +332,10 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
                 onOpenLauncher: { [weak self] in
                     self?.menuPanel?.orderOut(nil)
                     self?.toggleQuickLauncher()
+                },
+                onOpenSettings: { [weak self] in
+                    self?.menuPanel?.orderOut(nil)
+                    self?.showSettingsWindow()
                 }
             )
             panel.contentView = GlassContainerBuilder.makeHostedGlassView(rootView: view, size: size, cornerRadius: 18)
@@ -695,8 +702,49 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         }
     }
 
+    // MARK: - Dedicated Settings Window (`⌘,`)
+
+    func showSettingsWindow() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+
+        if settingsWindow == nil {
+            let rootView = SettingsWindowView(
+                model: model,
+                updates: updates,
+                onOpenLibrary: { [weak self] in
+                    self?.showLibraryWindow()
+                },
+                onOpenFlaggedTriage: { [weak self] in
+                    self?.model.sidebarSelection = .attention
+                    self?.showLibraryWindow()
+                }
+            )
+            let hostingController = NSHostingController(rootView: rootView)
+            let window = NSWindow(contentViewController: hostingController)
+            window.styleMask = [.titled, .closable]
+            window.title = "SkillShelf Settings"
+            window.setContentSize(NSSize(width: 460, height: 344))
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.center()
+            self.settingsWindow = window
+        }
+
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        let closing = notification.object as? NSWindow
+        let libraryStillVisible = (libraryWindow != nil && libraryWindow !== closing && libraryWindow!.isVisible)
+        let settingsStillVisible = (settingsWindow != nil && settingsWindow !== closing && settingsWindow!.isVisible)
+        if !libraryStillVisible && !settingsStillVisible {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
