@@ -527,8 +527,15 @@ struct MenuBarPopoverView: View {
 
     // MARK: - Opt-In Side Quick Look Pane (340pt)
 
+    private func promptLineCount(for skill: Skill) -> Int {
+        let trimmed = skill.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        return trimmed.components(separatedBy: .newlines).count
+    }
+
     private func quickLookColumn(_ skill: Skill) -> some View {
         let isCopied = copiedSkillId == skill.id
+        let lineCount = promptLineCount(for: skill)
 
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -536,7 +543,7 @@ struct MenuBarPopoverView: View {
                     Text(skill.name)
                         .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
-                    Text("\(skill.store.label) · \(PathUtils.formatBytes(skill.sizeBytes))")
+                    Text("\(skill.store.label) · \(lineCount) line\(lineCount == 1 ? "" : "s")")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
