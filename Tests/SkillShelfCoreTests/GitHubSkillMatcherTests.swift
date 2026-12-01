@@ -310,6 +310,100 @@ struct GitHubSkillMatcherTests {
         let rejectedHit = await matcher.findBestMatch(slug: "cursor-only-skill", skillDir: lowStarDir.path)
         #expect(rejectedHit == nil)
     }
+
+    @Test("Propagates rate limits from raw SKILL.md fetch and GitHub repo search instead of returning noMatch")
+    func rateLimitOnRawMarkdownAndSearchDoesNotBecomeNoMatch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("skillshelf-ratelimit-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let store = ShelfStore(userHome: root.path, skillemetryHome: root.appendingPathComponent(".skillemetry").path)
+
+        let skillDir = root.appendingPathComponent(".codex/skills/rate-limited-raw")
+        try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+        try MirrorConflictFixtureProtocol.localA11yMarkdown.write(
+            to: skillDir.appendingPathComponent("SKILL.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RateLimitFixtureProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let matcher = GitHubSkillMatcher(store: store, session: session)
+
+        // 1. Tree succeeds, raw SKILL.md returns HTTP 429 -> must report .rateLimited
+        let rawOutcome = await matcher.findBestMatchOutcome(
+            slug: "rate-limited-raw",
+            skillDir: skillDir.path,
+            includeGitHubRepoSearch: false
+        )
+        #expect(rawOutcome == .rateLimited)
+
+        // 2. skills.sh returns empty, GitHub repo search returns HTTP 429 -> must report .rateLimited
+        let searchDir = root.appendingPathComponent(".codex/skills/rate-limited-search")
+        try fm.createDirectory(at: searchDir, withIntermediateDirectories: true)
+        try MirrorConflictFixtureProtocol.localA11yMarkdown.write(
+            to: searchDir.appendingPathComponent("SKILL.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let searchOutcome = await matcher.findBestMatchOutcome(
+            slug: "rate-limited-search",
+            skillDir: searchDir.path,
+            includeGitHubRepoSearch: true
+        )
+        #expect(searchOutcome == .rateLimited)
+    }
+}
+
+private final class RateLimitFixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let host = url.host ?? ""
+        let path = url.path
+        let query = url.query ?? ""
+
+        let status: Int
+        let body: Data
+        if host == "skills.sh" && path == "/api/search" && query.contains("rate-limited-raw") {
+            status = 200
+            body = Data("""
+            {"query":"rate-limited-raw","skills":[{"id":"acme/skills/rate-limited-raw","source":"acme/skills","skillId":"rate-limited-raw","name":"rate-limited-raw","installs":200}]}
+            """.utf8)
+        } else if host == "skills.sh" && path == "/api/search" {
+            status = 200
+            body = Data(#"{"query":"rate-limited-search","skills":[]}"#.utf8)
+        } else if host == "api.github.com" && path == "/repos/acme/skills" {
+            status = 200
+            body = Data(#"{"stargazers_count":250,"fork":false}"#.utf8)
+        } else if host == "api.github.com" && path == "/repos/acme/skills/git/trees/HEAD" {
+            status = 200
+            body = Data(#"{"sha":"root","tree":[{"path":"skills/rate-limited-raw/SKILL.md","type":"blob","sha":"b1"}]}"#.utf8)
+        } else if host == "raw.githubusercontent.com" && path == "/acme/skills/HEAD/skills/rate-limited-raw/SKILL.md" {
+            status = 429
+            body = Data("rate limited".utf8)
+        } else if host == "api.github.com" && path == "/search/repositories" {
+            status = 429
+            body = Data("rate limited".utf8)
+        } else {
+            status = 404
+            body = Data("{}".utf8)
+        }
+
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class MirrorConflictFixtureProtocol: URLProtocol, @unchecked Sendable {

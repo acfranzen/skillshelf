@@ -320,10 +320,18 @@ public struct GitHubSkillMatcher: Sendable {
                 in: snapshot.blobPaths,
                 slug: slug,
                 preferredSubpath: proposal.preferredSubpath
-            ),
-                  let remoteText = await fetchRemoteSkillMarkdown(repo: proposal.repo, path: skillPath)
-            else {
+            ) else {
                 return .noMatch
+            }
+
+            let remoteText: String
+            do {
+                guard let fetched = try await fetchRemoteSkillMarkdown(repo: proposal.repo, path: skillPath) else {
+                    return .noMatch
+                }
+                remoteText = fetched
+            } catch {
+                return isRateLimitError(error) ? .rateLimited : .noMatch
             }
 
             let similarity = Self.computeContentSimilarity(localText: localText, remoteText: remoteText)
@@ -460,7 +468,12 @@ public struct GitHubSkillMatcher: Sendable {
         guard includeGitHubRepoSearch else {
             return .noMatch
         }
-        let ghRepos = await searchGitHubRepositories(slug: slug, limit: 4)
+        let ghRepos: [GitHubRepoSearchItem]
+        do {
+            ghRepos = try await searchGitHubRepositories(slug: slug, limit: 4)
+        } catch {
+            return isRateLimitError(error) ? .rateLimited : .noMatch
+        }
         for item in ghRepos {
             if Task.isCancelled { return .noMatch }
             guard !Self.isNonUpstreamMirrorOrLeakRepo(item.fullName) else { continue }
@@ -513,7 +526,7 @@ public struct GitHubSkillMatcher: Sendable {
             throw GitHubMatchError.skillMarkdownNotFoundInRepo(repo: parsed.repo)
         }
 
-        let remoteText = await fetchRemoteSkillMarkdown(repo: parsed.repo, path: skillPath) ?? ""
+        let remoteText = (try? await fetchRemoteSkillMarkdown(repo: parsed.repo, path: skillPath)) ?? ""
         let similarity = Self.computeContentSimilarity(localText: localText, remoteText: remoteText)
         let folder = Self.folderPath(for: skillPath)
         let treeHash = folder.isEmpty ? snapshot.treeHashes["__ROOT__"] : snapshot.treeHashes[folder]
@@ -893,7 +906,7 @@ public struct GitHubSkillMatcher: Sendable {
         let resolvedDir = PathUtils.expandTilde(skillDir, home: store.userHome)
         let localPath = (resolvedDir as NSString).appendingPathComponent("SKILL.md")
         guard let localText = try? String(contentsOfFile: localPath, encoding: .utf8),
-              let remoteText = await fetchRemoteSkillMarkdown(repo: repo, path: skillPath)
+              let remoteText = try? await fetchRemoteSkillMarkdown(repo: repo, path: skillPath)
         else { return false }
         return Self.computeContentSimilarity(localText: localText, remoteText: remoteText).exactMatch
     }
@@ -910,7 +923,7 @@ public struct GitHubSkillMatcher: Sendable {
         let resolvedDir = PathUtils.expandTilde(skillDir, home: store.userHome)
         let localPath = (resolvedDir as NSString).appendingPathComponent("SKILL.md")
         guard let localText = try? String(contentsOfFile: localPath, encoding: .utf8),
-              let remoteText = await fetchRemoteSkillMarkdown(repo: repo, path: skillPath)
+              let remoteText = try? await fetchRemoteSkillMarkdown(repo: repo, path: skillPath)
         else { return nil }
 
         let similarity = Self.computeContentSimilarity(localText: localText, remoteText: remoteText)
@@ -971,14 +984,13 @@ public struct GitHubSkillMatcher: Sendable {
 
     // MARK: - Remote Fetches
 
-    private func fetchRemoteSkillMarkdown(repo: String, path: String) async -> String? {
+    private func fetchRemoteSkillMarkdown(repo: String, path: String) async throws -> String? {
         let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let encodedPath = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/\(encodedPath)"),
-              let data = try? await client.githubGet(url: url, acceptRaw: true),
-              let text = String(data: data, encoding: .utf8)
+              let url = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/\(encodedPath)")
         else { return nil }
-        return text
+        let data = try await client.githubGet(url: url, acceptRaw: true)
+        return String(data: data, encoding: .utf8)
     }
 
     private struct GitHubRepoSearchItem: Sendable {
@@ -986,16 +998,15 @@ public struct GitHubSkillMatcher: Sendable {
         var stars: Int
     }
 
-    private func searchGitHubRepositories(slug: String, limit: Int) async -> [GitHubRepoSearchItem] {
+    private func searchGitHubRepositories(slug: String, limit: Int) async throws -> [GitHubRepoSearchItem] {
         var components = URLComponents(string: "https://api.github.com/search/repositories")
         components?.queryItems = [
             URLQueryItem(name: "q", value: "\(slug) in:name"),
             URLQueryItem(name: "sort", value: "stars"),
             URLQueryItem(name: "per_page", value: "\(max(1, min(limit, 8)))")
         ]
-        guard let url = components?.url,
-              let data = try? await client.githubGet(url: url)
-        else { return [] }
+        guard let url = components?.url else { return [] }
+        let data = try await client.githubGet(url: url)
 
         struct SearchResp: Decodable {
             struct Item: Decodable {

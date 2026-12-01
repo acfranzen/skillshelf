@@ -2547,22 +2547,37 @@ public final class AppModel {
         let matcher = gitHubMatcher
         let slug = skill.slug
         let realPath = skill.realPath
-        let candidate = await Task.detached(priority: .utility) {
-            await matcher.findBestMatch(
+        let workingHash = summary.workingHash
+        let outcome = await Task.detached(priority: .utility) {
+            await matcher.findBestMatchOutcome(
                 slug: slug,
                 skillDir: realPath,
                 variantDirs: variantDirs,
                 dismissedRepos: dismissed,
-                otherUnlinkedSlugs: otherUnlinkedSlugs
+                otherUnlinkedSlugs: otherUnlinkedSlugs,
+                includeGitHubRepoSearch: true
             )
         }.value
 
         guard !Task.isCancelled else { return }
-        checkedGitHubMatchSlugs.insert(key)
-        if let candidate {
+        switch outcome {
+        case .matched(let candidate):
+            checkedGitHubMatchSlugs.insert(key)
             gitHubSuggestions[key] = candidate
-        } else {
+            await Task.detached(priority: .utility) {
+                var cache = matcher.loadMatchCache()
+                cache[key] = GitHubSkillMatcher.MatchCacheEntry(
+                    contentHash: workingHash,
+                    checkedAt: Date(),
+                    candidate: candidate
+                )
+                matcher.saveMatchCache(cache)
+            }.value
+        case .noMatch:
+            checkedGitHubMatchSlugs.insert(key)
             gitHubSuggestions.removeValue(forKey: key)
+        case .rateLimited:
+            break
         }
     }
 
@@ -2831,9 +2846,9 @@ public final class AppModel {
             if !force, let cached = cache[target.key], cached.contentHash == target.workingHash {
                 let ttl: TimeInterval = cached.candidate != nil ? (7 * 86_400) : 86_400
                 if now.timeIntervalSince(cached.checkedAt) < ttl {
-                    checkedGitHubMatchSlugs.insert(target.key)
                     if let cand = cached.candidate,
                        !target.dismissed.contains(cand.repo.lowercased()) {
+                        checkedGitHubMatchSlugs.insert(target.key)
                         gitHubSuggestions[target.key] = cand
                     }
                     continue
@@ -2889,13 +2904,13 @@ public final class AppModel {
                 return nil
             }()
             resolvedKeys.insert(target.key)
-            checkedGitHubMatchSlugs.insert(target.key)
             cache[target.key] = GitHubSkillMatcher.MatchCacheEntry(
                 contentHash: target.workingHash,
                 checkedAt: Date(),
                 candidate: candidate
             )
             if let candidate {
+                checkedGitHubMatchSlugs.insert(target.key)
                 gitHubSuggestions[target.key] = candidate
 
                 // Fan out to sibling skills from the same already-cached GitHub tree (0 extra search calls!)
