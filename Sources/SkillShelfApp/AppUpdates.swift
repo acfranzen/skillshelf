@@ -36,6 +36,10 @@ final class AppUpdates: NSObject, SPUUserDriver {
 
     var enabled: Bool { status != .checking && status != .installing }
 
+    var installedVersion: String { version }
+
+    var channelLabel: String { brew != nil ? "Homebrew" : "Direct" }
+
     func start() {
         let bundle = Bundle.main
         guard bundle.bundleURL.pathExtension == "app",
