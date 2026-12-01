@@ -59,7 +59,8 @@ struct HomebrewUpdate: Equatable, Sendable {
 
     func availableVersion(current: String) async throws -> String? {
         let url = URL(string: "https://raw.githubusercontent.com/acfranzen/homebrew-tap/main/Casks/skillshelf.rb")!
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let cask = String(data: data, encoding: .utf8) else { throw UpdateError.unavailable }
         return try Self.offeredVersion(from: cask, current: current)
