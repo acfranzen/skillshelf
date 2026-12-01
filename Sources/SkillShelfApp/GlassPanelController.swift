@@ -177,6 +177,13 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         model.onOpenLibraryRequested = { [weak self] in
             self?.showLibraryWindow()
         }
+        updates.onUpdateAvailable = { [weak self] version in
+            self?.presentNotchToast(NotchToastPayload(
+                title: "SkillShelf \(version) Available",
+                subtitle: "Open SkillShelf to install",
+                symbol: "arrow.down.circle.fill"
+            ))
+        }
     }
 
     func setup() {
@@ -667,6 +674,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     // MARK: - On-Demand Full Library Window (`⌘⇧L` — Shows in Dock/⌘Tab While Open)
 
     func showLibraryWindow() {
+        updates.checkIfDue()
         if NSApp.isActive, let libraryWindow, libraryWindow.isKeyWindow, libraryWindow.isVisible {
             return
         }

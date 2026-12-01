@@ -49,7 +49,7 @@ struct SettingsWindowView: View {
                 .padding(18)
             }
         }
-        .frame(width: 460, height: 344)
+        .frame(width: 460, height: 396)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -88,6 +88,24 @@ struct SettingsWindowView: View {
                 }
 
                 if let updates {
+                    Divider().padding(.leading, 14)
+
+                    settingsRow(
+                        title: "Automatically Check for Updates",
+                        subtitle: "Check quietly every hour and when your Mac wakes."
+                    ) {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { updates.automaticallyChecksForUpdates },
+                                set: { updates.automaticallyChecksForUpdates = $0 }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+
                     Divider().padding(.leading, 14)
 
                     HStack(spacing: 12) {
