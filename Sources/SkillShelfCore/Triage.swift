@@ -149,9 +149,10 @@ public struct SkillTriage: Sendable {
                 defer { try? fm.removeItem(atPath: stagedCopy) }
                 try ShelfStore.copyDirectoryDereferencingSymlinks(from: plan.sourcePath, to: stagedCopy)
                 if plan.vaultExists {
-                    try fm.removeItem(atPath: plan.vaultPath)
+                    try Self.replaceVaultCopy(at: plan.vaultPath, with: stagedCopy)
+                } else {
+                    try fm.moveItem(atPath: stagedCopy, toPath: plan.vaultPath)
                 }
-                try fm.moveItem(atPath: stagedCopy, toPath: plan.vaultPath)
             }
 
             for pathToReplace in plan.linkPaths {
@@ -170,6 +171,28 @@ public struct SkillTriage: Sendable {
         } catch {
             return TriageActionResult(success: false, error: error.localizedDescription)
         }
+    }
+
+    static func replaceVaultCopy(at vaultPath: String, with stagedCopy: String) throws {
+        let fm = FileManager.default
+        let backupPath = "\(stagedCopy).backup"
+        try fm.moveItem(atPath: vaultPath, toPath: backupPath)
+
+        do {
+            try fm.moveItem(atPath: stagedCopy, toPath: vaultPath)
+        } catch let installError {
+            do {
+                try fm.moveItem(atPath: backupPath, toPath: vaultPath)
+            } catch {
+                throw CocoaError(.fileWriteUnknown, userInfo: [
+                    NSLocalizedDescriptionKey: "\(installError.localizedDescription) The original vault copy could not be restored and is at \(backupPath).",
+                    NSUnderlyingErrorKey: error
+                ])
+            }
+            throw installError
+        }
+
+        try? fm.removeItem(atPath: backupPath)
     }
 
     private func configuredVaultPath(for slug: String) -> String {

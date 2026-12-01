@@ -221,6 +221,28 @@ struct SkillShelfCoreTests {
         #expect(!fm.fileExists(atPath: "\(root)/new-vault"))
     }
 
+    @Test("A failed vault replacement restores the original entry", arguments: [false, true])
+    func failedVaultReplacementRestoresOriginal(vaultIsShortcut: Bool) throws {
+        let (root, _) = try makeIsolatedSandbox()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: root) }
+
+        let vault = "\(root)/audit-ui"
+        let backing = "\(root)/original"
+        try writeSkill(at: vaultIsShortcut ? backing : vault, name: "audit-ui", description: "Audit UI.", body: "Original copy")
+        if vaultIsShortcut {
+            try fm.createSymbolicLink(atPath: vault, withDestinationPath: "original")
+        }
+
+        let missingReplacement = "\(root)/.staged"
+        #expect(throws: (any Error).self) {
+            try SkillTriage.replaceVaultCopy(at: vault, with: missingReplacement)
+        }
+        #expect(try String(contentsOfFile: "\(vault)/SKILL.md", encoding: .utf8).contains("Original copy"))
+        #expect(ShelfStore.isSymbolicLink(atPath: vault) == vaultIsShortcut)
+        #expect(!fm.fileExists(atPath: "\(missingReplacement).backup"))
+    }
+
     @Test("Shortcut repair previews and uses the configured vault")
     func proposedShortcutRepairTarget() throws {
         let (root, store) = try makeIsolatedSandbox()
