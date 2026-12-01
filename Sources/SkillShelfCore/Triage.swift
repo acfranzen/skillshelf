@@ -12,6 +12,14 @@ public struct TriageActionResult: Sendable {
     }
 }
 
+public struct SkillConsolidationPlan: Sendable {
+    public let sourcePath: String
+    public let vaultPath: String
+    public let linkPaths: [String]
+    public let vaultExists: Bool
+    fileprivate let slug: String
+}
+
 public struct SkillTriage: Sendable {
     public let store: ShelfStore
 
@@ -19,32 +27,34 @@ public struct SkillTriage: Sendable {
         self.store = store
     }
 
+    public func proposedRepairTarget(brokenPath: String) -> String? {
+        let home = store.userHome
+        let resolvedBroken = fileEntryPath(brokenPath)
+        guard !resolvedBroken.isEmpty else { return nil }
+        let slug = (resolvedBroken as NSString).lastPathComponent
+        let candidates = [
+            configuredVaultPath(for: slug),
+            "\(home)/.agents/skills/\(slug)",
+            "\(home)/.claude/skills/\(slug)",
+            "\(home)/.gemini/skills/\(slug)",
+            "\(home)/.gemini/config/skills/\(slug)",
+            "\(home)/.codex/skills/\(slug)",
+            "\(home)/.cursor/skills/\(slug)"
+        ]
+        return candidates.map(fileEntryPath).first { candidate in
+            candidate != resolvedBroken && isDirectory(candidate)
+        }
+    }
+
     public func repairBrokenSymlink(brokenPath: String, canonicalTarget: String? = nil) -> TriageActionResult {
         let fm = FileManager.default
         let home = store.userHome
-        let resolvedBroken = PathUtils.expandTilde(brokenPath, home: home)
+        let resolvedBroken = fileEntryPath(brokenPath)
         let slug = (resolvedBroken as NSString).lastPathComponent
+        let explicitTarget = canonicalTarget.map(fileEntryPath) ?? ""
+        let targetToUse = explicitTarget.isEmpty ? proposedRepairTarget(brokenPath: brokenPath) : explicitTarget
 
-        var targetToUse = canonicalTarget.map { PathUtils.expandTilde($0, home: home) } ?? ""
-        if targetToUse.isEmpty {
-            let candidates = [
-                "\(home)/.agents/skills/\(slug)",
-                "\(home)/.claude/skills/\(slug)",
-                "\(home)/.gemini/skills/\(slug)",
-                "\(home)/.gemini/config/skills/\(slug)",
-                "\(home)/.codex/skills/\(slug)",
-                "\(home)/.cursor/skills/\(slug)"
-            ]
-            for cand in candidates where cand != resolvedBroken {
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: cand, isDirectory: &isDir), isDir.boolValue {
-                    targetToUse = cand
-                    break
-                }
-            }
-        }
-
-        guard !targetToUse.isEmpty, fm.fileExists(atPath: targetToUse) else {
+        guard !resolvedBroken.isEmpty, let targetToUse, targetToUse != resolvedBroken, fm.fileExists(atPath: targetToUse) else {
             return TriageActionResult(success: false, error: "Canonical target for '\(slug)' was not found.")
         }
 
@@ -79,52 +89,120 @@ public struct SkillTriage: Sendable {
         sourcePath: String,
         duplicatePaths: [String]
     ) -> TriageActionResult {
+        consolidateToShared(consolidationPlan(slug: slug, sourcePath: sourcePath, duplicatePaths: duplicatePaths))
+    }
+
+    public func consolidationPlan(
+        slug: String,
+        sourcePath: String,
+        duplicatePaths: [String],
+        matchingCopies: Bool = false
+    ) -> SkillConsolidationPlan {
+        let vaultPath = configuredVaultPath(for: slug)
+        let selectedPath = fileEntryPath(sourcePath)
+        let vaultIsDirectory = isDirectory(vaultPath)
+        let realVault = ShelfStore.resolveRealPath(vaultPath)
+        let selectedIsVault = selectedPath == vaultPath || (
+            !selectedPath.isEmpty && ShelfStore.resolveRealPath(selectedPath) == realVault
+        )
+        let keepVault = vaultIsDirectory && (matchingCopies || selectedIsVault)
+        let linkPaths = Set((duplicatePaths + [sourcePath]).map(fileEntryPath)).filter { path in
+            guard !path.isEmpty, path != vaultPath, !path.contains("/builtin/skills/"), !path.contains("/plugins/") else {
+                return false
+            }
+            // Links through the vault already follow its contents, even if the vault entry will be replaced.
+            if linkReferencesVault(path, vaultPath: vaultPath) { return false }
+            // When keeping a vault symlink, its backing directory must stay in place to avoid a cycle.
+            return !keepVault || ShelfStore.resolveRealPath(path) != realVault
+        }.sorted()
+        return SkillConsolidationPlan(
+            sourcePath: keepVault ? vaultPath : selectedPath,
+            vaultPath: vaultPath,
+            linkPaths: linkPaths,
+            vaultExists: pathExists(vaultPath),
+            slug: slug
+        )
+    }
+
+    public func consolidateToShared(_ plan: SkillConsolidationPlan) -> TriageActionResult {
         let fm = FileManager.default
         let home = store.userHome
-        let state = store.loadState()
-        let vaultRoot = PathUtils.expandTilde(state.syncSettings?.canonicalVaultPath ?? "~/.agents/skills", home: home)
-        let canonicalShared = (vaultRoot as NSString).appendingPathComponent(slug)
-        let resolvedSource = PathUtils.expandTilde(sourcePath, home: home)
+        let vaultRoot = (plan.vaultPath as NSString).deletingLastPathComponent
+        let replacingVault = plan.sourcePath != plan.vaultPath
+        let stalePlan = "The shared vault changed. Review the affected locations again."
+        guard plan.vaultPath == configuredVaultPath(for: plan.slug), plan.vaultExists == pathExists(plan.vaultPath) else {
+            return TriageActionResult(success: false, error: stalePlan)
+        }
+        guard !plan.sourcePath.isEmpty, isDirectory(plan.sourcePath) else {
+            return TriageActionResult(success: false, error: "Source folder does not exist: \(PathUtils.toTilde(plan.sourcePath, home: home))")
+        }
+        let realVault = ShelfStore.resolveRealPath(plan.vaultPath)
+        guard replacingVault ? ShelfStore.resolveRealPath(plan.sourcePath) != realVault
+            : !plan.linkPaths.contains(where: { ShelfStore.resolveRealPath($0) == realVault }) else {
+            return TriageActionResult(success: false, error: stalePlan)
+        }
 
         do {
-            try fm.createDirectory(atPath: vaultRoot, withIntermediateDirectories: true)
-            if resolvedSource != canonicalShared {
-                guard fm.fileExists(atPath: resolvedSource) else {
-                    return TriageActionResult(success: false, error: "Source path does not exist: \(sourcePath)")
+            if replacingVault {
+                try fm.createDirectory(atPath: vaultRoot, withIntermediateDirectories: true)
+                let stagedCopy = (vaultRoot as NSString).appendingPathComponent(".\(UUID().uuidString)")
+                defer { try? fm.removeItem(atPath: stagedCopy) }
+                try ShelfStore.copyDirectoryDereferencingSymlinks(from: plan.sourcePath, to: stagedCopy)
+                if plan.vaultExists {
+                    try fm.removeItem(atPath: plan.vaultPath)
                 }
-                if ShelfStore.isSymbolicLink(atPath: canonicalShared) || fm.fileExists(atPath: canonicalShared) {
-                    try fm.removeItem(atPath: canonicalShared)
-                }
-                try ShelfStore.copyDirectoryDereferencingSymlinks(from: resolvedSource, to: canonicalShared)
+                try fm.moveItem(atPath: stagedCopy, toPath: plan.vaultPath)
             }
 
-            var toLink = Set(duplicatePaths.map { PathUtils.expandTilde($0, home: home) })
-            if resolvedSource != canonicalShared {
-                toLink.insert(resolvedSource)
-            }
-
-            var linkedCount = 0
-            for pathToReplace in toLink where pathToReplace != canonicalShared {
-                // Never overwrite IDE builtin/plugin bundles
-                if pathToReplace.contains("/builtin/skills/") || pathToReplace.contains("/plugins/") {
-                    continue
-                }
-                if ShelfStore.isSymbolicLink(atPath: pathToReplace) || fm.fileExists(atPath: pathToReplace) {
+            for pathToReplace in plan.linkPaths {
+                if pathExists(pathToReplace) {
                     try fm.removeItem(atPath: pathToReplace)
                 }
                 let parent = (pathToReplace as NSString).deletingLastPathComponent
                 try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
-                try fm.createSymbolicLink(atPath: pathToReplace, withDestinationPath: canonicalShared)
-                linkedCount += 1
+                try fm.createSymbolicLink(atPath: pathToReplace, withDestinationPath: plan.vaultPath)
             }
 
             return TriageActionResult(
                 success: true,
-                message: "Consolidated \(slug) into \(PathUtils.toTilde(canonicalShared, home: home)) and linked \(linkedCount) path(s)."
+                message: "Consolidated \(plan.slug) into \(PathUtils.toTilde(plan.vaultPath, home: home)) and linked \(plan.linkPaths.count) path(s)."
             )
         } catch {
             return TriageActionResult(success: false, error: error.localizedDescription)
         }
+    }
+
+    private func configuredVaultPath(for slug: String) -> String {
+        let vaultRoot = store.loadState().syncSettings?.canonicalVaultPath ?? "~/.agents/skills"
+        return fileEntryPath((vaultRoot as NSString).appendingPathComponent(slug))
+    }
+
+    private func fileEntryPath(_ path: String) -> String {
+        let expanded = PathUtils.expandTilde(path, home: store.userHome)
+        guard !expanded.isEmpty else { return "" }
+        let url = URL(fileURLWithPath: expanded).standardizedFileURL
+        return url.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(url.lastPathComponent).path
+    }
+
+    private func isDirectory(_ path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
+    private func pathExists(_ path: String) -> Bool {
+        FileManager.default.fileExists(atPath: path) || ShelfStore.isSymbolicLink(atPath: path)
+    }
+
+    private func linkReferencesVault(_ path: String, vaultPath: String) -> Bool {
+        var current = path
+        var visited = Set<String>()
+        while visited.insert(current).inserted,
+              let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: current) {
+            let parent = (current as NSString).deletingLastPathComponent
+            current = fileEntryPath(destination.hasPrefix("/") ? destination : (parent as NSString).appendingPathComponent(destination))
+            if current == vaultPath { return true }
+        }
+        return false
     }
 
     public func linkToShared(

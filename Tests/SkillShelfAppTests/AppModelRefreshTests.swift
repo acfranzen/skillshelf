@@ -188,6 +188,53 @@ struct AppModelRefreshTests {
         #expect(model.isPackMasterEnabled(pack))
     }
 
+    @Test("Comparing and choosing from three copies keeps the viewing selection independent")
+    func copyReviewKeepsViewingIndependent() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let parents = [".agents/skills", ".claude/skills", ".cursor/skills"]
+        for parent in parents {
+            try makeSkill("writer", home: home, parent: parent)
+            try "---\nname: writer\n---\nInstructions from \(parent).\n".write(
+                to: home.appendingPathComponent("\(parent)/writer/SKILL.md"), atomically: true, encoding: .utf8
+            )
+        }
+        let store = ShelfStore(userHome: home.path, skillemetryHome: home.appendingPathComponent(".skillemetry").path)
+        let model = AppModel(store: store)
+        await model.refreshScan(reason: .startup)
+        let viewed = try #require(model.scanResult.skills.first { $0.store.key == "shared" })
+        model.selectedSkillId = viewed.id
+        let review = try #require(model.copyReviews(for: viewed, allowsLinking: true).first)
+        #expect(review.type == .drift)
+        #expect(review.copies.count == 3)
+
+        let claude = try #require(review.copies.first { $0.realPath.contains("/.claude/") })
+        let cursor = try #require(review.copies.first { $0.realPath.contains("/.cursor/") })
+        let comparison = await model.compareSkillCopies(claude, cursor)
+        let unified = try #require(comparison.diff?.unified)
+        #expect(unified.contains("Instructions from .claude/skills."))
+        #expect(unified.contains("Instructions from .cursor/skills."))
+        #expect(model.selectedSkillId == viewed.id)
+        #expect(model.activeDiffContext == nil)
+
+        let impliedPath = home.appendingPathComponent(".gemini/skills/writer").path
+        let reviewWithImpliedLocation = SkillCopyReview(
+            slug: review.slug, type: review.type, copies: review.copies, locations: review.locations + [impliedPath],
+            viewedID: review.viewedID, allowsLinking: review.allowsLinking
+        )
+        let plan = model.planCopyReview(reviewWithImpliedLocation, keeping: cursor)
+        #expect(!plan.linkPaths.contains(impliedPath))
+        let vaultFile = home.appendingPathComponent(".agents/skills/writer/SKILL.md")
+        #expect(try String(contentsOf: vaultFile, encoding: .utf8).contains(".agents/skills"))
+        #expect(model.applyCopyReview(plan, slug: review.slug))
+        try await waitUntilSettled(model)
+        #expect(try String(contentsOf: vaultFile, encoding: .utf8).contains(".cursor/skills"))
+        #expect(ShelfStore.isSymbolicLink(atPath: claude.realPath))
+        #expect(ShelfStore.isSymbolicLink(atPath: cursor.realPath))
+        let refreshed = try #require(model.selectedSkill)
+        #expect(model.copyReviews(for: refreshed, allowsLinking: true).isEmpty)
+    }
+
     private func waitUntilSettled(_ model: AppModel) async throws {
         let deadline = ContinuousClock.now + .seconds(3)
         while (!model.canMutateLibrary || model.isScanning) && ContinuousClock.now < deadline {

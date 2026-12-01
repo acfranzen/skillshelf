@@ -84,95 +84,25 @@ struct FlaggedIssueDetailPane: View {
     @Bindable var model: AppModel
     let issue: SkillIssue
 
-    @State private var selectedWinnerPath: String = ""
-
     var body: some View {
         Form {
             Section {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 10) {
-                        Image(systemName: issueIcon)
-                            .font(.title2)
-                            .foregroundStyle(issueTint)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(issue.name)
-                                .font(.title2.weight(.semibold))
-                            Text(issue.typeLabel)
-                                .font(.subheadline)
-                                .foregroundStyle(issueTint)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(issue.name).font(.title2.weight(.semibold))
+                    SkillCopyReviewCard(model: model, review: model.copyReview(for: issue))
+                        .id(issue.id)
+
+                    if issue.type == .broken {
+                        Button("Remove Broken Link", role: .destructive) {
+                            _ = model.removeBrokenIssue(issue)
                         }
-                    }
-
-                    Text(issue.detail)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-
-                    HStack(spacing: 8) {
-                        switch issue.type {
-                        case .broken:
-                            Button("Repair Shortcut") {
-                                _ = model.repairIssue(issue)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                        .disabled(!model.canMutateLibrary)
+                    } else if issue.type == .duplicate {
+                        Button("Dismiss") { model.dismissIssue(issue) }
                             .disabled(!model.canMutateLibrary)
-
-                            Button("Remove Broken Link", role: .destructive) {
-                                _ = model.removeBrokenIssue(issue)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(!model.canMutateLibrary)
-
-                        case .drift:
-                            Button("Consolidate to Vault") {
-                                _ = model.consolidateIssue(
-                                    issue,
-                                    preferredSourcePath: selectedWinnerPath.isEmpty ? nil : selectedWinnerPath
-                                )
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(!model.canMutateLibrary)
-
-                            if issue.locations.count >= 2 {
-                                Button("Compare Diff…") {
-                                    model.showDiff(for: issue)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-
-                        case .duplicate:
-                            Button("Link Copies to Vault") {
-                                _ = model.linkDuplicateIssue(issue)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(!model.canMutateLibrary)
-
-                            Button("Dismiss") {
-                                model.dismissIssue(issue)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(!model.canMutateLibrary)
-                        }
                     }
                 }
                 .padding(.vertical, 4)
-            }
-
-            if issue.type == .drift && issue.locations.count >= 2 {
-                Section("Master Copy to Promote") {
-                    Picker("Winning Copy", selection: $selectedWinnerPath) {
-                        ForEach(issue.locations) { loc in
-                            Text("\(loc.appLabel) — \(loc.path)\(loc.size.map { " (\($0))" } ?? "")")
-                                .tag(loc.path)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                }
             }
 
             if !issue.locations.isEmpty {
@@ -212,38 +142,8 @@ struct FlaggedIssueDetailPane: View {
                     }
                 }
             }
-
-            Section("Recommended Action") {
-                Text(issue.recommendation)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
-        .onAppear { syncDefaultWinner() }
-        .onChange(of: issue.id) { _, _ in syncDefaultWinner() }
-    }
-
-    private func syncDefaultWinner() {
-        selectedWinnerPath = issue.locations.first(where: { $0.app == "shared" })?.path
-            ?? issue.locations.first?.path
-            ?? ""
-    }
-
-    private var issueIcon: String {
-        switch issue.type {
-        case .broken: return "link.badge.plus"
-        case .drift: return "exclamationmark.triangle.fill"
-        case .duplicate: return "doc.on.doc.fill"
-        }
-    }
-
-    private var issueTint: Color {
-        switch issue.type {
-        case .broken: return .red
-        case .drift: return .orange
-        case .duplicate: return .accentColor
-        }
     }
 }
 
@@ -251,8 +151,7 @@ struct FlaggedIssueDetailPane: View {
 
 struct SkillDiffInspectorSheet: View {
     let context: DiffInspectorContext
-    let model: AppModel
-    let onClose: () -> Void
+    var onClose: (() -> Void)? = nil
 
     enum DiffDisplayMode: String, CaseIterable {
         case split = "Side by Side"
@@ -268,9 +167,12 @@ struct SkillDiffInspectorSheet: View {
             // Native macOS Sheet Header Bar
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Compare \(context.skillName)")
-                        .font(.headline)
-                    if let diff = context.diff {
+                    if onClose != nil {
+                        Text("Compare \(context.skillName)").font(.headline)
+                    }
+                    if let diff = context.diff, diff.additions == 0, diff.deletions == 0 {
+                        Text("No differences in SKILL.md").font(.caption).foregroundStyle(.secondary)
+                    } else if let diff = context.diff {
                         HStack(spacing: 8) {
                             Text("+\(diff.additions) additions")
                                 .foregroundStyle(.green)
@@ -322,39 +224,15 @@ struct SkillDiffInspectorSheet: View {
                 }
             }
 
-            Divider()
-
-            // Standard macOS Sheet Footer Bar
-            HStack(spacing: 10) {
-                let sameLabel = context.appLabelA == context.appLabelB
-                let labelA = sameLabel ? "\(context.appLabelA) (Left)" : context.appLabelA
-                let labelB = sameLabel ? "\(context.appLabelB) (Right)" : context.appLabelB
-
-                Button("Close") { onClose() }
+            if let onClose {
+                Divider()
+                Button("Close", action: onClose)
                     .keyboardShortcut(.cancelAction)
-
-                if model.pendingSkillSlugs.contains(context.slug.lowercased()), let progress = model.pendingMutation {
-                    ProgressView(progress).controlSize(.small)
-                }
-
-                Spacer()
-
-                Button("Keep \(labelA)") {
-                    model.consolidateDiff(context, keeping: context.pathA)
-                }
-                .buttonStyle(.bordered)
-                .disabled(context.diff == nil || !model.canMutateLibrary)
-
-                Button("Keep \(labelB)") {
-                    model.consolidateDiff(context, keeping: context.pathB)
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(context.diff == nil || !model.canMutateLibrary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .background(.bar)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .background(.bar)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))

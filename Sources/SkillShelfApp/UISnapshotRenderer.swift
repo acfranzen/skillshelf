@@ -43,7 +43,7 @@ enum UISnapshotRenderer {
             to: "\(outputDir)/03-list-dark.png"
         )
 
-        // 4. 3-Column Flagged Issues Triage (Select a Drift issue to verify Master Copy picker + Locations)
+        // 4. 3-Column Flagged Issues Triage (Show the review card and locations for a drift issue)
         model.browserLayoutMode = .list
         model.sidebarSelection = .attention
         model.selectedIssueId = model.issues.first(where: { $0.type == .drift })?.id ?? model.issues.first?.id
@@ -60,7 +60,7 @@ enum UISnapshotRenderer {
             await model.showDiff(for: drift)?.value
             if let ctx = model.activeDiffContext {
                 await captureDirectSheetSnapshot(
-                    SkillDiffInspectorSheet(context: ctx, model: model, onClose: {}),
+                    SkillDiffInspectorSheet(context: ctx, onClose: {}),
                     size: CGSize(width: 960, height: 600),
                     appearance: .darkAqua,
                     to: "\(outputDir)/05-diff-sheet-dark.png"
