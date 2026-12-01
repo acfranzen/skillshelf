@@ -45,6 +45,8 @@ Open the full window to browse everything as cards (`⌘1`), a list (`⌘2`), or
 
 When installed copies differ, the skill details show a **Copies differ** card. Use **Viewing** to switch the copy you’re reading, or **Compare SKILL.md** to inspect two copies. Choose which copy to keep and review the affected folders before linking them to the shared vault. **Leave copies separate** closes the review and keeps the status visible.
 
+Use the disclosure controls to collapse sidebar sections. Open **Library … → Edit Sidebar** to drag sections into order or hide a harness. The section **+** buttons open the dialogs for skill sets, harnesses, and watched folders. To restore a hidden harness, choose **Harnesses + → Show in Sidebar**.
+
 <p align="center">
   <img src="docs/screenshots/skill-inspector.png" alt="SkillShelf skill details and instructions" width="840" />
 </p>

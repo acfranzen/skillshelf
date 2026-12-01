@@ -14,6 +14,27 @@ public enum SidebarSelection: Hashable {
     case store(String)
 }
 
+enum SidebarSection: String, CaseIterable, Identifiable {
+    case library, skillSets, harnesses, locations
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .library: "Library"
+        case .skillSets: "Skill Sets"
+        case .harnesses: "Harnesses"
+        case .locations: "Locations"
+        }
+    }
+}
+
+private enum SidebarDefaultsKey {
+    static let sectionOrder = "skillshelf.sidebar.sectionOrder"
+    static let collapsedSections = "skillshelf.sidebar.collapsedSections"
+    static let hiddenHarnesses = "skillshelf.sidebar.hiddenHarnesses"
+}
+
 public enum SkillSortOrder: String, CaseIterable, Identifiable {
     case nameAsc = "Name (A–Z)"
     case nameDesc = "Name (Z–A)"
@@ -216,6 +237,11 @@ public final class AppModel {
     public var lastSyncSummary: String?
 
     // Native NavigationSplitView selection state
+    private let sidebarDefaults: UserDefaults
+    private(set) var sidebarSectionOrder: [SidebarSection]
+    private var collapsedSidebarSections: Set<SidebarSection>
+    private var hiddenSidebarHarnessKeys: Set<String>
+
     public var sidebarSelection: SidebarSelection = .all {
         didSet {
             if sidebarSelection != oldValue {
@@ -389,15 +415,70 @@ public final class AppModel {
 
     private var watcher: FSEventsWatcher?
 
-    public init(store: ShelfStore = ShelfStore()) {
+    public init(store: ShelfStore = ShelfStore(), sidebarDefaults: UserDefaults = .standard) {
         self.store = store
         self.scanner = SkillScanner(store: store)
         self.triage = SkillTriage(store: store)
         self.syncEngine = ShelfSyncEngine(store: store)
         self.versionStore = SkillVersionStore(store: store)
         self.skillsShClient = SkillsShClient(store: store)
+        self.sidebarDefaults = sidebarDefaults
+
+        let savedOrder = (sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.sectionOrder) ?? [])
+            .compactMap(SidebarSection.init(rawValue:))
+        var orderedSections = Set<SidebarSection>()
+        self.sidebarSectionOrder = (savedOrder + SidebarSection.allCases).filter { orderedSections.insert($0).inserted }
+        self.collapsedSidebarSections = Set((sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.collapsedSections) ?? [])
+            .compactMap(SidebarSection.init(rawValue:)))
+        self.hiddenSidebarHarnessKeys = Set(sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.hiddenHarnesses) ?? [])
 
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+    }
+
+    func isSidebarSectionExpanded(_ section: SidebarSection) -> Bool {
+        !collapsedSidebarSections.contains(section)
+    }
+
+    func setSidebarSection(_ section: SidebarSection, expanded: Bool) {
+        guard isSidebarSectionExpanded(section) != expanded else { return }
+        if expanded {
+            collapsedSidebarSections.remove(section)
+        } else {
+            collapsedSidebarSections.insert(section)
+        }
+        sidebarDefaults.set(collapsedSidebarSections.map(\.rawValue).sorted(), forKey: SidebarDefaultsKey.collapsedSections)
+    }
+
+    func moveSidebarSection(_ section: SidebarSection, to index: Int) {
+        var order = sidebarSectionOrder
+        guard order.indices.contains(index), let source = order.firstIndex(of: section), source != index else { return }
+        order.remove(at: source)
+        order.insert(section, at: index)
+        sidebarSectionOrder = order
+        sidebarDefaults.set(order.map(\.rawValue), forKey: SidebarDefaultsKey.sectionOrder)
+    }
+
+    var sidebarHarnesses: [DetectedApp] {
+        primaryHarnesses.filter { !hiddenSidebarHarnessKeys.contains($0.key) }
+    }
+
+    var hiddenSidebarHarnesses: [DetectedApp] {
+        primaryHarnesses.filter { hiddenSidebarHarnessKeys.contains($0.key) }
+    }
+
+    func hideSidebarHarness(_ key: String) {
+        guard hiddenSidebarHarnessKeys.insert(key).inserted else { return }
+        sidebarDefaults.set(hiddenSidebarHarnessKeys.sorted(), forKey: SidebarDefaultsKey.hiddenHarnesses)
+        if case .app(let selectedKey, _) = sidebarSelection, selectedKey == key {
+            sidebarSelection = .all
+        }
+    }
+
+    func showSidebarHarness(_ key: String) {
+        if hiddenSidebarHarnessKeys.remove(key) != nil {
+            sidebarDefaults.set(hiddenSidebarHarnessKeys.sorted(), forKey: SidebarDefaultsKey.hiddenHarnesses)
+        }
+        setSidebarSection(.harnesses, expanded: true)
     }
 
     @discardableResult
@@ -1727,6 +1808,12 @@ public final class AppModel {
         }
     }
 
+    func presentNewSkillSet() {
+        editingSkillSet = nil
+        initialSlugsForNewSet = Array(selectedSkillSlugs)
+        showingSkillSetSheet = true
+    }
+
     public func saveSkillSet(
         id: String?,
         name: String,
@@ -1750,6 +1837,7 @@ public final class AppModel {
             self.state = saved.state
             self.isSelectingSkills = false
             self.selectedSkillSlugs.removeAll()
+            self.setSidebarSection(.skillSets, expanded: true)
             self.sidebarSelection = .set(saved.set.id)
             onSuccess?()
             self.syncNow(setId: saved.set.id)
@@ -1780,7 +1868,9 @@ public final class AppModel {
     ) {
         let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         runCatalogEdit("Adding \(label)…", onSuccess: {
-            self.sidebarSelection = .app(cleanKey.isEmpty ? "custom-harness" : cleanKey)
+            let harnessKey = cleanKey.isEmpty ? "custom-harness" : cleanKey
+            self.showSidebarHarness(harnessKey)
+            self.sidebarSelection = .app(harnessKey)
             onSuccess?()
         }, onFailure: onFailure) { [store] in
             _ = try store.upsertCustomHarness(
@@ -1804,7 +1894,10 @@ public final class AppModel {
     }
 
     public func addWatchFolder(_ folder: String, onSuccess: (() -> Void)? = nil, onFailure: ((String) -> Void)? = nil) {
-        runCatalogEdit("Scanning folder…", onSuccess: onSuccess, onFailure: onFailure) { [store] in
+        runCatalogEdit("Scanning folder…", onSuccess: {
+            self.setSidebarSection(.locations, expanded: true)
+            onSuccess?()
+        }, onFailure: onFailure) { [store] in
             try store.addWatchFolder(folder)
         }
     }
