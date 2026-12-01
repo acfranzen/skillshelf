@@ -965,6 +965,11 @@ public struct GitHubSkillMatcher: Sendable {
         return true
     }
 
+    private static let skillFolderIgnoredNames: Set<String> = [
+        ".ds_store", ".git", ".github", ".gitlab", ".env", ".venv", "venv",
+        "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"
+    ]
+
     private static let repoRootMetadataFiles: Set<String> = [
         "readme.md", "readme", "license", "license.md", "license.txt",
         "changelog.md", "contributing.md", "code_of_conduct.md", "security.md",
@@ -975,7 +980,7 @@ public struct GitHubSkillMatcher: Sendable {
     private static func shouldIgnoreRelativePath(_ rel: String, isRepoRoot: Bool) -> Bool {
         let components = rel.split(separator: "/").map(String.init)
         for comp in components {
-            if comp == ".DS_Store" || HarnessCatalog.isIgnoredDir(comp) {
+            if skillFolderIgnoredNames.contains(comp.lowercased()) {
                 return true
             }
         }

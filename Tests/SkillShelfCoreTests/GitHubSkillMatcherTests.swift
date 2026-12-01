@@ -480,6 +480,15 @@ struct GitHubSkillMatcherTests {
             snapshot: snapshot
         ))
 
+        // Real skill files inside folders like `tasks/` or `logs/` are NOT ignored
+        try fm.createDirectory(at: skillDir.appendingPathComponent("tasks"), withIntermediateDirectories: true)
+        try Data("# Local task file\n".utf8).write(to: skillDir.appendingPathComponent("tasks/checklist.md"))
+        #expect(!GitHubSkillMatcher.folderMatchesRemoteTree(
+            localDir: skillDir.path,
+            remoteFolder: "skills/i-have-adhd",
+            snapshot: snapshot
+        ))
+
         // Root-level SKILL.md repo ignores repo-root metadata (README.md, LICENSE, .github/)
         let rootSkillDir = root.appendingPathComponent("root-skill")
         try fm.createDirectory(at: rootSkillDir, withIntermediateDirectories: true)
