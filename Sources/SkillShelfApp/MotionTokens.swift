@@ -31,7 +31,8 @@ enum SkillemetryMotion {
     static let modalExitDuration: Double = 0.11
 
     static let popoverEnterDuration: Double = 0.13
-    static let popoverExitDuration: Double = 0.085
+    static let popoverExitDuration: Double = 0.18
+    static let commandExitDuration: Double = 0.18
 
     static let panelExpandDuration: Double = 0.16
     static let panelCollapseDuration: Double = 0.11
@@ -104,6 +105,7 @@ struct TactilePressButtonStyle: ButtonStyle {
 struct FastModalHost<ModalContent: View>: View {
     let isPresented: Bool
     var isInstant: Bool = false
+    var fadesOutOnDismiss: Bool = false
     let maxWidth: CGFloat
     let maxHeight: CGFloat
     let onDismiss: () -> Void
@@ -113,13 +115,26 @@ struct FastModalHost<ModalContent: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var activeAnimation: Animation? {
-        if isInstant { return nil }
+        if isInstant {
+            guard fadesOutOnDismiss, !isPresented else { return nil }
+            let duration = reduceMotion
+                ? SkillemetryMotion.reducedMotionFadeDuration
+                : SkillemetryMotion.commandExitDuration
+            return SkillemetryMotion.easeOut(duration: duration)
+        }
         return SkillemetryMotion.modal(presenting: isPresented, reduceMotion: reduceMotion)
+    }
+
+    private var backdropTransition: AnyTransition {
+        if isInstant {
+            return fadesOutOnDismiss ? .asymmetric(insertion: .identity, removal: .opacity) : .identity
+        }
+        return .opacity
     }
 
     private var modalTransition: AnyTransition {
         if isInstant {
-            return .identity
+            return fadesOutOnDismiss ? .asymmetric(insertion: .identity, removal: .opacity) : .identity
         }
         if reduceMotion {
             return .opacity
@@ -142,7 +157,7 @@ struct FastModalHost<ModalContent: View>: View {
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
                         .onTapGesture { onDismiss() }
-                        .transition(isInstant ? .identity : .opacity)
+                        .transition(backdropTransition)
 
                     let topClearance: CGFloat = 16
                     let bottomClearance: CGFloat = 24

@@ -141,6 +141,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     private var toastState = NotchToastViewModel()
     private var toastAnimationGeneration: Int = 0
     private var menuPanelAnimationGeneration: Int = 0
+    private var launcherAnimationGeneration: Int = 0
     private var didRequestNotificationAuth: Bool = false
     private var interactionEventMonitor: Any?
 
@@ -280,7 +281,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     }
 
     func toggleMenuPanel() {
-        if let panel = menuPanel, panel.isVisible {
+        if let panel = menuPanel, panel.isVisible, !panel.ignoresMouseEvents {
             if model.isMenuPinned && !panel.isKeyWindow {
                 panel.makeKeyAndOrderFront(nil)
                 return
@@ -332,16 +333,16 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
                 onOpenLibrary: { [weak self] in
                     guard let self else { return }
                     if !self.model.isMenuPinned {
-                        self.menuPanel?.orderOut(nil)
+                        self.closeMenuPanel()
                     }
                     self.showLibraryWindow()
                 },
                 onOpenLauncher: { [weak self] in
-                    self?.menuPanel?.orderOut(nil)
+                    self?.closeMenuPanel()
                     self?.toggleQuickLauncher()
                 },
                 onOpenSettings: { [weak self] in
-                    self?.menuPanel?.orderOut(nil)
+                    self?.closeMenuPanel()
                     self?.showSettingsWindow()
                 }
             )
@@ -352,6 +353,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         applyMenuPinBehavior()
         guard let panel = menuPanel else { return }
         menuPanelAnimationGeneration += 1
+        panel.ignoresMouseEvents = false
         let targetFrame = computeMenuPanelFrame(size: size)
 
         if SkillemetryMotion.prefersReducedMotion {
@@ -381,25 +383,23 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         guard let panel = menuPanel, panel.isVisible else { return }
         menuPanelAnimationGeneration += 1
         let gen = menuPanelAnimationGeneration
+        panel.ignoresMouseEvents = true
 
-        if SkillemetryMotion.prefersReducedMotion {
-            panel.orderOut(nil)
-            panel.alphaValue = 1
-            return
-        }
+        let duration = SkillemetryMotion.prefersReducedMotion
+            ? SkillemetryMotion.reducedMotionFadeDuration
+            : SkillemetryMotion.popoverExitDuration
 
-        let exitFrame = panel.frame.offsetBy(dx: 0, dy: 4)
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = SkillemetryMotion.popoverExitDuration
+            ctx.duration = duration
             ctx.timingFunction = SkillemetryMotion.caEaseOut
             ctx.allowsImplicitAnimation = true
             panel.animator().alphaValue = 0
-            panel.animator().setFrame(exitFrame, display: true)
         }, completionHandler: { [weak self, weak panel] in
             Task { @MainActor in
                 guard let self, let panel, self.menuPanelAnimationGeneration == gen else { return }
                 panel.orderOut(nil)
                 panel.alphaValue = 1
+                panel.ignoresMouseEvents = false
             }
         })
     }
@@ -542,8 +542,8 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     // MARK: - Spotlight-Style Floating Liquid Glass Launcher (⌘⇧S)
 
     func toggleQuickLauncher() {
-        if let panel = launcherPanel, panel.isVisible {
-            panel.orderOut(nil)
+        if let panel = launcherPanel, panel.isVisible, !panel.ignoresMouseEvents {
+            closeLauncherPanel()
             return
         }
 
@@ -553,7 +553,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         defer { if let interval { signposter?.endInterval(phase, interval) } }
 
         if !model.isMenuPinned {
-            menuPanel?.orderOut(nil)
+            closeMenuPanel()
         }
 
         let size = NSSize(width: 660, height: 440)
@@ -569,19 +569,19 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             panel.hasShadow = true
             panel.level = .statusBar
             panel.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary]
-            panel.onEscape = { [weak panel] in
-                panel?.orderOut(nil)
+            panel.onEscape = { [weak self] in
+                self?.closeLauncherPanel()
             }
-            panel.onResignUnpinned = { [weak panel] in
-                panel?.orderOut(nil)
+            panel.onResignUnpinned = { [weak self] in
+                self?.closeLauncherPanel()
             }
             let view = QuickLauncherView(
                 model: model,
-                onDismiss: { [weak panel] in
-                    panel?.orderOut(nil)
+                onDismiss: { [weak self] in
+                    self?.closeLauncherPanel()
                 },
                 onInspectInLibrary: { [weak self] skill in
-                    self?.launcherPanel?.orderOut(nil)
+                    self?.closeLauncherPanel()
                     if self?.model.sidebarSelection == .attention {
                         self?.model.sidebarSelection = .all
                     }
@@ -597,6 +597,9 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         model.launcherQuery = ""
         model.launcherSelectedIndex = 0
         guard let panel = launcherPanel else { return }
+        launcherAnimationGeneration += 1
+        panel.ignoresMouseEvents = false
+        panel.alphaValue = 1
         let mouseLocation = NSEvent.mouseLocation
         let activeScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) ?? NSScreen.main
         let vf = activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -604,6 +607,31 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         let y = round(vf.maxY - size.height - vf.height * 0.16)
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    func closeLauncherPanel() {
+        guard let panel = launcherPanel, panel.isVisible else { return }
+        launcherAnimationGeneration += 1
+        let gen = launcherAnimationGeneration
+        panel.ignoresMouseEvents = true
+
+        let duration = SkillemetryMotion.prefersReducedMotion
+            ? SkillemetryMotion.reducedMotionFadeDuration
+            : SkillemetryMotion.commandExitDuration
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = SkillemetryMotion.caEaseOut
+            ctx.allowsImplicitAnimation = true
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self, weak panel] in
+            Task { @MainActor in
+                guard let self, let panel, self.launcherAnimationGeneration == gen else { return }
+                panel.orderOut(nil)
+                panel.alphaValue = 1
+                panel.ignoresMouseEvents = false
+            }
+        })
     }
 
     // MARK: - Top-Center Liquid Glass Capsule Toast (Manual Feedback)
