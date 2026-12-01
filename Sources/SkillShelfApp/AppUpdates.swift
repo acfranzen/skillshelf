@@ -23,7 +23,7 @@ final class AppUpdates: NSObject, SPUUserDriver {
         case .checking: "Checking for Updates…"
         case .current: "SkillShelf is up to date"
         case .available(let version): "Update to \(version)"
-        case .installing: "Updating SkillShelf…"
+        case .installing: brew == nil ? "Updating SkillShelf…" : "Updating with Homebrew…"
         case .failed: "Retry Update Check"
         }
     }

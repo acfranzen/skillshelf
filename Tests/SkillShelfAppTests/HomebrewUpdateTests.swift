@@ -13,8 +13,8 @@ final class HomebrewUpdateTests: XCTestCase {
         }
     }
 
-    func testPreparingFromCurrentTapFetchesOnlySkillShelfAndReportsDownloadFailure() throws {
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    func testCurrentTapUpgradesOnlySkillShelfAndRejectsAnUnchangedVersion() throws {
+        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         let casks = temp.appendingPathComponent("tap/Casks")
         try FileManager.default.createDirectory(at: casks, withIntermediateDirectories: true)
@@ -25,7 +25,10 @@ final class HomebrewUpdateTests: XCTestCase {
         cd "$(dirname "$0")" || exit 1
         case "$*" in
           "--repository acfranzen/tap") echo "$PWD/tap" ;;
-          "fetch --cask acfranzen/tap/skillshelf") test "$HOMEBREW_NO_AUTO_UPDATE" = 1 && test ! -f fail ;;
+          "upgrade --cask --appdir=$PWD acfranzen/tap/skillshelf")
+            test "$HOMEBREW_NO_AUTO_UPDATE" = 1 && test "$HOMEBREW_NO_UPGRADE_QUIT_CASKS" = 1 || exit 3
+            touch upgraded
+            ;;
           *) exit 2 ;;
         esac
         """#
@@ -33,9 +36,12 @@ final class HomebrewUpdateTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: brew.path)
         let updater = HomebrewUpdate(brew: brew, app: temp.appendingPathComponent("SkillShelf.app"), receiptVersion: "1.0.3")
         let log = temp.appendingPathComponent("update.log")
-        try updater.prepareDownload(to: "1.1.0", log: log)
-        try Data().write(to: temp.appendingPathComponent("fail"))
-        XCTAssertThrowsError(try updater.prepareDownload(to: "1.1.0", log: log))
+        let contents = updater.app.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "1.0.3"], format: .xml, options: 0)
+        try plist.write(to: contents.appendingPathComponent("Info.plist"))
+        XCTAssertThrowsError(try updater.installAndVerify(to: "1.1.0", log: log))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: temp.appendingPathComponent("upgraded").path))
     }
 
     func testCustomHomebrewCanBeDiscoveredFromTheLaunchEnvironment() {
