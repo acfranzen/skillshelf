@@ -273,7 +273,7 @@ private struct LibraryBrowserPane: View {
         if split {
             HSplitView {
                 middleContentColumn
-                    .frame(minWidth: 320, idealWidth: 370, maxWidth: 460)
+                    .frame(minWidth: 340, idealWidth: 400, maxWidth: 460)
                 detailInspectorColumn
                     .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -628,11 +628,11 @@ private struct LibraryBrowserPane: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(grouped.packs) { pack in
                             HStack {
                                 Label(pack.label, systemImage: "shippingbox.fill")
-                                    .font(.caption.weight(.semibold))
+                                    .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 Toggle(
@@ -644,15 +644,15 @@ private struct LibraryBrowserPane: View {
                                 )
                                 .labelsHidden()
                                 .toggleStyle(.switch)
-                                .controlSize(.mini)
+                                .controlSize(.small)
                                 .disabled(!model.canMutateLibrary)
                                 if pack.skills.contains(where: model.isSkillMutationPending) {
                                     SkillMutationProgress()
                                 }
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.top, 10)
-                            .padding(.bottom, 4)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 14)
+                            .padding(.bottom, 6)
 
                             ForEach(pack.skills) { skill in
                                 selectableMasterRow(
@@ -666,11 +666,11 @@ private struct LibraryBrowserPane: View {
 
                         if !grouped.standalone.isEmpty {
                             Text(grouped.packs.isEmpty ? "Skills" : "Standalone")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 12)
-                                .padding(.top, grouped.packs.isEmpty ? 8 : 14)
-                                .padding(.bottom, 4)
+                                .padding(.horizontal, 14)
+                                .padding(.top, grouped.packs.isEmpty ? 10 : 18)
+                                .padding(.bottom, 6)
 
                             ForEach(grouped.standalone) { item in
                                 selectableMasterRow(
@@ -682,8 +682,8 @@ private struct LibraryBrowserPane: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                 }
                 .modifier(RestoreBrowserScroll(offset: listScroll))
                 .background(Color(nsColor: .controlBackgroundColor))
@@ -705,13 +705,13 @@ private struct LibraryBrowserPane: View {
             repoInfo: repoInfo,
             isSelected: isSelected
         )
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(isSelected ? Color.accentColor : Color.clear)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
     }
 
@@ -734,9 +734,9 @@ private struct LibraryBrowserPane: View {
             return skill.store.label
         }()
         let subtitle = locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase
-        let rowCutoutColor = Color(nsColor: .controlBackgroundColor)
+        let rowCutoutColor = isSelected ? Color.accentColor : Color(nsColor: .controlBackgroundColor)
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             if model.isSelectingSkills {
                 Toggle(
                     "Select \(skill.name) for a skill set",
@@ -754,11 +754,11 @@ private struct LibraryBrowserPane: View {
             Button {
                 model.selectedSkillId = skill.id
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     ZStack(alignment: .bottomTrailing) {
                         ZStack {
                             if isUpstreamOrigin {
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                                     .fill(
                                         isOn
                                             ? LinearGradient(
@@ -772,24 +772,24 @@ private struct LibraryBrowserPane: View {
                                                 endPoint: .bottom
                                             )
                                     )
-                                    .frame(width: 26, height: 26)
+                                    .frame(width: 32, height: 32)
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                                             .strokeBorder(Color.white.opacity(isOn ? 0.14 : 0.06), lineWidth: 1)
                                     )
-                                BrandIconView(appKey: upstreamIconKey, size: versionSummary?.isGitHubTracked == true ? 13 : 11.5)
+                                BrandIconView(appKey: upstreamIconKey, size: versionSummary?.isGitHubTracked == true ? 16 : 14)
                                     .foregroundStyle(isOn ? .white : .secondary)
                             } else {
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                                     .fill(isOn ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10))
-                                    .frame(width: 26, height: 26)
+                                    .frame(width: 32, height: 32)
 
                                 if let appKey = skill.store.appKey {
-                                    BrandIconView(appKey: appKey, size: 13)
+                                    BrandIconView(appKey: appKey, size: 16)
                                         .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
                                 } else {
                                     Image(systemName: repoInfo != nil ? "folder.fill" : "sparkles")
-                                        .font(.system(size: 12, weight: .medium))
+                                        .font(.system(size: 14.5, weight: .medium))
                                         .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
                                 }
                             }
@@ -799,59 +799,59 @@ private struct LibraryBrowserPane: View {
                             Group {
                                 if summary.isForkedFromSkillsSh {
                                     ZStack {
-                                        Circle().fill(Color.purple).frame(width: 12, height: 12)
+                                        Circle().fill(Color.purple).frame(width: 14, height: 14)
                                         Image(systemName: "tuningfork")
-                                            .font(.system(size: 6.5, weight: .bold))
+                                            .font(.system(size: 8, weight: .bold))
                                             .foregroundStyle(.white)
                                     }
                                     .overlay(Circle().strokeBorder(rowCutoutColor, lineWidth: 1.5))
                                 } else if summary.state == .updateAvailable {
                                     ZStack {
-                                        Circle().fill(Color.accentColor).frame(width: 12, height: 12)
+                                        Circle().fill(Color.accentColor).frame(width: 14, height: 14)
                                         Image(systemName: "arrow.down")
-                                            .font(.system(size: 6.5, weight: .bold))
+                                            .font(.system(size: 8, weight: .bold))
                                             .foregroundStyle(.white)
                                     }
                                     .overlay(Circle().strokeBorder(rowCutoutColor, lineWidth: 1.5))
                                 } else if summary.state == .localEdits {
                                     Circle()
                                         .fill(Color.orange)
-                                        .frame(width: 8.5, height: 8.5)
+                                        .frame(width: 10, height: 10)
                                         .overlay(Circle().strokeBorder(rowCutoutColor, lineWidth: 1.5))
                                 } else {
                                     Circle()
                                         .fill(Color.green)
-                                        .frame(width: 8.5, height: 8.5)
+                                        .frame(width: 10, height: 10)
                                         .overlay(Circle().strokeBorder(rowCutoutColor, lineWidth: 1.5))
                                 }
                             }
-                            .offset(x: 3, y: 3)
+                            .offset(x: 3.5, y: 3.5)
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 5) {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        HStack(spacing: 6) {
                             Text(skill.name)
-                                .font(.callout.weight(.medium))
+                                .font(.system(size: 14.5, weight: .medium))
                                 .foregroundStyle(isSelected ? Color.white : Color.primary)
                                 .lineLimit(1)
 
                             if hasDrift {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.caption2)
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.orange)
                                     .help("Copies have drifted")
                             }
                         }
 
                         Text(subtitle)
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(isSelected ? Color.white.opacity(0.82) : Color.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 6)
                 }
                 .contentShape(Rectangle())
             }
@@ -870,10 +870,10 @@ private struct LibraryBrowserPane: View {
             )
             .labelsHidden()
             .toggleStyle(.switch)
-            .controlSize(.mini)
+            .controlSize(.small)
             .disabled(!model.canMutateLibrary)
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 4)
         .contextMenu {
             skillContextMenu(skill)
         }
