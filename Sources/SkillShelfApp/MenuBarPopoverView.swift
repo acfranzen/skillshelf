@@ -1,10 +1,16 @@
 import SwiftUI
 import SkillShelfCore
 
-/// Zero-chrome Spotlight-style Menu Bar skill search popover with opt-in side Quick Look.
+/// Zero-chrome Spotlight-style skill search surface shared by the Menu Bar popover and `⌘K` Quick Jump.
 struct MenuBarPopoverView: View {
+    enum Presentation {
+        case menuBar
+        case commandPalette
+    }
+
     @Bindable var model: AppModel
     var updates: AppUpdates? = nil
+    var presentation: Presentation = .menuBar
     var onClosePopover: () -> Void = {}
     var onOpenLibrary: () -> Void
     var onOpenLauncher: () -> Void = {}
@@ -14,17 +20,67 @@ struct MenuBarPopoverView: View {
     @State private var showRawQuickLook: Bool = false
     @State private var hoveredSkillId: String? = nil
     @State private var keyboardScrollToken: Int = 0
+    @State private var paletteSelectedIndex: Int = 0
     @State private var copiedSkillId: String? = nil
     @State private var copiedResetTask: Task<Void, Never>? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var searchText: String {
+        presentation == .menuBar ? model.menuSearchText : model.commandKQuery
+    }
+
+    private var searchTextBinding: Binding<String> {
+        Binding(
+            get: { searchText },
+            set: { newValue in
+                if presentation == .menuBar {
+                    model.menuSearchText = newValue
+                } else {
+                    model.commandKQuery = newValue
+                }
+            }
+        )
+    }
+
     private var items: [Skill] {
-        model.menuFilteredSkills
+        presentation == .menuBar ? model.menuFilteredSkills : model.commandKMatches.map(\.skill)
+    }
+
+    private var selectedIndex: Int {
+        get { presentation == .menuBar ? model.menuSelectedIndex : paletteSelectedIndex }
+    }
+
+    private func setSelectedIndex(_ index: Int) {
+        if presentation == .menuBar {
+            model.menuSelectedIndex = index
+        } else {
+            paletteSelectedIndex = index
+        }
+    }
+
+    private var quickLookSkillId: String? {
+        presentation == .menuBar ? model.menuQuickLookSkillId : model.commandKQuickLookSkillId
+    }
+
+    private func setQuickLookSkillId(_ id: String?) {
+        if presentation == .menuBar {
+            model.menuQuickLookSkillId = id
+        } else {
+            model.commandKQuickLookSkillId = id
+        }
+    }
+
+    private var quickLookSkill: Skill? {
+        if presentation == .menuBar {
+            return model.menuQuickLookSkill
+        }
+        guard let id = model.commandKQuickLookSkillId else { return nil }
+        return items.first(where: { $0.id == id }) ?? model.scanResult.skills.first(where: { $0.id == id })
     }
 
     private var clampedSelectedIndex: Int {
         guard !items.isEmpty else { return 0 }
-        return max(0, min(model.menuSelectedIndex, items.count - 1))
+        return max(0, min(selectedIndex, items.count - 1))
     }
 
     private var activeRowSkill: Skill? {
@@ -33,11 +89,11 @@ struct MenuBarPopoverView: View {
     }
 
     var body: some View {
-        let quickLookSkill = model.menuQuickLookSkill
-        let totalWidth = quickLookSkill != nil
+        let activeQuickLook = quickLookSkill
+        let totalWidth = activeQuickLook != nil
             ? DesktopShellCoordinator.expandedMenuSize.width
             : DesktopShellCoordinator.compactMenuSize.width
-        let totalHeight = quickLookSkill != nil
+        let totalHeight = activeQuickLook != nil
             ? DesktopShellCoordinator.expandedMenuSize.height
             : DesktopShellCoordinator.compactMenuSize.height
 
@@ -45,7 +101,7 @@ struct MenuBarPopoverView: View {
             searchColumn
                 .frame(width: DesktopShellCoordinator.compactMenuSize.width)
 
-            if let skill = quickLookSkill {
+            if let skill = activeQuickLook {
                 Divider()
                 quickLookColumn(skill)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -54,18 +110,33 @@ struct MenuBarPopoverView: View {
         }
         .animation(
             SkillemetryMotion.easeOut(
-                duration: quickLookSkill != nil
+                duration: activeQuickLook != nil
                     ? SkillemetryMotion.panelExpandDuration
                     : SkillemetryMotion.panelCollapseDuration
             ),
-            value: quickLookSkill != nil
+            value: activeQuickLook != nil
         )
-        .frame(width: totalWidth, height: totalHeight)
+        .frame(
+            width: presentation == .menuBar ? totalWidth : nil,
+            height: presentation == .menuBar ? totalHeight : nil
+        )
+        .frame(
+            maxWidth: presentation == .commandPalette ? .infinity : nil,
+            maxHeight: presentation == .commandPalette ? .infinity : nil
+        )
         .onAppear {
             isSearchFocused = true
+            if presentation == .commandPalette {
+                paletteSelectedIndex = 0
+                hoveredSkillId = nil
+            }
         }
         .onDisappear {
             copiedResetTask?.cancel()
+            if presentation == .commandPalette {
+                model.commandKQuery = ""
+                model.commandKQuickLookSkillId = nil
+            }
         }
         .onKeyPress(.downArrow) {
             moveSelection(by: 1)
@@ -76,29 +147,29 @@ struct MenuBarPopoverView: View {
             return .handled
         }
         .onKeyPress(.space) {
-            if model.menuSearchText.isEmpty, let skill = activeRowSkill {
+            if searchText.isEmpty, let skill = activeRowSkill {
                 toggleQuickLook(for: skill)
                 return .handled
             }
             return .ignored
         }
         .onKeyPress(.rightArrow) {
-            if model.menuSearchText.isEmpty, let skill = activeRowSkill, model.menuQuickLookSkillId != skill.id {
-                model.menuQuickLookSkillId = skill.id
+            if searchText.isEmpty, let skill = activeRowSkill, quickLookSkillId != skill.id {
+                setQuickLookSkillId(skill.id)
                 return .handled
             }
             return .ignored
         }
         .onKeyPress(.leftArrow) {
-            if model.menuSearchText.isEmpty, model.menuQuickLookSkillId != nil {
-                model.menuQuickLookSkillId = nil
+            if searchText.isEmpty, quickLookSkillId != nil {
+                setQuickLookSkillId(nil)
                 return .handled
             }
             return .ignored
         }
         .onKeyPress(.escape) {
-            if model.menuQuickLookSkillId != nil {
-                model.menuQuickLookSkillId = nil
+            if quickLookSkillId != nil {
+                setQuickLookSkillId(nil)
             } else {
                 onClosePopover()
             }
@@ -110,21 +181,21 @@ struct MenuBarPopoverView: View {
         guard !items.isEmpty else { return }
         let next = (clampedSelectedIndex + delta + items.count) % items.count
         hoveredSkillId = nil
-        model.menuSelectedIndex = next
+        setSelectedIndex(next)
         keyboardScrollToken &+= 1
-        if model.menuQuickLookSkillId != nil {
-            model.menuQuickLookSkillId = items[next].id
+        if quickLookSkillId != nil {
+            setQuickLookSkillId(items[next].id)
         }
     }
 
     private func toggleQuickLook(for skill: Skill) {
         if let idx = items.firstIndex(where: { $0.id == skill.id }) {
-            model.menuSelectedIndex = idx
+            setSelectedIndex(idx)
         }
-        if model.menuQuickLookSkillId == skill.id {
-            model.menuQuickLookSkillId = nil
+        if quickLookSkillId == skill.id {
+            setQuickLookSkillId(nil)
         } else {
-            model.menuQuickLookSkillId = skill.id
+            setQuickLookSkillId(skill.id)
         }
     }
 
@@ -178,7 +249,7 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            TextField("Search skills…", text: $model.menuSearchText)
+            TextField("Search skills…", text: searchTextBinding)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15, weight: .regular))
                 .focused($isSearchFocused)
@@ -188,10 +259,10 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
-            if !model.menuSearchText.isEmpty {
+            if !searchText.isEmpty {
                 Button {
-                    model.menuSearchText = ""
-                    model.menuSelectedIndex = 0
+                    searchTextBinding.wrappedValue = ""
+                    setSelectedIndex(0)
                     isSearchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -206,7 +277,7 @@ struct MenuBarPopoverView: View {
                 ProgressView()
                     .controlSize(.mini)
             } else {
-                Text(model.menuSearchText.isEmpty ? "\(model.uniqueSkillCount)" : "\(items.count)")
+                Text(searchText.isEmpty ? "\(model.uniqueSkillCount)" : "\(items.count)")
                     .font(.system(size: 11.5, weight: .regular).monospacedDigit())
                     .foregroundStyle(.tertiary)
             }
@@ -223,7 +294,7 @@ struct MenuBarPopoverView: View {
                         ProgressView("Finding skills…")
                             .padding(.vertical, 36)
                     } else if items.isEmpty {
-                        ContentUnavailableView.search(text: model.menuSearchText)
+                        ContentUnavailableView.search(text: searchText)
                             .padding(.vertical, 36)
                     } else {
                         ForEach(Array(items.enumerated()), id: \.element.id) { idx, skill in
@@ -239,9 +310,9 @@ struct MenuBarPopoverView: View {
                     proxy.scrollTo(skill.id)
                 }
             }
-            .onChange(of: model.menuSearchText) { _, _ in
+            .onChange(of: searchText) { _, _ in
                 hoveredSkillId = nil
-                model.menuSelectedIndex = 0
+                setSelectedIndex(0)
                 if let first = items.first {
                     proxy.scrollTo(first.id, anchor: .top)
                 }
@@ -250,7 +321,7 @@ struct MenuBarPopoverView: View {
     }
 
     private func spotlightSkillRow(_ skill: Skill, index: Int) -> some View {
-        let isQuickLooking = model.menuQuickLookSkillId == skill.id
+        let isQuickLooking = quickLookSkillId == skill.id
         let isHovered = hoveredSkillId == skill.id
         let isSelected = hoveredSkillId == nil ? (index == clampedSelectedIndex) : isHovered
         let isCopied = copiedSkillId == skill.id
@@ -392,33 +463,47 @@ struct MenuBarPopoverView: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 2) {
-                Button {
-                    onOpenLibrary()
-                } label: {
-                    Image(systemName: "macwindow")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-                .accessibilityLabel("Open SkillShelf Window")
-                .help("Open Library Window (⌘⇧L)")
+            if presentation == .menuBar {
+                HStack(spacing: 2) {
+                    Button {
+                        onOpenLibrary()
+                    } label: {
+                        Image(systemName: "macwindow")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                    .accessibilityLabel("Open SkillShelf Window")
+                    .help("Open Library Window (⌘⇧L)")
 
-                Button {
-                    onOpenSettings()
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                    .keyboardShortcut(",", modifiers: [.command])
+                    .accessibilityLabel("Settings")
+                    .help("Settings (⌘,)")
                 }
-                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
-                .keyboardShortcut(",", modifiers: [.command])
-                .accessibilityLabel("Settings")
-                .help("Settings (⌘,)")
+            } else {
+                Button {
+                    if quickLookSkillId != nil {
+                        setQuickLookSkillId(nil)
+                    } else {
+                        onClosePopover()
+                    }
+                } label: {
+                    keyHint("Esc", "Close")
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
             }
         }
         .padding(.horizontal, 12)
@@ -469,7 +554,7 @@ struct MenuBarPopoverView: View {
                 .frame(width: 108)
 
                 Button {
-                    model.menuQuickLookSkillId = nil
+                    setQuickLookSkillId(nil)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
@@ -530,7 +615,7 @@ struct MenuBarPopoverView: View {
 
                 Spacer(minLength: 4)
 
-                Button("Open in Window") {
+                Button(presentation == .menuBar ? "Open in Window" : "Open Skill") {
                     openSkillInFullWindow(skill)
                 }
                 .buttonStyle(.bordered)
