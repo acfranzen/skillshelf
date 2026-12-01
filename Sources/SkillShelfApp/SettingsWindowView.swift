@@ -90,10 +90,26 @@ struct SettingsWindowView: View {
                 if let updates {
                     Divider().padding(.leading, 14)
 
-                    settingsRow(
-                        title: "Software Updates",
-                        subtitle: updates.hint
-                    ) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Software Updates")
+                                    .font(.callout.weight(.medium))
+                                if let versionBadge = appVersionBadge {
+                                    Text(versionBadge)
+                                        .font(.caption2.monospaced().weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.quaternary, in: Capsule())
+                                }
+                            }
+                            Text(updatesSubtitle(for: updates))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
                         Button(updates.title) {
                             updates.performAction()
                         }
@@ -101,6 +117,8 @@ struct SettingsWindowView: View {
                         .controlSize(.small)
                         .disabled(!updates.enabled)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
                 }
             }
 
@@ -118,10 +136,11 @@ struct SettingsWindowView: View {
             }
 
             HStack {
-                Text("\(model.uniqueSkillCount) skills indexed")
+                Text(footerMetadataText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+                    .textSelection(.enabled)
                 Spacer()
                 Button("Quit SkillShelf") {
                     NSApplication.shared.terminate(nil)
@@ -243,6 +262,35 @@ struct SettingsWindowView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var appVersionBadge: String? {
+        let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? (updates?.installedVersion.isEmpty == false ? updates?.installedVersion : nil)
+        guard let short else { return nil }
+        return "v\(short)"
+    }
+
+    private var footerMetadataText: String {
+        let skillsText = "\(model.uniqueSkillCount) skills indexed"
+        let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? (updates?.installedVersion.isEmpty == false ? updates?.installedVersion : nil)
+        let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        guard let short else { return skillsText }
+        let versionPart = build.map { "v\(short) (\($0))" } ?? "v\(short)"
+        return "\(versionPart) · \(skillsText)"
+    }
+
+    private func updatesSubtitle(for updates: AppUpdates) -> String {
+        switch updates.status {
+        case .idle, .current:
+            return "\(updates.hint) · \(updates.channelLabel)"
+        case .checking, .available, .installing, .failed:
+            return updates.hint
         }
     }
 
