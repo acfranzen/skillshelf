@@ -7,6 +7,7 @@ import SkillShelfCore
 public enum SidebarSelection: Hashable {
     case all
     case attention
+    case discover
     case set(String)
     case app(String, subStoreKey: String? = nil)
     case repo(String, harnessKey: String? = nil)
@@ -219,8 +220,12 @@ public final class AppModel {
     public var sidebarSelection: SidebarSelection = .all {
         didSet {
             if sidebarSelection != oldValue {
-                rebuildFilteredContent()
-                ensureValidSelection()
+                if sidebarSelection == .discover {
+                    ensureDiscoverLoaded()
+                } else {
+                    rebuildFilteredContent()
+                    ensureValidSelection()
+                }
             }
         }
     }
@@ -238,7 +243,7 @@ public final class AppModel {
     }
     public var sortOrder: SkillSortOrder = .nameAsc {
         didSet {
-            if sortOrder != oldValue && sidebarSelection != .attention {
+            if sortOrder != oldValue && sidebarSelection != .attention && sidebarSelection != .discover {
                 flatCollapsedSkills = Self.sortCollapsed(flatCollapsedSkills, by: sortOrder)
                 if filteredGroupsReuseFlat {
                     groupedBrowserContent.standalone = flatCollapsedSkills
@@ -248,6 +253,23 @@ public final class AppModel {
             }
         }
     }
+
+    // skills.sh Marketplace Discover state
+    public var discoverQuery: String = ""
+    public var discoverActiveTopic: String? = nil
+    public var discoverResults: [SkillsShCatalogSkill] = []
+    public var selectedDiscoverSkillId: String? = nil
+    public var isSearchingDiscover: Bool = false
+    public var discoverError: String? = nil
+    public var discoverPreviews: [String: SkillsShSkillPreview] = [:]
+    public var discoverPreviewErrors: [String: String] = [:]
+    public var loadingDiscoverPreviewId: String? = nil
+    public var installingDiscoverSkillIds: Set<String> = []
+    public var discoverSelectedHarnesses: Set<String> = []
+    @ObservationIgnored private var discoverSearchTask: Task<Void, Never>?
+    @ObservationIgnored private var discoverPreviewTask: Task<Void, Never>?
+    @ObservationIgnored private var didLoadInitialDiscover = false
+    @ObservationIgnored private var didInitDiscoverHarnesses = false
 
     // Precomputed scan & filter caches for O(1) view rendering
     typealias SkillEntry = (skill: Skill, locationCount: Int)
@@ -739,7 +761,7 @@ public final class AppModel {
     }
 
     private func rebuildFilteredContent() {
-        guard sidebarSelection != .attention else { return }
+        guard sidebarSelection != .attention && sidebarSelection != .discover else { return }
         let query = Self.normalizedQuery(searchText)
         if sidebarSelection == .all && query.isEmpty {
             filteredRawSkills = scanResult.skills
@@ -943,7 +965,7 @@ public final class AppModel {
         let repos = detectedRepos
 
         switch sidebarSelection {
-        case .attention:
+        case .attention, .discover:
             return []
 
         case .set(let setId):
@@ -1066,6 +1088,16 @@ public final class AppModel {
 
         case .attention:
             return ("Flagged", "\(issues.count) issue\(issues.count == 1 ? "" : "s")")
+
+        case .discover:
+            let trimmed = discoverQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isSearchingDiscover && discoverResults.isEmpty {
+                return ("Discover", "Searching skills.sh…")
+            }
+            if !trimmed.isEmpty {
+                return ("Discover", "skills.sh · \(discoverResults.count) result\(discoverResults.count == 1 ? "" : "s") for “\(trimmed)”")
+            }
+            return ("Discover", "skills.sh · \(discoverResults.count) popular skills")
 
         case .all:
             return ("All Skills", "\(uniqueSkillCount) skills · \(scanResult.apps.count) harnesses")
@@ -2274,6 +2306,268 @@ public final class AppModel {
     public func openSkillemetryHub() {
         if let url = URL(string: "http://localhost:7545/") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - skills.sh Marketplace Discover
+
+    public static let discoverTopics: [(label: String, query: String?)] = [
+        ("Popular", nil),
+        ("Design", "design"),
+        ("React", "react"),
+        ("Swift", "swift"),
+        ("Next.js", "nextjs"),
+        ("Testing", "test"),
+        ("Browser", "browser"),
+        ("PDF & Docs", "pdf"),
+        ("Agents", "agent"),
+        ("Security", "security"),
+        ("Database", "sql")
+    ]
+
+    public var selectedDiscoverSkill: SkillsShCatalogSkill? {
+        if let id = selectedDiscoverSkillId,
+           let match = discoverResults.first(where: { $0.id == id }) {
+            return match
+        }
+        return discoverResults.first
+    }
+
+    private static let discoverHarnessesDefaultsKey = "skillshelf.discover.selectedLinkHarnesses"
+
+    public var localInstallableHarnesses: [DetectedApp] {
+        scanResult.apps
+            .filter { $0.exists && $0.deliveryKind == .localDir && !HarnessCatalog.cloudExportHarnessKeys.contains($0.key) }
+            .sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+    }
+
+    public var discoverLinkableHarnesses: [DetectedApp] {
+        localInstallableHarnesses.filter { !HarnessCatalog.nativeSharedAgentsApps.contains($0.key) }
+    }
+
+    public var discoverAutoHarnesses: [DetectedApp] {
+        localInstallableHarnesses.filter { HarnessCatalog.nativeSharedAgentsApps.contains($0.key) }
+    }
+
+    public var discoverTotalEnabledHarnessCount: Int {
+        let linkableKeys = Set(discoverLinkableHarnesses.map(\.key))
+        let selectedLinkCount = discoverSelectedHarnesses.intersection(linkableKeys).count
+        return discoverAutoHarnesses.count + selectedLinkCount
+    }
+
+    public func isCatalogSkillInstalled(_ skill: SkillsShCatalogSkill) -> Bool {
+        installedSkillForCatalog(skill) != nil
+    }
+
+    public func installedSkillForCatalog(_ skill: SkillsShCatalogSkill) -> Skill? {
+        let key = skill.skillId.lowercased()
+        guard let matches = scanCaches.variantsBySlug[key], !matches.isEmpty else { return nil }
+        return matches.min { ShelfHierarchyAnalyzer.rankSkillCopy($0) < ShelfHierarchyAnalyzer.rankSkillCopy($1) }
+    }
+
+    public func ensureDiscoverLoaded() {
+        initializeDiscoverHarnessesIfNeeded()
+        if !didLoadInitialDiscover {
+            didLoadInitialDiscover = true
+            scheduleDiscoverSearch(query: discoverQuery, immediate: true)
+        }
+    }
+
+    private func initializeDiscoverHarnessesIfNeeded() {
+        guard !didInitDiscoverHarnesses else { return }
+        let linkable = discoverLinkableHarnesses.map(\.key)
+        guard !localInstallableHarnesses.isEmpty else { return }
+        if let saved = UserDefaults.standard.stringArray(forKey: Self.discoverHarnessesDefaultsKey) {
+            discoverSelectedHarnesses = Set(saved).intersection(Set(linkable))
+        } else {
+            discoverSelectedHarnesses = Set(linkable)
+        }
+        didInitDiscoverHarnesses = true
+    }
+
+    private func persistDiscoverHarnesses() {
+        UserDefaults.standard.set(Array(discoverSelectedHarnesses).sorted(), forKey: Self.discoverHarnessesDefaultsKey)
+    }
+
+    public func updateDiscoverQuery(_ newQuery: String) {
+        discoverQuery = newQuery
+        let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let active = discoverActiveTopic, active.lowercased() != trimmed.lowercased() {
+            discoverActiveTopic = nil
+        }
+        scheduleDiscoverSearch(query: newQuery, immediate: trimmed.isEmpty)
+    }
+
+    public func selectDiscoverTopic(_ query: String?) {
+        discoverActiveTopic = query
+        discoverQuery = query ?? ""
+        scheduleDiscoverSearch(query: discoverQuery, immediate: true)
+    }
+
+    public func scheduleDiscoverSearch(query: String, immediate: Bool = false) {
+        discoverSearchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let client = skillsShClient
+
+        discoverSearchTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(240))
+            }
+            guard !Task.isCancelled, let self else { return }
+
+            if trimmed.count == 1 {
+                return
+            }
+
+            isSearchingDiscover = true
+            discoverError = nil
+
+            do {
+                let response: SkillsShSearchResponse
+                if trimmed.isEmpty {
+                    response = try await client.fetchPopularCatalog(limit: 36)
+                } else {
+                    response = try await client.searchCatalog(query: trimmed, limit: 40)
+                }
+                guard !Task.isCancelled else { return }
+                discoverResults = response.skills
+                isSearchingDiscover = false
+
+                if let current = selectedDiscoverSkillId,
+                   response.skills.contains(where: { $0.id == current }) {
+                    if let skill = response.skills.first(where: { $0.id == current }) {
+                        loadDiscoverPreviewIfNeeded(for: skill)
+                    }
+                } else if let first = response.skills.first {
+                    selectedDiscoverSkillId = first.id
+                    loadDiscoverPreviewIfNeeded(for: first)
+                } else {
+                    selectedDiscoverSkillId = nil
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                isSearchingDiscover = false
+                discoverError = error.localizedDescription
+            }
+        }
+    }
+
+    public func selectDiscoverSkill(_ skill: SkillsShCatalogSkill) {
+        selectedDiscoverSkillId = skill.id
+        loadDiscoverPreviewIfNeeded(for: skill)
+    }
+
+    public func loadDiscoverPreviewIfNeeded(for skill: SkillsShCatalogSkill, force: Bool = false) {
+        if !force, discoverPreviews[skill.id] != nil {
+            loadingDiscoverPreviewId = nil
+            return
+        }
+        discoverPreviewTask?.cancel()
+        loadingDiscoverPreviewId = skill.id
+        discoverPreviewErrors[skill.id] = nil
+        let client = skillsShClient
+
+        discoverPreviewTask = Task { [weak self] in
+            do {
+                let preview = try await client.fetchCatalogSkillPreview(for: skill)
+                guard !Task.isCancelled, let self else { return }
+                discoverPreviews[skill.id] = preview
+                if loadingDiscoverPreviewId == skill.id {
+                    loadingDiscoverPreviewId = nil
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                discoverPreviewErrors[skill.id] = error.localizedDescription
+                if loadingDiscoverPreviewId == skill.id {
+                    loadingDiscoverPreviewId = nil
+                }
+            }
+        }
+    }
+
+    public func toggleDiscoverHarness(_ harnessKey: String) {
+        initializeDiscoverHarnessesIfNeeded()
+        if discoverSelectedHarnesses.contains(harnessKey) {
+            discoverSelectedHarnesses.remove(harnessKey)
+        } else {
+            discoverSelectedHarnesses.insert(harnessKey)
+        }
+        persistDiscoverHarnesses()
+    }
+
+    public func setAllDiscoverLinkHarnesses(_ enabled: Bool) {
+        initializeDiscoverHarnessesIfNeeded()
+        if enabled {
+            discoverSelectedHarnesses = Set(discoverLinkableHarnesses.map(\.key))
+        } else {
+            discoverSelectedHarnesses.removeAll()
+        }
+        persistDiscoverHarnesses()
+    }
+
+    public func installDiscoverSkill(_ skill: SkillsShCatalogSkill) async {
+        guard !installingDiscoverSkillIds.contains(skill.id) else { return }
+        initializeDiscoverHarnessesIfNeeded()
+        installingDiscoverSkillIds.insert(skill.id)
+        defer { installingDiscoverSkillIds.remove(skill.id) }
+
+        onToast?(NotchToastPayload(
+            title: "Installing \(skill.name)…",
+            subtitle: "Downloading from \(skill.source)",
+            symbol: "arrow.down.circle.fill",
+            isLoading: true
+        ))
+
+        await pauseVersionWorkForLibraryWrite()
+        watcher?.suppressNextEvents(for: 2.5)
+
+        let preview = discoverPreviews[skill.id]
+        let harnesses = Array(discoverSelectedHarnesses)
+        let apps = scanResult.apps
+        let client = skillsShClient
+
+        do {
+            let result = try await client.installCatalogSkill(
+                skill,
+                preview: preview,
+                linkHarnesses: harnesses,
+                scanApps: apps
+            )
+            cachedVersionSummaries[result.slug.lowercased()] = result.versionSummary
+            versionRevision += 1
+            onToast?(NotchToastPayload(
+                title: "Installing \(skill.name)…",
+                subtitle: "Refreshing Library…",
+                symbol: "arrow.down.circle.fill",
+                isLoading: true
+            ))
+            await refreshScan(reason: .mutation)
+            recordActivity(MenuActivityItem(
+                kind: .newSkill,
+                title: "Installed \(skill.name)",
+                subtitle: "skills.sh · \(skill.source)"
+            ))
+            onToast?(NotchToastPayload(
+                title: "Installed \(skill.name)",
+                subtitle: "skills.sh · \(skill.source)",
+                symbol: "checkmark.circle.fill"
+            ))
+        } catch {
+            onToast?(NotchToastPayload(
+                title: "Install Failed",
+                subtitle: error.localizedDescription,
+                symbol: "exclamationmark.triangle.fill",
+                isWarning: true
+            ))
+        }
+    }
+
+    public func openInstalledCatalogSkill(_ skill: SkillsShCatalogSkill) {
+        guard let installed = installedSkillForCatalog(skill) else { return }
+        sidebarSelection = .all
+        selectedSkillId = installed.id
+        if browserLayoutMode == .cards {
+            isInspectorPresented = true
         }
     }
 }

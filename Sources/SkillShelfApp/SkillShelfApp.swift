@@ -160,6 +160,10 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
         flaggedItem.target = self
         viewMenu.addItem(flaggedItem)
 
+        let discoverItem = NSMenuItem(title: "Discover (skills.sh)", action: #selector(showDiscoverView), keyEquivalent: "4")
+        discoverItem.target = self
+        viewMenu.addItem(discoverItem)
+
         viewMenu.addItem(.separator())
 
         let inspectorItem = NSMenuItem(title: "Toggle Skill Inspector", action: #selector(toggleInspectorAction), keyEquivalent: "i")
@@ -212,19 +216,24 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showCardsView() {
-        if model.sidebarSelection == .attention { model.sidebarSelection = .all }
+        if model.sidebarSelection == .attention || model.sidebarSelection == .discover { model.sidebarSelection = .all }
         model.browserLayoutMode = .cards
         shell.showLibraryWindow()
     }
 
     @objc private func showListView() {
-        if model.sidebarSelection == .attention { model.sidebarSelection = .all }
+        if model.sidebarSelection == .attention || model.sidebarSelection == .discover { model.sidebarSelection = .all }
         model.browserLayoutMode = .list
         shell.showLibraryWindow()
     }
 
     @objc private func showFlaggedView() {
         model.sidebarSelection = .attention
+        shell.showLibraryWindow()
+    }
+
+    @objc private func showDiscoverView() {
+        model.sidebarSelection = .discover
         shell.showLibraryWindow()
     }
 
