@@ -84,11 +84,6 @@ struct SkillDetailPane: View {
 
             Divider()
 
-            if allVariants.count > 1 {
-                viewedCopyBar
-                Divider()
-            }
-
             GeometryReader { geometry in
                 if geometry.size.width >= 740 {
                     HStack(alignment: .top, spacing: 28) {
@@ -129,6 +124,39 @@ struct SkillDetailPane: View {
     // MARK: - Top Header Bar
 
     private var topHeaderBar: some View {
+        let variants = allVariants
+        return Group {
+            if variants.count > 1 && skill.invalid != true {
+                ViewThatFits(in: .horizontal) {
+                    headerRow(variants: variants, fitsIdentity: true)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        headerIdentity(variants: variants)
+                        versionHeaderControls
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                headerRow(variants: variants)
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 18)
+        .background(.bar)
+    }
+
+    private func headerRow(variants: [Skill], fitsIdentity: Bool = false) -> some View {
+        HStack(spacing: 14) {
+            headerIdentity(variants: variants)
+                .fixedSize(horizontal: fitsIdentity, vertical: false)
+
+            Spacer(minLength: 12)
+
+            if skill.invalid != true { versionHeaderControls }
+        }
+    }
+
+    private func headerIdentity(variants: [Skill]) -> some View {
         HStack(alignment: .center, spacing: 14) {
             skillIconBadge
 
@@ -139,6 +167,10 @@ struct SkillDetailPane: View {
                     .lineLimit(1)
 
                 HStack(spacing: 6) {
+                    if variants.count > 1 {
+                        viewedCopyPicker(variants)
+                            .layoutPriority(1)
+                    }
                     if let repo = repoInfo {
                         repoScopePill(repo)
                     } else if versionSummary.isForkedFromSkillsSh {
@@ -157,7 +189,7 @@ struct SkillDetailPane: View {
                                 .fontWeight(.medium)
                         }
                         .foregroundStyle(colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
-                    } else {
+                    } else if variants.count <= 1 {
                         Text(skill.store.label)
                             .fontWeight(.medium)
                     }
@@ -171,14 +203,7 @@ struct SkillDetailPane: View {
                 .lineLimit(1)
                 .help(PathUtils.toTilde(skill.realPath, home: model.store.userHome))
             }
-
-            Spacer(minLength: 12)
-
-            if skill.invalid != true { versionHeaderControls }
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 18)
-        .background(.bar)
     }
 
     // MARK: - Invisible Versioning Header Controls (Publish + History)
@@ -810,26 +835,20 @@ struct SkillDetailPane: View {
 
     // MARK: - Installed copies
 
-    private var viewedCopyBar: some View {
-        HStack {
-            Picker("Viewing", selection: Binding(
-                get: { skill.id },
-                set: { model.selectedSkillId = $0 }
-            )) {
-                ForEach(allVariants) { variant in
-                    let repo = ShelfHierarchyAnalyzer.skillRepoInfo(for: variant, apps: model.scanResult.apps, home: model.store.userHome)
-                    Text(repo.map { "\($0.name) (\($0.scopeDir))" } ?? variant.store.label)
-                        .tag(variant.id)
-                }
+    private func viewedCopyPicker(_ variants: [Skill]) -> some View {
+        Picker("Viewing", selection: Binding(
+            get: { skill.id },
+            set: { model.selectedSkillId = $0 }
+        )) {
+            ForEach(variants) { variant in
+                let repo = ShelfHierarchyAnalyzer.skillRepoInfo(for: variant, apps: model.scanResult.apps, home: model.store.userHome)
+                Text(repo.map { "\($0.name) (\($0.scopeDir))" } ?? variant.store.label)
+                    .tag(variant.id)
             }
-            .fixedSize()
-            .help(PathUtils.toTilde(skill.realPath, home: model.store.userHome))
-
-            Spacer()
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 8)
-        .background(cardSurfaceColor)
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .controlSize(.small)
     }
 
     private var copyReviewCards: some View {
