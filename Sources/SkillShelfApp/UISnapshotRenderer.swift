@@ -69,11 +69,11 @@ enum UISnapshotRenderer {
             model.activeDiffContext = nil
         }
 
-        // 6. Menu Bar Liquid Glass Popover (Compact + Expanded Quick Look)
+        // 6. Menu Bar Liquid Glass Popover (Compact Light, Compact Dark, Expanded Quick Look Dark, Settings Dark)
         model.menuQuickLookSkillId = nil
         model.isMenuFeedExpanded = false
         await captureFloatingPanelSnapshot(
-            MenuBarPopoverView(model: model, onOpenLibrary: {}, onOpenLauncher: {})
+            MenuBarPopoverView(model: model, onOpenLibrary: {}, onOpenLauncher: {}, onOpenSettings: {})
                 .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous)),
             panelSize: CGSize(
                 width: DesktopShellCoordinator.compactMenuSize.width,
@@ -83,11 +83,21 @@ enum UISnapshotRenderer {
             to: "\(outputDir)/06-menubar-glass.png"
         )
 
+        await captureFloatingPanelSnapshot(
+            MenuBarPopoverView(model: model, onOpenLibrary: {}, onOpenLauncher: {}, onOpenSettings: {})
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous)),
+            panelSize: CGSize(
+                width: DesktopShellCoordinator.compactMenuSize.width,
+                height: DesktopShellCoordinator.compactMenuSize.height
+            ),
+            appearance: .darkAqua,
+            to: "\(outputDir)/06a-menubar-dark.png"
+        )
+
         if let qlSkill = model.menuFilteredSkills.first {
             model.menuQuickLookSkillId = qlSkill.id
-            model.isMenuPinned = true
             await captureFloatingPanelSnapshot(
-                MenuBarPopoverView(model: model, onOpenLibrary: {}, onOpenLauncher: {})
+                MenuBarPopoverView(model: model, onOpenLibrary: {}, onOpenLauncher: {}, onOpenSettings: {})
                     .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous)),
                 panelSize: CGSize(
                     width: DesktopShellCoordinator.expandedMenuSize.width,
@@ -97,8 +107,15 @@ enum UISnapshotRenderer {
                 to: "\(outputDir)/06b-menubar-quicklook-dark.png"
             )
             model.menuQuickLookSkillId = nil
-            model.isMenuPinned = false
         }
+
+        await captureFloatingPanelSnapshot(
+            SettingsWindowView(model: model, onOpenLibrary: {}, onOpenFlaggedTriage: {}),
+            panelSize: CGSize(width: 460, height: 344),
+            cornerRadius: 14,
+            appearance: .darkAqua,
+            to: "\(outputDir)/06c-settings-dark.png"
+        )
 
         // 7. Spotlight `⌘⇧S` Liquid Glass Launcher (Dark Mode)
         await captureFloatingPanelSnapshot(

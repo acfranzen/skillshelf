@@ -23,6 +23,44 @@ public final class FSEventsWatcher: @unchecked Sendable {
         }
     }
 
+    private static let ignoredEventDirs: Set<String> = [
+        "brain", ".system_generated", "logs", "tasks", "transcripts",
+        "conversations", "history", "chat-history", "sessions",
+        "projects", "node_modules", ".git", ".next", ".cache", "cache",
+        "caches", "cacheddata", "code cache", "gpucache", "dawncache",
+        "blob_storage", ".tempmediastorage", ".user_uploaded",
+        ".claude-worktrees", "worktrees", ".skillemetry"
+    ]
+
+    private static let ignoredEventExtensions: Set<String> = [
+        "sqlite", "sqlite-wal", "sqlite-shm", "db", "db-wal", "db-shm",
+        "jsonl", "log", "lock", "pb", "tmp", "swp", "swo", "bak"
+    ]
+
+    public static func isMeaningfulEventPath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        if path.contains("/.skillemetry/") || path.hasSuffix("/.skillemetry") || path.contains(".tmp.") {
+            return false
+        }
+
+        let nsPath = path as NSString
+        let fileName = nsPath.lastPathComponent.lowercased()
+        if fileName == ".ds_store" || fileName.hasPrefix("._") {
+            return false
+        }
+        let ext = nsPath.pathExtension.lowercased()
+        if !ext.isEmpty && ignoredEventExtensions.contains(ext) {
+            return false
+        }
+
+        for component in nsPath.pathComponents where component != "/" && component != "." {
+            if ignoredEventDirs.contains(component.lowercased()) {
+                return false
+            }
+        }
+        return true
+    }
+
     public func watch(paths: [String], home: String? = nil) {
         let resolvedHome = PathUtils.homeDirectory(override: home)
         let validPaths = Array(
@@ -30,13 +68,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
                 paths
                     .map { PathUtils.expandTilde($0, home: resolvedHome) }
                     .filter { path in
-                        guard !path.isEmpty else { return false }
-                        if path.contains("/.skillemetry/shelf/index.json") ||
-                            path.contains("/.next") ||
-                            path.contains("/node_modules") ||
-                            path.contains("/brain") {
-                            return false
-                        }
+                        guard Self.isMeaningfulEventPath(path) else { return false }
                         var isDir: ObjCBool = false
                         return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
                     }
@@ -116,17 +148,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
 
     private func handleRawEvents(_ rawPaths: [String]) {
         guard Date() >= suppressUntil else { return }
-        let meaningful = rawPaths.filter { path in
-            if path.contains("/.DS_Store") ||
-                path.contains("/.git/") ||
-                path.contains("/node_modules/") ||
-                path.contains("/.next/") ||
-                path.contains("/.skillemetry/shelf/index.json") ||
-                path.contains(".tmp.") {
-                return false
-            }
-            return true
-        }
+        let meaningful = rawPaths.filter { Self.isMeaningfulEventPath($0) }
         guard !meaningful.isEmpty else { return }
 
         debounceWorkItem?.cancel()

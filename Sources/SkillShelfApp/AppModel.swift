@@ -448,6 +448,7 @@ public final class AppModel {
     }
 
     private func handleFileSystemEvents(_ paths: [String]) async {
+        guard !isSyncing, !isWritingSkillFiles, !isScanning else { return }
         let prevIssueIds = Set(issues.map(\.id))
         let prevSlugs = Set(scanResult.skills.map { $0.slug.lowercased() })
 
@@ -1421,6 +1422,7 @@ public final class AppModel {
             }
         }
         syncProgressID = nil
+        watcher?.suppressNextEvents(for: 2.2)
         if showProgress { showSyncPhase(.refreshingLibrary) }
         await publishCatalog(outcome.result, stateRevision: revision, libraryRevision: libraryRevision)
         didCompleteFirstScan = true

@@ -1,22 +1,20 @@
 import SwiftUI
 import SkillShelfCore
 
-/// CodexBar-inspired anchored Topbar Search + Expandable Quick Look + Alerts Popover hosted inside `NSGlassEffectView`.
+/// Zero-chrome Spotlight-style Menu Bar skill search popover with opt-in side Quick Look.
 struct MenuBarPopoverView: View {
     @Bindable var model: AppModel
     var updates: AppUpdates? = nil
     var onClosePopover: () -> Void = {}
     var onOpenLibrary: () -> Void
-    var onOpenLauncher: () -> Void
+    var onOpenLauncher: () -> Void = {}
+    var onOpenSettings: () -> Void = {}
 
     @FocusState private var isSearchFocused: Bool
     @State private var showRawQuickLook: Bool = false
-    @State private var copiedPromptFeedback: Bool = false
+    @State private var copiedSkillId: String? = nil
+    @State private var copiedResetTask: Task<Void, Never>? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var topToggleApps: [DetectedApp] {
-        Array(model.primaryHarnesses.prefix(4))
-    }
 
     private var items: [Skill] {
         model.menuFilteredSkills
@@ -42,23 +40,30 @@ struct MenuBarPopoverView: View {
             : DesktopShellCoordinator.compactMenuSize.height
 
         HStack(spacing: 0) {
-            leftSearchColumn
+            searchColumn
                 .frame(width: DesktopShellCoordinator.compactMenuSize.width)
 
             if let skill = quickLookSkill {
                 Divider()
                 quickLookColumn(skill)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 6)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 8)))
             }
         }
         .animation(
-            SkillemetryMotion.easeOut(duration: quickLookSkill != nil ? SkillemetryMotion.panelExpandDuration : SkillemetryMotion.panelCollapseDuration),
+            SkillemetryMotion.easeOut(
+                duration: quickLookSkill != nil
+                    ? SkillemetryMotion.panelExpandDuration
+                    : SkillemetryMotion.panelCollapseDuration
+            ),
             value: quickLookSkill != nil
         )
         .frame(width: totalWidth, height: totalHeight)
         .onAppear {
             isSearchFocused = true
+        }
+        .onDisappear {
+            copiedResetTask?.cancel()
         }
         .onKeyPress(.downArrow) {
             moveSelection(by: 1)
@@ -119,6 +124,23 @@ struct MenuBarPopoverView: View {
         }
     }
 
+    private func copyPrompt(for skill: Skill) {
+        model.copyToPasteboard(skill.prompt, label: "Prompt")
+        copiedResetTask?.cancel()
+        withAnimation(SkillemetryMotion.easeOut(duration: 0.14)) {
+            copiedSkillId = skill.id
+        }
+        copiedResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1250))
+            guard !Task.isCancelled else { return }
+            withAnimation(SkillemetryMotion.easeOut(duration: 0.14)) {
+                if copiedSkillId == skill.id {
+                    copiedSkillId = nil
+                }
+            }
+        }
+    }
+
     private func openSkillInFullWindow(_ skill: Skill) {
         if model.sidebarSelection == .attention {
             model.sidebarSelection = .all
@@ -128,123 +150,33 @@ struct MenuBarPopoverView: View {
         onOpenLibrary()
     }
 
-    // MARK: - Left Compact Column (436pt)
+    // MARK: - Spotlight Search Column (416pt)
 
-    private var leftSearchColumn: some View {
+    private var searchColumn: some View {
         VStack(spacing: 0) {
-            headerSection
+            searchStrip
             Divider()
-
-            searchField
-            Divider()
-
-            if !model.issues.isEmpty || !model.recentActivities.isEmpty {
-                alertsAndRecentSection
-                Divider()
-            }
-
-            if let sets = model.state.skillSets, !sets.isEmpty {
-                skillSetsStrip(sets)
-                Divider()
-            }
 
             skillsList
-            Divider()
 
             if let updates {
-                if case .available = updates.status {
-                    Button { updates.performAction() } label: {
-                        Label(updates.title, systemImage: "arrow.down.circle.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .accessibilityIdentifier("skillshelf.installUpdate")
-                    .buttonStyle(.borderedProminent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                } else if case .failed(let message) = updates.status {
-                    Text(message).font(.caption).padding(.horizontal, 12).padding(.vertical, 4)
-                } else if updates.status == .installing {
-                    Text(updates.title).font(.caption).padding(.vertical, 5)
-                }
+                updateBanner(updates)
             }
 
-            footerSection
+            Divider()
+            footerRail
         }
     }
 
-    private var headerSection: some View {
-        HStack(spacing: 9) {
-            FlightNodeAppIconView(size: 26)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text("SkillShelf")
-                    .font(.headline)
-                    .lineLimit(1)
-                Text(model.syncProgress ?? model.pendingMutation ?? (model.isScanning ? model.rescanActionTitle : "\(model.uniqueSkillCount) skills · \(model.scanResult.summary.totalApps) harnesses"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .layoutPriority(0)
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 5) {
-                Button {
-                    Task { await model.refreshScan(reason: .manual) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.isScanning || model.isSyncing)
-                .accessibilityLabel(model.rescanActionTitle)
-                .help(model.rescanActionHelp)
-
-                Button {
-                    model.syncNow()
-                } label: {
-                    Label(model.syncActionTitle, systemImage: "arrow.triangle.2.circlepath")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!model.canMutateLibrary || model.isFindingSkills)
-                .help(model.syncActionHelp)
-
-                Button {
-                    model.isMenuPinned.toggle()
-                } label: {
-                    Image(systemName: model.isMenuPinned ? "pin.fill" : "pin")
-                        .foregroundStyle(model.isMenuPinned ? Color.accentColor : Color.primary)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help(model.isMenuPinned ? "Pinned — stays floating over other apps" : "Pin popover open above other apps")
-
-                Button {
-                    onOpenLibrary()
-                } label: {
-                    Label("Window", systemImage: "macwindow")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Open full SkillShelf Window (⌘⇧L)")
-            }
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 8) {
+    private var searchStrip: some View {
+        HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.subheadline)
+                .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            TextField("Search skills, harnesses, or folders…", text: $model.menuSearchText)
+            TextField("Search skills…", text: $model.menuSearchText)
                 .textFieldStyle(.plain)
-                .font(.callout)
+                .font(.system(size: 15, weight: .regular))
                 .focused($isSearchFocused)
                 .onSubmit {
                     if let skill = activeRowSkill {
@@ -255,246 +187,48 @@ struct MenuBarPopoverView: View {
             if !model.menuSearchText.isEmpty {
                 Button {
                     model.menuSearchText = ""
+                    model.menuSelectedIndex = 0
+                    isSearchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.subheadline)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                .accessibilityLabel("Clear search")
             }
 
-            if let skill = activeRowSkill {
-                Button {
-                    toggleQuickLook(for: skill)
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: model.menuQuickLookSkillId == skill.id ? "sidebar.right" : "eye")
-                            .font(.caption2)
-                        Text(model.menuQuickLookSkillId == skill.id ? "Hide" : "Look")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(model.menuQuickLookSkillId == skill.id ? Color.accentColor : Color.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Quick Look preview (Space)")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    private var alertsAndRecentSection: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button {
-                    let expanding = !model.isMenuFeedExpanded
-                    withAnimation(SkillemetryMotion.disclosure(expanding: expanding, reduceMotion: reduceMotion)) {
-                        model.isMenuFeedExpanded = expanding
-                    }
-                } label: {
-                    HStack(spacing: 7) {
-                        if !model.issues.isEmpty {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                                .font(.caption)
-                            Text("\(model.issues.count) Flagged")
-                                .font(.caption.weight(.semibold))
-                            if !model.recentActivities.isEmpty {
-                                Text("· \(model.recentActivities.count) Recent")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else {
-                            Image(systemName: "bell.fill")
-                                .foregroundStyle(.secondary)
-                                .font(.caption)
-                            Text("\(model.recentActivities.count) Recent")
-                                .font(.caption.weight(.medium))
-                        }
-
-                        Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                            .rotationEffect(.degrees(model.isMenuFeedExpanded ? 180 : 0))
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(TactilePressButtonStyle())
-
-                Spacer()
-
-                if !model.issues.isEmpty {
-                    Button("Triage") {
-                        model.sidebarSelection = .attention
-                        onOpenLibrary()
-                    }
-                    .buttonStyle(.bordered)
+            if model.isFindingSkills {
+                ProgressView()
                     .controlSize(.mini)
-                    .help("Review flagged drift and broken symlinks in the full window")
-                }
-
-                if model.isMenuFeedExpanded && !model.recentActivities.isEmpty {
-                    Button("Clear") {
-                        model.clearRecentActivities()
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.mini)
-                    .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6.5)
-            .background(!model.issues.isEmpty ? Color.orange.opacity(0.10) : Color.primary.opacity(0.03))
-
-            if model.isMenuFeedExpanded {
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(model.issues.prefix(3)) { issue in
-                            Button {
-                                model.sidebarSelection = .attention
-                                model.selectedIssueId = issue.id
-                                onOpenLibrary()
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                    VStack(alignment: .leading, spacing: 0.5) {
-                                        Text("\(issue.name) · \(issue.typeLabel)")
-                                            .font(.caption.weight(.medium))
-                                            .lineLimit(1)
-                                        Text(issue.summary)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "arrow.up.forward.square")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        ForEach(model.recentActivities) { item in
-                            Button {
-                                if let slug = item.skillSlug {
-                                    model.openMenuQuickLook(forSlug: slug)
-                                } else {
-                                    if item.kind == .issue {
-                                        model.sidebarSelection = .attention
-                                    }
-                                    onOpenLibrary()
-                                }
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: activitySymbol(item.kind))
-                                        .font(.caption2)
-                                        .foregroundStyle(item.kind == .issue ? Color.orange : Color.accentColor)
-                                    VStack(alignment: .leading, spacing: 0.5) {
-                                        Text(item.title)
-                                            .font(.caption.weight(.medium))
-                                            .lineLimit(1)
-                                        Text(item.subtitle)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    Text(item.timestamp, style: .time)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
-                }
-                .frame(maxHeight: 132)
-                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+            } else {
+                Text(model.menuSearchText.isEmpty ? "\(model.uniqueSkillCount)" : "\(items.count)")
+                    .font(.system(size: 11.5, weight: .regular).monospacedDigit())
+                    .foregroundStyle(.tertiary)
             }
         }
-    }
-
-    private func activitySymbol(_ kind: MenuActivityKind) -> String {
-        switch kind {
-        case .issue: return "exclamationmark.triangle.fill"
-        case .newSkill: return "sparkles"
-        case .sync: return "arrow.triangle.2.circlepath"
-        case .scan: return "bolt.horizontal.fill"
-        }
-    }
-
-    private func skillSetsStrip(_ sets: [SkillSet]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(sets) { set in
-                    Button {
-                        model.syncNow(setId: set.id)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "shippingbox.fill")
-                                .font(.caption2)
-                            Text(set.name)
-                                .font(.caption.weight(.medium))
-                            Text("\(set.skillSlugs.count)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Sync '\(set.name)' across its target apps")
-                    .contextMenu {
-                        Button("Sync '\(set.name)'") {
-                            model.syncNow(setId: set.id)
-                        }
-                        Button("Reveal Drop Folder") {
-                            model.store.revealInFinder(set.exportDir ?? "~/.skillemetry/exports/sets/\(set.id)")
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-        }
+        .padding(.horizontal, 16)
+        .frame(height: 50)
     }
 
     private var skillsList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 3) {
+                LazyVStack(spacing: 1) {
                     if items.isEmpty && model.isFindingSkills {
                         ProgressView("Finding skills…")
-                            .padding(.vertical, 24)
+                            .padding(.vertical, 36)
                     } else if items.isEmpty {
                         ContentUnavailableView.search(text: model.menuSearchText)
-                            .padding(.vertical, 24)
+                            .padding(.vertical, 36)
                     } else {
                         ForEach(Array(items.enumerated()), id: \.element.id) { idx, skill in
-                            menuSkillRow(skill, index: idx)
+                            spotlightSkillRow(skill, index: idx)
                                 .id(skill.id)
                         }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+                .padding(6)
             }
             .onChange(of: model.menuSelectedIndex) { _, newIdx in
                 if newIdx >= 0, newIdx < items.count {
@@ -504,73 +238,86 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func menuSkillRow(_ skill: Skill, index: Int) -> some View {
+    private func spotlightSkillRow(_ skill: Skill, index: Int) -> some View {
         let isQuickLooking = model.menuQuickLookSkillId == skill.id
-        let isKeyboardHighlighted = index == clampedSelectedIndex
+        let isSelected = index == clampedSelectedIndex
+        let isCopied = copiedSkillId == skill.id
 
-        return HStack(spacing: 8) {
-            Button {
-                toggleQuickLook(for: skill)
-            } label: {
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(skill.name)
-                            .font(.callout.weight(isQuickLooking ? .semibold : .medium))
-                            .lineLimit(1)
-                        if skill.hasAttention {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    Text(skill.store.label)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Text(skill.name)
+                        .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(TactilePressButtonStyle(pressedScale: 1))
-            .accessibilityAddTraits(isQuickLooking ? .isSelected : [])
 
-            HStack(spacing: 4) {
-                if model.isSkillMutationPending(skill) { SkillMutationProgress() }
-                ForEach(topToggleApps) { app in
-                    let isOn = model.isSkillEnabled(skill, in: app.key)
+                    if skill.hasAttention {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6, height: 6)
+                            .help("Flagged in Library")
+                    }
+                }
+
+                Text(skill.store.label)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isSelected {
+                HStack(spacing: 4) {
                     Button {
-                        model.requestToggleSkillApp(skill, appKey: app.key, requireConfirmationOnDisable: false)
+                        copyPrompt(for: skill)
                     } label: {
-                        BrandIconView(appKey: app.key, size: 12)
-                            .frame(width: 24, height: 22)
-                            .foregroundStyle(isOn ? Color.white : Color.secondary)
+                        Text(isCopied ? "✓ Copied" : "Copy")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isCopied ? Color.green : Color.primary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(Color.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
+
+                    Button {
+                        toggleQuickLook(for: skill)
+                    } label: {
+                        Text(isQuickLooking ? "Hide" : "Look")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isQuickLooking ? Color.white : Color.primary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
                             .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isOn ? Color.accentColor : Color.secondary.opacity(0.14))
+                                (isQuickLooking ? Color.accentColor : Color.primary.opacity(0.10)),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                             )
                     }
-                    .buttonStyle(TactilePressButtonStyle())
-                    .disabled(!model.canMutateLibrary)
-                    .help("\(app.label): \(isOn ? "Active" : "Disabled")")
+                    .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.vertical, 7.5)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(
-                    isQuickLooking
-                        ? Color.accentColor.opacity(0.15)
-                        : (isKeyboardHighlighted ? Color.primary.opacity(0.075) : Color.primary.opacity(0.03))
-                )
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isSelected ? Color.primary.opacity(0.105) : Color.clear)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isQuickLooking ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
-        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering && model.menuSelectedIndex != index {
+                model.menuSelectedIndex = index
+                if model.menuQuickLookSkillId != nil {
+                    model.menuQuickLookSkillId = skill.id
+                }
+            }
+        }
+        .onTapGesture {
+            toggleQuickLook(for: skill)
+        }
+        .accessibilityAddTraits(isQuickLooking ? .isSelected : [])
         .contextMenu {
-            Button(isQuickLooking ? "Hide Quick Look" : "Quick Look") {
+            Button(isQuickLooking ? "Hide Preview" : "Preview") {
                 toggleQuickLook(for: skill)
             }
             Button("Open in Window") {
@@ -578,7 +325,7 @@ struct MenuBarPopoverView: View {
             }
             Divider()
             Button("Copy Prompt") {
-                model.copyToPasteboard(skill.prompt, label: "Prompt")
+                copyPrompt(for: skill)
             }
             Button("Reveal in Finder") {
                 model.store.revealInFinder(skill.realPath)
@@ -586,81 +333,115 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private var footerSection: some View {
+    @ViewBuilder
+    private func updateBanner(_ updates: AppUpdates) -> some View {
+        if case .available = updates.status {
+            Divider()
+            Button { updates.performAction() } label: {
+                Label(updates.title, systemImage: "arrow.down.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .accessibilityIdentifier("skillshelf.installUpdate")
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        } else if case .failed(let message) = updates.status {
+            Divider()
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+        } else if updates.status == .installing {
+            Divider()
+            Text(updates.title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 5)
+        }
+    }
+
+    private var footerRail: some View {
         HStack(spacing: 10) {
-            Toggle(
-                "Auto-Sync",
-                isOn: Binding(
-                    get: { model.autoSyncWatcherEnabled },
-                    set: { model.setAutoSyncWatcher($0) }
-                )
-            )
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .font(.caption)
-            .help("Automatically sync saved Skill Sets when local skill files change")
-            .disabled(!model.canMutateLibrary)
-
-            Toggle(
-                "Alerts",
-                isOn: Binding(
-                    get: { model.notificationsEnabled },
-                    set: { model.setNotificationsEnabled($0) }
-                )
-            )
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .font(.caption)
-            .help("macOS notifications for new skills and flagged drift or broken links")
-            .disabled(!model.canMutateLibrary)
-
-            Toggle(
-                "Login",
-                isOn: Binding(
-                    get: { model.launchAtLogin },
-                    set: { model.setLaunchAtLogin($0) }
-                )
-            )
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .font(.caption)
-            .help("Start SkillShelf quietly in the menu bar when you log in")
-            .disabled(model.isChangingLaunchAtLogin)
+            HStack(spacing: 12) {
+                keyHint("↵", "Open")
+                keyHint("Space", "Preview")
+                if let skill = activeRowSkill {
+                    Button {
+                        copyPrompt(for: skill)
+                    } label: {
+                        keyHint("⌘⇧C", "Copy")
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("c", modifiers: [.command, .shift])
+                }
+            }
 
             Spacer(minLength: 4)
 
-            if let updates {
-                Button { updates.performAction() } label: {
-                    Image(systemName: updates.status == .current ? "checkmark.circle" : "arrow.down.circle")
+            HStack(spacing: 2) {
+                Button {
+                    onOpenLibrary()
+                } label: {
+                    Image(systemName: "macwindow")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(!updates.enabled)
-                .accessibilityLabel(updates.title)
-                .help(updates.title + " — " + updates.hint)
-            }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                .accessibilityLabel("Open SkillShelf Window")
+                .help("Open Library Window (⌘⇧L)")
 
-            Button("Quit") {
-                NSApplication.shared.terminate(nil)
+                Button {
+                    onOpenSettings()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                .keyboardShortcut(",", modifiers: [.command])
+                .accessibilityLabel("Settings")
+                .help("Settings (⌘,)")
             }
-            .buttonStyle(.plain)
-            .font(.caption)
-            .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .frame(height: 36)
+        .background(Color.primary.opacity(0.03))
     }
 
-    // MARK: - Right Expandable Quick Look Pane
+    private func keyHint(_ key: String, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            Text(key)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4.5)
+                .frame(height: 17)
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Opt-In Side Quick Look Pane (340pt)
 
     private func quickLookColumn(_ skill: Skill) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                VStack(alignment: .leading, spacing: 1) {
+        let isCopied = copiedSkillId == skill.id
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text(skill.name)
-                        .font(.headline)
+                        .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
                     Text("\(skill.store.label) · \(PathUtils.formatBytes(skill.sizeBytes))")
-                        .font(.caption)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -674,38 +455,58 @@ struct MenuBarPopoverView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .controlSize(.small)
-                .frame(width: 112)
+                .frame(width: 108)
 
                 Button {
                     model.menuQuickLookSkillId = nil
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.callout)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .help("Close Quick Look (Esc)")
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.94))
+                .help("Close Preview (Esc)")
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .frame(height: 50)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !skill.description.isEmpty {
+                        Text(skill.description)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if showRawQuickLook {
+                        Text(skill.prompt.isEmpty ? "SKILL.md content is empty." : skill.prompt)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        MarkdownDocumentView(source: skill.prompt)
+                    }
+                }
+                .padding(14)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
 
             HStack(spacing: 6) {
                 Button {
-                    model.copyToPasteboard(skill.prompt, label: "Prompt")
-                    copiedPromptFeedback = true
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.2))
-                        copiedPromptFeedback = false
-                    }
+                    copyPrompt(for: skill)
                 } label: {
                     Label(
-                        copiedPromptFeedback ? "Copied" : "Copy Prompt",
-                        systemImage: copiedPromptFeedback ? "checkmark" : "doc.on.doc"
+                        isCopied ? "Copied" : "Copy Prompt",
+                        systemImage: isCopied ? "checkmark" : "doc.on.doc"
                     )
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
                 Button {
@@ -718,66 +519,15 @@ struct MenuBarPopoverView: View {
 
                 Spacer(minLength: 4)
 
-                Button {
+                Button("Open in Window") {
                     openSkillInFullWindow(skill)
-                } label: {
-                    Label("Open in Window", systemImage: "macwindow")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-
-            Divider()
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    if model.isSkillMutationPending(skill) { SkillMutationProgress() }
-                    ForEach(model.primaryHarnesses.prefix(10)) { app in
-                        let enabled = model.isSkillEnabled(skill, in: app.key)
-                        Button {
-                            model.requestToggleSkillApp(skill, appKey: app.key, requireConfirmationOnDisable: false)
-                        } label: {
-                            HStack(spacing: 4) {
-                                BrandIconView(appKey: app.key, size: 11)
-                                Text(app.label)
-                                    .font(.caption2.weight(.medium))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(enabled ? Color.white : Color.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(
-                                Capsule()
-                                    .fill(enabled ? Color.accentColor : Color.secondary.opacity(0.14))
-                            )
-                        }
-                        .buttonStyle(TactilePressButtonStyle())
-                        .disabled(!model.canMutateLibrary)
-                        .help("\(enabled ? "Disable" : "Enable") in \(app.label)")
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-            }
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if showRawQuickLook {
-                        Text(skill.prompt.isEmpty ? "SKILL.md content is empty." : skill.prompt)
-                            .font(.system(size: 12, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        MarkdownDocumentView(source: skill.prompt)
-                    }
-                }
-                .padding(14)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(height: 44)
         }
+        .background(Color.primary.opacity(0.025))
     }
 }

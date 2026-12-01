@@ -685,4 +685,36 @@ struct SkillShelfCoreTests {
                 == [.collapsedGrid([p1]), .expandedPack(p2), .collapsedGrid([p3])]
         )
     }
+
+    @Test("Watches skill folders only and ignores agent logs, brain transcripts, and database files")
+    func watcherExcludesNoisyParentFoldersAndRuntimeArtifacts() async throws {
+        let (root, store) = try makeIsolatedSandbox()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        try writeSkill(
+            at: "\(root)/.agents/skills/emil-design-eng",
+            name: "Emil Design Eng",
+            description: "Design engineering.",
+            body: "Keep UI fast."
+        )
+
+        let scanner = SkillScanner(store: store)
+        let scan = await scanner.scanMachineSkills(includeHomeRepositories: false)
+
+        #expect(scan.watchedFolders.contains("~/.agents/skills"))
+        #expect(scan.watchedFolders.contains("~/.claude/skills"))
+        #expect(!scan.watchedFolders.contains("~/.claude"))
+        #expect(!scan.watchedFolders.contains("~/.codex"))
+        #expect(!scan.watchedFolders.contains("~/.cursor"))
+        #expect(!scan.watchedFolders.contains("~/.gemini"))
+        #expect(!scan.watchedFolders.contains("~/.grok"))
+
+        #expect(FSEventsWatcher.isMeaningfulEventPath("/Users/test/.agents/skills/animate/SKILL.md"))
+        #expect(FSEventsWatcher.isMeaningfulEventPath("/Users/test/Library/Application Support/Claude/local-agent-mode-sessions/abc/skills/writer/SKILL.md"))
+        #expect(!FSEventsWatcher.isMeaningfulEventPath("/Users/test/.gemini/antigravity/brain/conv-1/transcript.jsonl"))
+        #expect(!FSEventsWatcher.isMeaningfulEventPath("/Users/test/.claude/projects/app/session.jsonl"))
+        #expect(!FSEventsWatcher.isMeaningfulEventPath("/Users/test/.skillemetry/shelf/cached-scan.json"))
+        #expect(!FSEventsWatcher.isMeaningfulEventPath("/Users/test/.cursor/skills/foo/state.sqlite-wal"))
+        #expect(!FSEventsWatcher.isMeaningfulEventPath("/Users/test/.agents/skills/.DS_Store"))
+    }
 }

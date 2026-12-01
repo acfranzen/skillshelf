@@ -348,6 +348,7 @@ public struct SkillScanner: Sendable {
         }
 
         var searchRoots: [String] = []
+        var watchRoots: [String] = []
         for ch in state.customHarnesses ?? [] {
             let resolvedPath = PathUtils.expandTilde(ch.globalPath, home: home)
             if let idx = allAppDefs.firstIndex(where: { $0.key == ch.key }) {
@@ -364,8 +365,9 @@ public struct SkillScanner: Sendable {
                     )
                 )
             }
-            if !HarnessCatalog.cloudExportHarnessKeys.contains(ch.key) && !searchRoots.contains(resolvedPath) {
-                searchRoots.append(resolvedPath)
+            if !HarnessCatalog.cloudExportHarnessKeys.contains(ch.key) {
+                if !searchRoots.contains(resolvedPath) { searchRoots.append(resolvedPath) }
+                if !watchRoots.contains(resolvedPath) { watchRoots.append(resolvedPath) }
             }
         }
 
@@ -387,6 +389,8 @@ public struct SkillScanner: Sendable {
 
         if !searchRoots.contains(configuredVault) { searchRoots.append(configuredVault) }
         if !searchRoots.contains(defaultVault) { searchRoots.append(defaultVault) }
+        if !watchRoots.contains(configuredVault) { watchRoots.append(configuredVault) }
+        if !watchRoots.contains(defaultVault) { watchRoots.append(defaultVault) }
 
         for app in allAppDefs {
             if HarnessCatalog.cloudExportHarnessKeys.contains(app.key) || app.deliveryKind == .cloudExport {
@@ -394,6 +398,9 @@ public struct SkillScanner: Sendable {
             }
             if !searchRoots.contains(app.globalPath) {
                 searchRoots.append(app.globalPath)
+            }
+            if !watchRoots.contains(app.globalPath) {
+                watchRoots.append(app.globalPath)
             }
             let parentRoot = (app.globalPath as NSString).deletingLastPathComponent
             if parentRoot != home && !searchRoots.contains(parentRoot) {
@@ -405,12 +412,19 @@ public struct SkillScanner: Sendable {
             if !searchRoots.contains(extra.path) {
                 searchRoots.append(extra.path)
             }
+            let leaf = (extra.path as NSString).lastPathComponent.lowercased()
+            if (leaf.contains("skill") || leaf.contains("plugin") || leaf.contains("rule")) && !watchRoots.contains(extra.path) {
+                watchRoots.append(extra.path)
+            }
         }
 
         let expandedCustomSet = Set(effectiveCustomRoots.map { PathUtils.expandTilde($0, home: home) })
         for custom in expandedCustomSet where !custom.isEmpty {
             if !searchRoots.contains(custom) {
                 searchRoots.append(custom)
+            }
+            if !watchRoots.contains(custom) {
+                watchRoots.append(custom)
             }
         }
 
@@ -840,7 +854,7 @@ public struct SkillScanner: Sendable {
             worthALookCount: worthALook
         )
 
-        let watchedTilde = Array(Set(searchRoots.map { PathUtils.toTilde($0, home: home) })).sorted()
+        let watchedTilde = Array(Set(watchRoots.map { PathUtils.toTilde($0, home: home) })).sorted()
         let result = ScanResult(
             skills: skillList,
             apps: detectedApps,
