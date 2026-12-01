@@ -203,11 +203,10 @@ final class AppUpdates: NSObject, SPUUserDriver {
             }
         } else if let sparkle, sparkle.canCheckForUpdates {
             status = .checking
-            if manual {
-                sparkle.checkForUpdates()
-            } else {
-                sparkle.checkForUpdatesInBackground()
-            }
+            // Always use `checkForUpdates()` because SkillShelf drives automatic checks via its own
+            // scheduler with `SUEnableAutomaticChecks == false` (where `checkForUpdatesInBackground()`
+            // is a no-op). Our custom `SPUUserDriver` keeps non-manual checks completely silent.
+            sparkle.checkForUpdates()
         }
     }
 
@@ -238,7 +237,11 @@ final class AppUpdates: NSObject, SPUUserDriver {
 
     func dismissUpdateInstallation() {
         installZIP = nil
-        if case .available = status { status = .idle }
+        if case .available = status {
+            status = .idle
+        } else if status == .checking {
+            status = .idle
+        }
     }
 
     // Checks are scheduled by SkillShelf's unified timer. A download starts only when the user clicks Update.
