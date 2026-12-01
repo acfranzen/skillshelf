@@ -12,6 +12,8 @@ struct MenuBarPopoverView: View {
 
     @FocusState private var isSearchFocused: Bool
     @State private var showRawQuickLook: Bool = false
+    @State private var hoveredSkillId: String? = nil
+    @State private var keyboardScrollToken: Int = 0
     @State private var copiedSkillId: String? = nil
     @State private var copiedResetTask: Task<Void, Never>? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -107,7 +109,9 @@ struct MenuBarPopoverView: View {
     private func moveSelection(by delta: Int) {
         guard !items.isEmpty else { return }
         let next = (clampedSelectedIndex + delta + items.count) % items.count
+        hoveredSkillId = nil
         model.menuSelectedIndex = next
+        keyboardScrollToken &+= 1
         if model.menuQuickLookSkillId != nil {
             model.menuQuickLookSkillId = items[next].id
         }
@@ -230,9 +234,16 @@ struct MenuBarPopoverView: View {
                 }
                 .padding(6)
             }
-            .onChange(of: model.menuSelectedIndex) { _, newIdx in
-                if newIdx >= 0, newIdx < items.count {
-                    proxy.scrollTo(items[newIdx].id, anchor: .center)
+            .onChange(of: keyboardScrollToken) { _, _ in
+                if let skill = activeRowSkill {
+                    proxy.scrollTo(skill.id)
+                }
+            }
+            .onChange(of: model.menuSearchText) { _, _ in
+                hoveredSkillId = nil
+                model.menuSelectedIndex = 0
+                if let first = items.first {
+                    proxy.scrollTo(first.id, anchor: .top)
                 }
             }
         }
@@ -240,7 +251,8 @@ struct MenuBarPopoverView: View {
 
     private func spotlightSkillRow(_ skill: Skill, index: Int) -> some View {
         let isQuickLooking = model.menuQuickLookSkillId == skill.id
-        let isSelected = index == clampedSelectedIndex
+        let isHovered = hoveredSkillId == skill.id
+        let isSelected = hoveredSkillId == nil ? (index == clampedSelectedIndex) : isHovered
         let isCopied = copiedSkillId == skill.id
 
         return HStack(spacing: 10) {
@@ -305,11 +317,10 @@ struct MenuBarPopoverView: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering in
-            if hovering && model.menuSelectedIndex != index {
-                model.menuSelectedIndex = index
-                if model.menuQuickLookSkillId != nil {
-                    model.menuQuickLookSkillId = skill.id
-                }
+            if hovering {
+                hoveredSkillId = skill.id
+            } else if hoveredSkillId == skill.id {
+                hoveredSkillId = nil
             }
         }
         .onTapGesture {
