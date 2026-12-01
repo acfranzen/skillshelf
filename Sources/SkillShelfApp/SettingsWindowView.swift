@@ -165,26 +165,40 @@ struct SettingsWindowView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    Task { await model.refreshScan(reason: .manual) }
-                } label: {
-                    Label(model.rescanActionTitle, systemImage: "arrow.clockwise")
+            settingsGroup {
+                settingsRow(
+                    title: "Rescan Folders",
+                    subtitle: "Refresh the list from disk without changing any files."
+                ) {
+                    Button {
+                        Task { await model.refreshScan(reason: .manual) }
+                    } label: {
+                        Label(model.rescanActionTitle, systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(model.isScanning || model.isSyncing)
+                    .help(model.rescanActionHelp)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.isScanning || model.isSyncing)
 
-                Button {
-                    model.syncNow()
-                } label: {
-                    Label(model.syncActionTitle, systemImage: "arrow.triangle.2.circlepath")
+                Divider().padding(.leading, 14)
+
+                settingsRow(
+                    title: "Sync Skill Sets",
+                    subtitle: "Link saved Skill Sets across apps and refresh exports."
+                ) {
+                    Button {
+                        model.syncNow()
+                    } label: {
+                        Label(model.syncActionTitle, systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(!model.canMutateLibrary || model.isFindingSkills)
+                    .help(model.syncActionHelp)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!model.canMutateLibrary || model.isFindingSkills)
-
-                Spacer()
             }
         }
     }

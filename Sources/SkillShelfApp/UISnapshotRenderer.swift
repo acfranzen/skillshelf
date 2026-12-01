@@ -452,29 +452,6 @@ private struct HeroWindowShowcaseView: View {
                             .font(.system(size: 13.5))
                         }
 
-                        // Rescan
-                        toolbarPill {
-                            Label("Rescan", systemImage: "arrow.clockwise")
-                                .font(.system(size: 12.5, weight: .medium))
-                        }
-
-                        // Primary Blue Sync Sets
-                        Label(model.syncActionTitle, systemImage: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 7)
-                            .background(
-                                Capsule().fill(
-                                    LinearGradient(
-                                        colors: [Color(red: 0.05, green: 0.56, blue: 1.0), Color(red: 0.0, green: 0.44, blue: 0.96)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                            )
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75))
-
                         // Inspect
                         toolbarPill {
                             Label("Inspect", systemImage: "doc.text.magnifyingglass")

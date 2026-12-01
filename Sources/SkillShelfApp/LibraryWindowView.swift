@@ -373,33 +373,6 @@ struct LibraryWindowView: View {
             }
             .help("Add a Skill Set, Harness, or Watch Folder")
         }
-
-        ToolbarSpacer(.fixed)
-
-        ToolbarItem(placement: .automatic) {
-            Button {
-                Task { await model.refreshScan(reason: .manual) }
-            } label: {
-                Label(model.rescanActionTitle, systemImage: "arrow.clockwise")
-            }
-            .labelStyle(.titleAndIcon)
-            .disabled(model.isScanning || model.isSyncing)
-            .help(model.rescanActionHelp)
-        }
-
-        ToolbarSpacer(.fixed)
-
-        ToolbarItem(placement: .automatic) {
-            Button {
-                model.syncNow()
-            } label: {
-                Label(model.syncActionTitle, systemImage: "arrow.triangle.2.circlepath")
-            }
-            .labelStyle(.titleAndIcon)
-            .buttonStyle(.glassProminent)
-            .disabled(!model.canMutateLibrary || model.isFindingSkills)
-            .help(model.syncActionHelp)
-        }
     }
 
     // MARK: - Apple Shortcuts-Style Multi-Column Cards Gallery
