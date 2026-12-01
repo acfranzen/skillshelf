@@ -725,27 +725,53 @@ struct SkillDetailPane: View {
             Divider()
 
             if let diff = upstreamDiff {
-                ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 2) {
+                if diff.additions == 0 && diff.deletions == 0 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text("SKILL.md is identical — upstream changes are in companion files inside this skill folder.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.08))
+                    Divider()
+                }
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(diff.lines) { line in
-                            HStack(spacing: 8) {
-                                Text(line.type == .add ? "+" : (line.type == .delete ? "-" : " "))
-                                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                                    .frame(width: 14)
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(line.lineA.map(String.init) ?? "")
+                                    .frame(width: 34, alignment: .trailing)
+                                    .foregroundStyle(.secondary)
+                                Text(line.lineB.map(String.init) ?? "")
+                                    .frame(width: 34, alignment: .trailing)
+                                    .foregroundStyle(.secondary)
+                                Text(line.type == .add ? "+" : (line.type == .delete ? "−" : " "))
+                                    .fontWeight(.bold)
+                                    .frame(width: 14, alignment: .center)
+                                    .foregroundStyle(upstreamDiffForeground(line.type))
                                 Text(line.content)
-                                    .font(.system(size: 12.5, design: .monospaced))
-                                    .textSelection(.enabled)
-                                Spacer(minLength: 0)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .foregroundStyle(upstreamDiffForeground(line.type))
                             }
+                            .font(.system(size: 12, design: .monospaced))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
                                 line.type == .add ? Color.green.opacity(0.14) :
                                     (line.type == .delete ? Color.red.opacity(0.14) : Color.clear)
                             )
                         }
                     }
-                    .padding(.vertical, 10)
+                    .textSelection(.enabled)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
                 VStack(spacing: 10) {
@@ -772,6 +798,14 @@ struct SkillDetailPane: View {
                 guard !Task.isCancelled else { return }
                 upstreamDiffError = error.localizedDescription
             }
+        }
+    }
+
+    private func upstreamDiffForeground(_ kind: DiffLineKind) -> Color {
+        switch kind {
+        case .add: return .green
+        case .delete: return .red
+        case .normal: return .primary
         }
     }
 
