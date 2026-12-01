@@ -161,7 +161,9 @@ struct HomebrewUpdate: Equatable, Sendable {
         /usr/sbin/spctl --assess --type execute "$app" || return 1
     }
     if ! upgrade; then
-        if [[ -d "$app" ]]; then /usr/bin/open "$app" --args --popover; fi
+        if /usr/bin/codesign --verify --deep --strict "$app" && /usr/sbin/spctl --assess --type execute "$app"; then
+            /usr/bin/open "$app" --args --popover
+        fi
         /usr/bin/osascript -e 'display alert "SkillShelf couldn’t finish updating" message "See ~/Library/Logs/SkillShelf/homebrew-update.log for details. You can retry with brew update and brew upgrade --cask acfranzen/tap/skillshelf." as warning'
         exit 1
     fi
