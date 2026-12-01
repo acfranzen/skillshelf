@@ -20,7 +20,7 @@ Prefer a manual download? Grab the `.zip` from [Releases](https://github.com/acf
 
 ## Update
 
-From 1.0.3 onward, open SkillShelf’s menu bar icon and click **Update to…** when a release is available. SkillShelf reopens after installation. Right-click the icon and choose **Check for Updates…** to check immediately. Homebrew copies update through the tap, and ZIP copies use Sparkle to verify the signed release.
+From 1.0.3 onward, open SkillShelf’s menu bar icon and click **Update to…** when a release is available. SkillShelf reopens after installation. Right-click the icon and choose **Check for Updates…** to check immediately. Homebrew copies prepare the download while the app is open and reopen the menu after installation, and ZIP copies use Sparkle to verify the signed release.
 
 On 1.0.2 or earlier, quit SkillShelf and run `brew update && brew upgrade --cask acfranzen/tap/skillshelf` once, or replace a manually installed copy with the latest release ZIP.
 

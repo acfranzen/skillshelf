@@ -13,6 +13,31 @@ final class HomebrewUpdateTests: XCTestCase {
         }
     }
 
+    func testPreparingFromCurrentTapFetchesOnlySkillShelfAndReportsDownloadFailure() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let casks = temp.appendingPathComponent("tap/Casks")
+        try FileManager.default.createDirectory(at: casks, withIntermediateDirectories: true)
+        try #"version "1.1.0""#.write(to: casks.appendingPathComponent("skillshelf.rb"), atomically: true, encoding: .utf8)
+        let brew = temp.appendingPathComponent("brew")
+        let script = #"""
+        #!/bin/sh
+        cd "$(dirname "$0")" || exit 1
+        case "$*" in
+          "--repository acfranzen/tap") echo "$PWD/tap" ;;
+          "fetch --cask acfranzen/tap/skillshelf") test "$HOMEBREW_NO_AUTO_UPDATE" = 1 && test ! -f fail ;;
+          *) exit 2 ;;
+        esac
+        """#
+        try script.write(to: brew, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: brew.path)
+        let updater = HomebrewUpdate(brew: brew, app: temp.appendingPathComponent("SkillShelf.app"), receiptVersion: "1.0.3")
+        let log = temp.appendingPathComponent("update.log")
+        try updater.prepareDownload(to: "1.1.0", log: log)
+        try Data().write(to: temp.appendingPathComponent("fail"))
+        XCTAssertThrowsError(try updater.prepareDownload(to: "1.1.0", log: log))
+    }
+
     func testCustomHomebrewCanBeDiscoveredFromTheLaunchEnvironment() {
         let environment = ["HOMEBREW_PREFIX": "/custom-brew", "PATH": "/usr/bin:/another-prefix/bin:/custom-brew/bin"]
         let paths = HomebrewUpdate.searchPrefixes(environment: environment).map(\.path)

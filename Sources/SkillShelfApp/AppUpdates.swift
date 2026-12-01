@@ -60,11 +60,13 @@ final class AppUpdates: NSObject, SPUUserDriver {
         guard enabled else { return }
         if case .available(let offered) = status {
             if let brew {
-                do {
-                    try brew.beginUpgrade(to: offered)
-                    status = .installing
-                    NSApp.terminate(nil)
-                } catch { status = .failed(error.localizedDescription) }
+                status = .installing
+                Task {
+                    do {
+                        try await brew.beginUpgrade(to: offered)
+                        NSApp.terminate(nil)
+                    } catch { status = .failed(error.localizedDescription) }
+                }
             } else if let reply = installZIP {
                 installZIP = nil
                 status = .installing
