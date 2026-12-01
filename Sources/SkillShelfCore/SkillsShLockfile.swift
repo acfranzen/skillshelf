@@ -855,8 +855,10 @@ public struct SkillsShClient: Sendable {
         history.provenance.upstreamVersion = (resolvedUpstreamSha ?? refreshedLock?.skillFolderHash).map { String($0.prefix(7)) }
         history.provenance.checkedAt = now
         history.provenance.isForked = false
-        history.currentVersion = nil
-        history.versions = []
+        if target.kind == .skillsSh {
+            history.currentVersion = nil
+            history.versions = []
+        }
         index.skills[key] = history
         try versionStore.saveIndex(index)
 
@@ -1174,6 +1176,7 @@ public struct SkillsShClient: Sendable {
     struct RepoTreeSnapshot: Sendable {
         var treeHashes: [String: String]
         var blobPaths: [String]
+        var blobHashes: [String: String] = [:]
     }
 
     private actor RepoTreeCache {
@@ -1652,14 +1655,16 @@ public struct SkillsShClient: Sendable {
         let decoded = try JSONDecoder().decode(TreeResponse.self, from: data)
         var map: [String: String] = ["__ROOT__": decoded.sha]
         var blobs: [String] = []
+        var blobHashes: [String: String] = [:]
         for item in decoded.tree {
             if item.type == "tree" {
                 map[item.path] = item.sha
             } else if item.type == "blob" {
                 blobs.append(item.path)
+                blobHashes[item.path] = item.sha
             }
         }
-        return RepoTreeSnapshot(treeHashes: map, blobPaths: blobs)
+        return RepoTreeSnapshot(treeHashes: map, blobPaths: blobs, blobHashes: blobHashes)
     }
 
     /// Unauthenticated HTTP GET for third-party `.well-known/skills` hosts.

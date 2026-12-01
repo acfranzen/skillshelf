@@ -651,8 +651,6 @@ public struct SkillVersionStore: Sendable {
         history.provenance.checkedAt = now
         history.provenance.isForked = false
         history.provenance.dismissedSourceRefs = dismissed.isEmpty ? nil : dismissed
-        history.currentVersion = nil
-        history.versions = []
 
         index.skills[key] = history
         try saveIndex(index)

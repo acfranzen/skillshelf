@@ -2511,9 +2511,33 @@ public final class AppModel {
         loadingGitHubMatchSlugs.contains(skill.slug.lowercased())
     }
 
+    private func isEligibleForGitHubLinking(_ skill: Skill) -> Bool {
+        guard skill.invalid != true else { return false }
+        guard !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key) else {
+            return false
+        }
+        guard ShelfHierarchyAnalyzer.skillRepoInfo(for: skill, apps: scanResult.apps, home: store.userHome) == nil else {
+            return false
+        }
+        return cachedVersionSummaries[skill.slug.lowercased()]?.isUpstreamTracked != true
+    }
+
+    private func eligibleUnlinkedSiblingSlugs(excluding slugKey: String) -> [String] {
+        let bestBySlug = SkillVersionStore.bestSkillsBySlug(from: scanResult.skills)
+        var slugs: [String] = []
+        for (key, other) in bestBySlug {
+            guard key != slugKey else { continue }
+            guard isEligibleForGitHubLinking(other) else { continue }
+            slugs.append(other.slug)
+        }
+        return slugs
+    }
+
     public func detectGitHubMatch(for skill: Skill, force: Bool = false) async {
         let key = skill.slug.lowercased()
-        guard !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key) else {
+        guard !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key),
+              ShelfHierarchyAnalyzer.skillRepoInfo(for: skill, apps: scanResult.apps, home: store.userHome) == nil
+        else {
             gitHubSuggestions.removeValue(forKey: key)
             return
         }
@@ -2528,18 +2552,7 @@ public final class AppModel {
 
         let variantDirs = variants(for: skill).map(\.realPath)
         let dismissed = Set(summary.provenance.dismissedSourceRefs ?? [])
-        let otherUnlinkedSlugs: [String] = {
-            var seen = Set<String>([key])
-            var slugs: [String] = []
-            for other in scanResult.skills {
-                let k = other.slug.lowercased()
-                guard !seen.contains(k) else { continue }
-                if cachedVersionSummaries[k]?.isUpstreamTracked == true { continue }
-                seen.insert(k)
-                slugs.append(other.slug)
-            }
-            return slugs
-        }()
+        let otherUnlinkedSlugs = eligibleUnlinkedSiblingSlugs(excluding: key)
 
         loadingGitHubMatchSlugs.insert(key)
         defer { loadingGitHubMatchSlugs.remove(key) }
@@ -2616,7 +2629,9 @@ public final class AppModel {
                 let bestBySlug = SkillVersionStore.bestSkillsBySlug(from: scanResult.skills)
                 for sibling in candidate.siblings {
                     let sibKey = sibling.slug.lowercased()
-                    guard let sibSkill = bestBySlug[sibKey] else { continue }
+                    guard let sibSkill = bestBySlug[sibKey],
+                          isEligibleForGitHubLinking(sibSkill)
+                    else { continue }
                     let sibExact = await matcher.isExactRemoteMatch(
                         repo: candidate.repo,
                         skillPath: sibling.skillPath,
@@ -2662,18 +2677,7 @@ public final class AppModel {
     public func linkSkillToManualGitHub(_ skill: Skill, repoInput: String) async throws {
         guard canEditSkillVersions else { return }
         let key = skill.slug.lowercased()
-        let otherUnlinkedSlugs: [String] = {
-            var seen = Set<String>([key])
-            var slugs: [String] = []
-            for other in scanResult.skills {
-                let k = other.slug.lowercased()
-                guard !seen.contains(k) else { continue }
-                if cachedVersionSummaries[k]?.isUpstreamTracked == true { continue }
-                seen.insert(k)
-                slugs.append(other.slug)
-            }
-            return slugs
-        }()
+        let otherUnlinkedSlugs = eligibleUnlinkedSiblingSlugs(excluding: key)
         let candidate = try await gitHubMatcher.resolveManualRepo(
             input: repoInput,
             slug: skill.slug,
@@ -2793,10 +2797,10 @@ public final class AppModel {
             let variantDirs: [String]
             let workingHash: String
             let dismissed: Set<String>
-            let hasLocalMetadata: Bool
+            var hasLocalMetadata: Bool = false
         }
 
-        var targets: [ScanTarget] = []
+        var rawTargets: [ScanTarget] = []
         for (key, skill) in bestBySlug {
             guard skill.invalid != true else { continue }
             guard !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key) else {
@@ -2809,36 +2813,44 @@ public final class AppModel {
             let dismissed = Set(summary?.provenance.dismissedSourceRefs ?? [])
             let variantDirs = variants(for: skill).map(\.realPath)
             let workingHash = summary?.workingHash ?? ""
-            let hasLocalMetadata = matcher.hasLocalSignals(
-                slug: skill.slug,
-                skillDir: skill.realPath,
-                variantDirs: variantDirs
-            )
-            targets.append(ScanTarget(
+            rawTargets.append(ScanTarget(
                 slug: skill.slug,
                 key: key,
                 realPath: skill.realPath,
                 variantDirs: variantDirs,
                 workingHash: workingHash,
-                dismissed: dismissed,
-                hasLocalMetadata: hasLocalMetadata
+                dismissed: dismissed
             ))
         }
-        // Tier 1: skills with local metadata (.git, Claude marketplace, plugin.json) — 0 search API calls!
-        // Tier 2: user-installed top-level skills
-        // Tier 3: deep plugin skills
-        targets.sort { lhs, rhs in
-            if lhs.hasLocalMetadata != rhs.hasLocalMetadata { return lhs.hasLocalMetadata }
-            let lhsIsPlugin = lhs.realPath.contains("/plugins/")
-            let rhsIsPlugin = rhs.realPath.contains("/plugins/")
-            if lhsIsPlugin != rhsIsPlugin { return !lhsIsPlugin }
-            return lhs.slug.localizedCaseInsensitiveCompare(rhs.slug) == .orderedAscending
-        }
-        guard !targets.isEmpty else { return }
+        guard !rawTargets.isEmpty else { return }
 
-        var cache = await Task.detached(priority: .utility) {
-            matcher.loadMatchCache()
+        // Classify local metadata (.git, Claude marketplace, plugin.json) and load cache off the main actor.
+        let prepared = await Task.detached(priority: .utility) { () -> (targets: [ScanTarget], cache: [String: GitHubSkillMatcher.MatchCacheEntry]) in
+            var classified = rawTargets.map { target -> ScanTarget in
+                var copy = target
+                copy.hasLocalMetadata = matcher.hasLocalSignals(
+                    slug: target.slug,
+                    skillDir: target.realPath,
+                    variantDirs: target.variantDirs
+                )
+                return copy
+            }
+            // Tier 1: skills with local metadata (.git, Claude marketplace, plugin.json) — 0 search API calls!
+            // Tier 2: user-installed top-level skills
+            // Tier 3: deep plugin skills
+            classified.sort { lhs, rhs in
+                if lhs.hasLocalMetadata != rhs.hasLocalMetadata { return lhs.hasLocalMetadata }
+                let lhsIsPlugin = lhs.realPath.contains("/plugins/")
+                let rhsIsPlugin = rhs.realPath.contains("/plugins/")
+                if lhsIsPlugin != rhsIsPlugin { return !lhsIsPlugin }
+                return lhs.slug.localizedCaseInsensitiveCompare(rhs.slug) == .orderedAscending
+            }
+            return (classified, matcher.loadMatchCache())
         }.value
+
+        guard !Task.isCancelled else { return }
+        let targets = prepared.targets
+        var cache = prepared.cache
 
         let now = Date()
         var pending: [ScanTarget] = []

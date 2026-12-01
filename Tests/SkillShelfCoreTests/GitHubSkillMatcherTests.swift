@@ -93,11 +93,16 @@ struct GitHubSkillMatcherTests {
         let fm = FileManager.default
         let store = ShelfStore(userHome: root.path, skillemetryHome: root.appendingPathComponent(".skillemetry").path)
 
-        // Create local plain Codex copy of i-have-adhd (no .git inside)
+        // Create local plain Codex copy of i-have-adhd (matching both SKILL.md and agents/helper.md)
         let codexSkill = root.appendingPathComponent(".codex/skills/i-have-adhd")
-        try fm.createDirectory(at: codexSkill, withIntermediateDirectories: true)
+        try fm.createDirectory(at: codexSkill.appendingPathComponent("agents"), withIntermediateDirectories: true)
         try GitHubMatchFixtureProtocol.adhdSkillMarkdown.write(
             to: codexSkill.appendingPathComponent("SKILL.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "# Helper agent\n".write(
+            to: codexSkill.appendingPathComponent("agents/helper.md"),
             atomically: true,
             encoding: .utf8
         )
@@ -354,6 +359,116 @@ struct GitHubSkillMatcherTests {
             includeGitHubRepoSearch: true
         )
         #expect(searchOutcome == .rateLimited)
+    }
+
+    @Test("Linking and unlinking GitHub preserves saved local versions and both remain restorable")
+    func linkAndUnlinkPreservesSavedLocalVersions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("skillshelf-preserve-versions-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let store = ShelfStore(userHome: root.path, skillemetryHome: root.appendingPathComponent(".skillemetry").path)
+        let versionStore = SkillVersionStore(store: store)
+
+        let skillDir = root.appendingPathComponent(".agents/skills/my-skill")
+        try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+        let skillMd = skillDir.appendingPathComponent("SKILL.md")
+
+        let v1Content = """
+        ---
+        name: my-skill
+        description: First saved version
+        ---
+        # My Skill
+        Original v1 instructions.
+        """
+        try v1Content.write(to: skillMd, atomically: true, encoding: .utf8)
+        let v1 = try versionStore.publish(slug: "my-skill", skillDir: skillDir.path, note: "Initial v1")
+        #expect(v1.label == "v1")
+
+        let v2Content = """
+        ---
+        name: my-skill
+        description: Second saved version
+        ---
+        # My Skill
+        Updated v2 instructions with extra detail.
+        """
+        try v2Content.write(to: skillMd, atomically: true, encoding: .utf8)
+        let v2 = try versionStore.publish(slug: "my-skill", skillDir: skillDir.path, note: "Second v2")
+        #expect(v2.label == "v2")
+
+        // Link to GitHub (changes upstream provenance only — must not erase v1/v2)
+        let linked = try versionStore.linkToGitHub(
+            slug: "my-skill",
+            repo: "acme/my-skill",
+            skillPath: "skills/my-skill/SKILL.md",
+            treeHash: "remote-tree-sha",
+            exactMatch: false,
+            skillDir: skillDir.path
+        )
+        #expect(linked.provenance.kind == .github)
+
+        // Unlink from GitHub -> both v1 and v2 must reappear and remain restorable
+        let unlinked = try versionStore.unlinkGitHub(slug: "my-skill", skillDir: skillDir.path)
+        #expect(unlinked.provenance.kind == .local)
+        #expect(unlinked.history.map(\.label) == ["v2", "v1"])
+
+        try versionStore.restore(slug: "my-skill", versionQuery: "v1", skillDir: skillDir.path)
+        let restoredV1 = try String(contentsOf: skillMd, encoding: .utf8)
+        #expect(restoredV1.contains("Original v1 instructions."))
+
+        try versionStore.restore(slug: "my-skill", versionQuery: "v2", skillDir: skillDir.path)
+        let restoredV2 = try String(contentsOf: skillMd, encoding: .utf8)
+        #expect(restoredV2.contains("Updated v2 instructions with extra detail."))
+    }
+
+    @Test("Identical SKILL.md with missing or changed sibling folder files is not marked exactMatch")
+    func folderTreeMismatchDisablesExactMatch() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("skillshelf-folder-exact-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let skillDir = root.appendingPathComponent("i-have-adhd")
+        try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+
+        let skillMdData = Data(GitHubMatchFixtureProtocol.adhdSkillMarkdown.utf8)
+        let helperData = Data("# Helper agent v2\n".utf8)
+        try skillMdData.write(to: skillDir.appendingPathComponent("SKILL.md"))
+
+        let snapshot = SkillsShClient.RepoTreeSnapshot(
+            treeHashes: ["skills/i-have-adhd": "tree-sha"],
+            blobPaths: [
+                "skills/i-have-adhd/SKILL.md",
+                "skills/i-have-adhd/agents/helper.md"
+            ],
+            blobHashes: [
+                "skills/i-have-adhd/SKILL.md": GitHubSkillMatcher.gitBlobSha1Hex(for: skillMdData),
+                "skills/i-have-adhd/agents/helper.md": GitHubSkillMatcher.gitBlobSha1Hex(for: helperData)
+            ]
+        )
+
+        // Missing agents/helper.md locally -> false
+        #expect(!GitHubSkillMatcher.folderMatchesRemoteTree(
+            localDir: skillDir.path,
+            remoteFolder: "skills/i-have-adhd",
+            snapshot: snapshot
+        ))
+
+        // Different bytes in agents/helper.md locally -> false
+        try fm.createDirectory(at: skillDir.appendingPathComponent("agents"), withIntermediateDirectories: true)
+        try Data("# Older helper agent\n".utf8).write(to: skillDir.appendingPathComponent("agents/helper.md"))
+        #expect(!GitHubSkillMatcher.folderMatchesRemoteTree(
+            localDir: skillDir.path,
+            remoteFolder: "skills/i-have-adhd",
+            snapshot: snapshot
+        ))
+
+        // Exact matching bytes across all folder files -> true
+        try helperData.write(to: skillDir.appendingPathComponent("agents/helper.md"))
+        #expect(GitHubSkillMatcher.folderMatchesRemoteTree(
+            localDir: skillDir.path,
+            remoteFolder: "skills/i-have-adhd",
+            snapshot: snapshot
+        ))
     }
 }
 

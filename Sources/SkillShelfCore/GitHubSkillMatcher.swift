@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public enum GitHubMatchMethod: String, Codable, Sendable, Hashable {
     case gitRemote = "git_remote"
@@ -342,6 +343,8 @@ public struct GitHubSkillMatcher: Sendable {
             let folder = Self.folderPath(for: skillPath)
             let folderName = folder.isEmpty ? "" : (folder as NSString).lastPathComponent.lowercased()
             let slugMatchesFolder = folderName == slug.lowercased()
+            let fullFolderExact = similarity.exactMatch
+                && Self.folderMatchesRemoteTree(localDir: resolvedDir, remoteFolder: folder, snapshot: snapshot)
             let confidence = Self.confidenceScore(
                 similarity: similarity,
                 method: proposal.method,
@@ -355,7 +358,7 @@ public struct GitHubSkillMatcher: Sendable {
             )
 
             let reason = Self.formatMatchReason(
-                exactMatch: similarity.exactMatch,
+                exactMatch: fullFolderExact,
                 method: proposal.method,
                 stars: resolvedStars,
                 installs: proposal.installs
@@ -366,7 +369,7 @@ public struct GitHubSkillMatcher: Sendable {
                 skillPath: skillPath,
                 treeHash: treeHash,
                 confidence: confidence,
-                exactMatch: similarity.exactMatch,
+                exactMatch: fullFolderExact,
                 method: proposal.method,
                 stars: resolvedStars,
                 installs: proposal.installs,
@@ -529,6 +532,8 @@ public struct GitHubSkillMatcher: Sendable {
         let remoteText = (try? await fetchRemoteSkillMarkdown(repo: parsed.repo, path: skillPath)) ?? ""
         let similarity = Self.computeContentSimilarity(localText: localText, remoteText: remoteText)
         let folder = Self.folderPath(for: skillPath)
+        let fullFolderExact = similarity.exactMatch
+            && Self.folderMatchesRemoteTree(localDir: resolvedDir, remoteFolder: folder, snapshot: snapshot)
         let treeHash = folder.isEmpty ? snapshot.treeHashes["__ROOT__"] : snapshot.treeHashes[folder]
         let siblings = Self.findSiblingMatches(
             in: snapshot,
@@ -540,12 +545,12 @@ public struct GitHubSkillMatcher: Sendable {
             repo: parsed.repo,
             skillPath: skillPath,
             treeHash: treeHash,
-            confidence: similarity.exactMatch ? 100 : Self.confidenceScore(similarity: similarity, method: .manual, slugMatchesFolder: true),
-            exactMatch: similarity.exactMatch,
+            confidence: fullFolderExact ? 100 : Self.confidenceScore(similarity: similarity, method: .manual, slugMatchesFolder: true),
+            exactMatch: fullFolderExact,
             method: .manual,
             stars: nil,
             installs: nil,
-            reason: similarity.exactMatch ? "Exact SKILL.md match" : "Manually linked GitHub repo",
+            reason: fullFolderExact ? "Exact folder match" : "Manually linked GitHub repo",
             siblings: siblings
         )
     }
@@ -901,14 +906,99 @@ public struct GitHubSkillMatcher: Sendable {
         return dir == "." ? "" : dir
     }
 
-    /// Checks whether the local `SKILL.md` at `skillDir` matches the remote file at `repo`/`skillPath`.
+    /// Verifies that the local skill directory has the exact same set of files and contents as the remote
+    /// skill folder in `snapshot` (comparing relative paths and Git blob SHA-1s with zero extra network calls).
+    static func folderMatchesRemoteTree(
+        localDir: String,
+        remoteFolder: String,
+        snapshot: SkillsShClient.RepoTreeSnapshot
+    ) -> Bool {
+        let trimmedFolder = remoteFolder.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let prefix = trimmedFolder.isEmpty ? "" : "\(trimmedFolder)/"
+
+        var remoteFiles: [String: String] = [:]
+        for path in snapshot.blobPaths {
+            let rel: String
+            if prefix.isEmpty {
+                rel = path
+            } else {
+                guard path.hasPrefix(prefix) else { continue }
+                rel = String(path.dropFirst(prefix.count))
+            }
+            guard !rel.isEmpty, !shouldIgnoreRelativePath(rel) else { continue }
+            remoteFiles[rel] = snapshot.blobHashes[path] ?? ""
+        }
+        guard !remoteFiles.isEmpty else { return false }
+
+        let fm = FileManager.default
+        let basePath = URL(fileURLWithPath: localDir).resolvingSymlinksInPath().path
+        guard let enumerator = fm.enumerator(atPath: basePath) else { return false }
+
+        var localFiles: [String: URL] = [:]
+        while let rel = enumerator.nextObject() as? String {
+            if shouldIgnoreRelativePath(rel) {
+                enumerator.skipDescendants()
+                continue
+            }
+            let fullUrl = URL(fileURLWithPath: (basePath as NSString).appendingPathComponent(rel)).resolvingSymlinksInPath()
+            if (try? fullUrl.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                localFiles[rel] = fullUrl
+            }
+        }
+
+        guard Set(localFiles.keys) == Set(remoteFiles.keys) else {
+            return false
+        }
+
+        for (rel, localUrl) in localFiles {
+            guard let remoteSha = remoteFiles[rel], isFullGitSha1(remoteSha) else {
+                continue
+            }
+            guard let data = try? Data(contentsOf: localUrl),
+                  gitBlobSha1Hex(for: data) == remoteSha.lowercased()
+            else {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private static func shouldIgnoreRelativePath(_ rel: String) -> Bool {
+        let components = rel.split(separator: "/").map(String.init)
+        for comp in components {
+            if comp == ".DS_Store" || comp == ".git" || comp == "node_modules" || comp == "__pycache__" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isFullGitSha1(_ sha: String) -> Bool {
+        sha.count == 40 && sha.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102) || ($0.value >= 65 && $0.value <= 70)
+        }
+    }
+
+    static func gitBlobSha1Hex(for data: Data) -> String {
+        var hasher = Insecure.SHA1()
+        hasher.update(data: Data("blob \(data.count)\0".utf8))
+        hasher.update(data: data)
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Checks whether the local skill folder at `skillDir` matches the remote folder at `repo`/`skillPath`
+    /// (both `SKILL.md` and every sibling file in the folder).
     public func isExactRemoteMatch(repo: String, skillPath: String, skillDir: String) async -> Bool {
         let resolvedDir = PathUtils.expandTilde(skillDir, home: store.userHome)
         let localPath = (resolvedDir as NSString).appendingPathComponent("SKILL.md")
         guard let localText = try? String(contentsOfFile: localPath, encoding: .utf8),
-              let remoteText = try? await fetchRemoteSkillMarkdown(repo: repo, path: skillPath)
+              let remoteText = try? await fetchRemoteSkillMarkdown(repo: repo, path: skillPath),
+              Self.computeContentSimilarity(localText: localText, remoteText: remoteText).exactMatch,
+              let snapshot = try? await client.fetchRepoTreeCached(repo: repo)
         else { return false }
-        return Self.computeContentSimilarity(localText: localText, remoteText: remoteText).exactMatch
+        let folder = Self.folderPath(for: skillPath)
+        return Self.folderMatchesRemoteTree(localDir: resolvedDir, remoteFolder: folder, snapshot: snapshot)
     }
 
     /// Content-verifies a sibling local skill against an already-known GitHub repository & path.
@@ -931,6 +1021,12 @@ public struct GitHubSkillMatcher: Sendable {
 
         let folder = Self.folderPath(for: skillPath)
         let folderName = folder.isEmpty ? "" : (folder as NSString).lastPathComponent.lowercased()
+        let fullFolderExact: Bool
+        if similarity.exactMatch, let snapshot = try? await client.fetchRepoTreeCached(repo: repo) {
+            fullFolderExact = Self.folderMatchesRemoteTree(localDir: resolvedDir, remoteFolder: folder, snapshot: snapshot)
+        } else {
+            fullFolderExact = false
+        }
         let confidence = Self.confidenceScore(
             similarity: similarity,
             method: method,
@@ -941,11 +1037,11 @@ public struct GitHubSkillMatcher: Sendable {
             skillPath: skillPath,
             treeHash: treeHash,
             confidence: confidence,
-            exactMatch: similarity.exactMatch,
+            exactMatch: fullFolderExact,
             method: method,
             stars: nil,
             installs: nil,
-            reason: Self.formatMatchReason(exactMatch: similarity.exactMatch, method: method, stars: nil, installs: nil),
+            reason: Self.formatMatchReason(exactMatch: fullFolderExact, method: method, stars: nil, installs: nil),
             siblings: []
         )
     }
