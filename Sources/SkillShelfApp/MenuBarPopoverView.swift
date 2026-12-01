@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import SkillShelfCore
 
@@ -16,7 +17,7 @@ struct MenuBarPopoverView: View {
     var onOpenLauncher: () -> Void = {}
     var onOpenSettings: () -> Void = {}
 
-    @FocusState private var isSearchFocused: Bool
+    @State private var localFocusToken: Int = 0
     @State private var showRawQuickLook: Bool = false
     @State private var hoveredSkillId: String? = nil
     @State private var keyboardScrollToken: Int = 0
@@ -125,7 +126,7 @@ struct MenuBarPopoverView: View {
             maxHeight: presentation == .commandPalette ? .infinity : nil
         )
         .onAppear {
-            isSearchFocused = true
+            localFocusToken &+= 1
             if presentation == .commandPalette {
                 paletteSelectedIndex = 0
                 hoveredSkillId = nil
@@ -249,21 +250,48 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            TextField("Search skills…", text: searchTextBinding)
-                .textFieldStyle(.plain)
-                .font(.system(size: 15, weight: .regular))
-                .focused($isSearchFocused)
-                .onSubmit {
+            SpotlightSearchField(
+                text: searchTextBinding,
+                placeholder: "Search skills…",
+                focusToken: presentation == .menuBar ? (model.menuFocusToken &+ localFocusToken) : localFocusToken,
+                onMoveSelection: { delta in
+                    moveSelection(by: delta)
+                },
+                onSubmit: {
                     if let skill = activeRowSkill {
                         openSkillInFullWindow(skill)
                     }
+                },
+                onSpaceWhenEmpty: {
+                    if let skill = activeRowSkill {
+                        toggleQuickLook(for: skill)
+                    }
+                },
+                onRightArrowWhenEmpty: {
+                    if let skill = activeRowSkill, quickLookSkillId != skill.id {
+                        setQuickLookSkillId(skill.id)
+                    }
+                },
+                onLeftArrowWhenEmpty: {
+                    if quickLookSkillId != nil {
+                        setQuickLookSkillId(nil)
+                    }
+                },
+                onEscape: {
+                    if quickLookSkillId != nil {
+                        setQuickLookSkillId(nil)
+                    } else {
+                        onClosePopover()
+                    }
                 }
+            )
+            .frame(height: 22)
 
             if !searchText.isEmpty {
                 Button {
                     searchTextBinding.wrappedValue = ""
                     setSelectedIndex(0)
-                    isSearchFocused = true
+                    localFocusToken &+= 1
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 13))
@@ -632,5 +660,131 @@ struct MenuBarPopoverView: View {
             .frame(height: 44)
         }
         .background(Color.primary.opacity(0.025))
+    }
+}
+
+// MARK: - Reliable AppKit Auto-Focusing Search Field
+
+private final class SpotlightNSTextField: NSTextField {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        claimFocus()
+    }
+
+    func claimFocus() {
+        guard let window else { return }
+        if window.firstResponder !== currentEditor() {
+            window.makeFirstResponder(self)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            if window.firstResponder !== self.currentEditor() {
+                window.makeFirstResponder(self)
+            }
+        }
+    }
+}
+
+private struct SpotlightSearchField: NSViewRepresentable {
+    @Binding var text: String
+    var placeholder: String
+    var focusToken: Int
+    var onMoveSelection: (Int) -> Void
+    var onSubmit: () -> Void
+    var onSpaceWhenEmpty: () -> Void
+    var onRightArrowWhenEmpty: () -> Void
+    var onLeftArrowWhenEmpty: () -> Void
+    var onEscape: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> SpotlightNSTextField {
+        let field = SpotlightNSTextField()
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 15, weight: .regular)
+        field.textColor = .labelColor
+        field.placeholderString = placeholder
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byTruncatingTail
+        field.cell?.isScrollable = true
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.stringValue = text
+        field.delegate = context.coordinator
+        context.coordinator.lastKnownText = text
+        context.coordinator.lastFocusToken = focusToken
+        return field
+    }
+
+    func updateNSView(_ nsView: SpotlightNSTextField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+            context.coordinator.lastKnownText = text
+        }
+        if context.coordinator.lastFocusToken != focusToken {
+            context.coordinator.lastFocusToken = focusToken
+            nsView.claimFocus()
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: SpotlightSearchField
+        var lastKnownText: String = ""
+        var lastFocusToken: Int = 0
+
+        init(parent: SpotlightSearchField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            let newValue = field.stringValue
+            if lastKnownText.isEmpty && newValue == " " {
+                field.stringValue = ""
+                parent.onSpaceWhenEmpty()
+                return
+            }
+            lastKnownText = newValue
+            if parent.text != newValue {
+                parent.text = newValue
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            switch commandSelector {
+            case #selector(NSResponder.moveDown(_:)):
+                parent.onMoveSelection(1)
+                return true
+            case #selector(NSResponder.moveUp(_:)):
+                parent.onMoveSelection(-1)
+                return true
+            case #selector(NSResponder.insertNewline(_:)):
+                parent.onSubmit()
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                parent.onEscape()
+                return true
+            case #selector(NSResponder.moveRight(_:)):
+                if lastKnownText.isEmpty {
+                    parent.onRightArrowWhenEmpty()
+                    return true
+                }
+                return false
+            case #selector(NSResponder.moveLeft(_:)):
+                if lastKnownText.isEmpty {
+                    parent.onLeftArrowWhenEmpty()
+                    return true
+                }
+                return false
+            default:
+                return false
+            }
+        }
     }
 }

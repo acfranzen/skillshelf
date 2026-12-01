@@ -360,6 +360,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             panel.setFrame(targetFrame, display: true, animate: false)
             panel.alphaValue = 1
             panel.makeKeyAndOrderFront(nil)
+            model.menuFocusToken &+= 1
             return
         }
 
@@ -368,6 +369,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             panel.alphaValue = 0
         }
         panel.makeKeyAndOrderFront(nil)
+        model.menuFocusToken &+= 1
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = SkillemetryMotion.popoverEnterDuration

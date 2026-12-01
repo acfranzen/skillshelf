@@ -358,6 +358,7 @@ public final class AppModel {
         }
     }
     public var menuSelectedIndex: Int = 0
+    public var menuFocusToken: Int = 0
     public var menuQuickLookSkillId: String? {
         didSet {
             if (menuQuickLookSkillId != nil) != (oldValue != nil) {
