@@ -199,6 +199,7 @@ public final class AppModel {
     public let syncEngine: ShelfSyncEngine
     public let versionStore: SkillVersionStore
     public let skillsShClient: SkillsShClient
+    public let gitHubMatcher: GitHubSkillMatcher
 
     public var scanResult: ScanResult = .empty
     public var state: ShelfStateFile = ShelfStateFile() {
@@ -208,6 +209,13 @@ public final class AppModel {
     public var versionRevision: Int = 0
     public var isCheckingSkillsShUpdates: Bool = false
     public var isUpdatingSkillsShSlug: String? = nil
+    public var gitHubSuggestions: [String: GitHubRepoCandidate] = [:]
+    public var loadingGitHubMatchSlugs: Set<String> = []
+    public var linkingGitHubSlug: String? = nil
+    public var isScanningGitHubMatches: Bool = false
+    @ObservationIgnored private var checkedGitHubMatchSlugs: Set<String> = []
+    @ObservationIgnored private var gitHubScanTask: Task<Void, Never>?
+    @ObservationIgnored private var hasStartedGitHubBackgroundScan: Bool = false
     private var hasCheckedSkillsShOnStartup: Bool = false
     public private(set) var versionOperationSlug: String?
     public private(set) var versionOperationTitle: String?
@@ -423,6 +431,7 @@ public final class AppModel {
         self.syncEngine = ShelfSyncEngine(store: store)
         self.versionStore = SkillVersionStore(store: store)
         self.skillsShClient = SkillsShClient(store: store)
+        self.gitHubMatcher = GitHubSkillMatcher(store: store)
         self.sidebarDefaults = sidebarDefaults
 
         let savedOrder = (sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.sectionOrder) ?? [])
@@ -950,9 +959,13 @@ public final class AppModel {
 
     private func ensureValidSelection() {
         if sidebarSelection == .attention {
-            if selectedIssueId == nil || !issues.contains(where: { $0.id == selectedIssueId }) {
-                selectedIssueId = issues.first?.id
+            let validBundleIds = Set(gitHubRepoBundles.map(\.id))
+            let validIssueIds = Set(issues.map(\.id))
+            if let current = selectedIssueId,
+               validBundleIds.contains(current) || validIssueIds.contains(current) {
+                return
             }
+            selectedIssueId = gitHubRepoBundles.first?.id ?? issues.first?.id
         } else {
             if let currentId = selectedSkillId, scanCaches.skillsById[currentId] != nil {
                 return
@@ -974,10 +987,111 @@ public final class AppModel {
     }
 
     public var selectedIssue: SkillIssue? {
-        if let id = selectedIssueId, let exact = issues.first(where: { $0.id == id }) {
-            return exact
+        if let id = selectedIssueId {
+            if id.hasPrefix("github-repo:") { return nil }
+            if let exact = issues.first(where: { $0.id == id }) {
+                return exact
+            }
         }
+        if selectedGitHubRepoBundle != nil { return nil }
         return issues.first
+    }
+
+    public struct GitHubRepoBundleSkill: Identifiable, Hashable, Sendable {
+        public var id: String { skill.slug.lowercased() }
+        public let skill: Skill
+        public let candidate: GitHubRepoCandidate
+        public var fileUrl: URL? { candidate.skillFileUrl }
+    }
+
+    public struct GitHubRepoBundle: Identifiable, Hashable, Sendable {
+        public var id: String { "github-repo:\(repo.lowercased())" }
+        public let repo: String
+        public let items: [GitHubRepoBundleSkill]
+        public let topConfidence: Int
+        public let reason: String
+
+        public var repoUrl: URL? {
+            URL(string: "https://github.com/\(repo)")
+        }
+
+        public var hasNewerUpstream: Bool {
+            items.contains { !$0.candidate.exactMatch }
+        }
+    }
+
+    public var gitHubRepoBundles: [GitHubRepoBundle] {
+        guard !gitHubSuggestions.isEmpty else { return [] }
+        let bestBySlug = SkillVersionStore.bestSkillsBySlug(from: scanResult.skills)
+        var grouped: [String: (displayRepo: String, items: [GitHubRepoBundleSkill])] = [:]
+
+        for (slugKey, candidate) in gitHubSuggestions {
+            guard let skill = bestBySlug[slugKey], skill.invalid != true else { continue }
+            if let summary = cachedVersionSummaries[slugKey] {
+                if summary.isUpstreamTracked { continue }
+                if let dismissed = summary.provenance.dismissedSourceRefs,
+                   dismissed.contains(where: { $0.caseInsensitiveCompare(candidate.repo) == .orderedSame }) {
+                    continue
+                }
+            }
+            let repoKey = candidate.repo.lowercased()
+            let entry = GitHubRepoBundleSkill(skill: skill, candidate: candidate)
+            if var existing = grouped[repoKey] {
+                existing.items.append(entry)
+                grouped[repoKey] = existing
+            } else {
+                grouped[repoKey] = (displayRepo: candidate.repo, items: [entry])
+            }
+        }
+
+        return grouped.values.compactMap { group in
+            let sortedItems = group.items.sorted { lhs, rhs in
+                if lhs.candidate.confidence != rhs.candidate.confidence {
+                    return lhs.candidate.confidence > rhs.candidate.confidence
+                }
+                return lhs.skill.name.localizedCaseInsensitiveCompare(rhs.skill.name) == .orderedAscending
+            }
+            guard let lead = sortedItems.first else { return nil }
+            return GitHubRepoBundle(
+                repo: group.displayRepo,
+                items: sortedItems,
+                topConfidence: lead.candidate.confidence,
+                reason: lead.candidate.reason
+            )
+        }
+        .sorted { lhs, rhs in
+            if (lhs.items.count > 1) != (rhs.items.count > 1) {
+                return lhs.items.count > 1
+            }
+            if lhs.topConfidence != rhs.topConfidence {
+                return lhs.topConfidence > rhs.topConfidence
+            }
+            return lhs.repo.localizedCaseInsensitiveCompare(rhs.repo) == .orderedAscending
+        }
+    }
+
+    public var selectedGitHubRepoBundle: GitHubRepoBundle? {
+        let bundles = gitHubRepoBundles
+        guard !bundles.isEmpty else { return nil }
+        if let id = selectedIssueId {
+            if let exact = bundles.first(where: { $0.id == id }) {
+                return exact
+            }
+            if issues.contains(where: { $0.id == id }) {
+                return nil
+            }
+        }
+        return bundles.first
+    }
+
+    public var flaggedBadgeCount: Int {
+        issues.count + gitHubRepoBundles.count
+    }
+
+    public func openFlaggedGitHubBundle(forRepo repo: String) {
+        isInspectorPresented = false
+        selectedIssueId = "github-repo:\(repo.lowercased())"
+        sidebarSelection = .attention
     }
 
     public func appStoreBreakdown(for appKey: String) -> [AppStoreBreakdownNode] {
@@ -1168,7 +1282,17 @@ public final class AppModel {
             return (node?.label ?? storeKey, node?.path ?? "")
 
         case .attention:
-            return ("Flagged", "\(issues.count) issue\(issues.count == 1 ? "" : "s")")
+            let repoCount = gitHubRepoBundles.count
+            let issueCount = issues.count
+            if repoCount > 0 && issueCount > 0 {
+                return (
+                    "Flagged",
+                    "\(repoCount) GitHub repo\(repoCount == 1 ? "" : "s") · \(issueCount) copy issue\(issueCount == 1 ? "" : "s")"
+                )
+            } else if repoCount > 0 {
+                return ("Flagged", "\(repoCount) GitHub repo\(repoCount == 1 ? "" : "s")")
+            }
+            return ("Flagged", "\(issueCount) issue\(issueCount == 1 ? "" : "s")")
 
         case .discover:
             let trimmed = discoverQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2177,6 +2301,10 @@ public final class AppModel {
                 hasCheckedSkillsShOnStartup = true
                 await checkSkillsShUpdates(silent: true)
             }
+            if !hasStartedGitHubBackgroundScan && canProcessVersionSummaries && NSClassFromString("XCTestCase") == nil {
+                hasStartedGitHubBackgroundScan = true
+                startBackgroundGitHubMatchScan(force: false)
+            }
         }
     }
 
@@ -2250,9 +2378,15 @@ public final class AppModel {
             startVersionWorkIfNeeded()
         }
         if !silent {
+            let targetSourceLabel: String = {
+                if let slug, let cached = cachedVersionSummaries[slug.lowercased()] {
+                    return cached.provenance.displaySourceName
+                }
+                return "upstream"
+            }()
             onToast?(NotchToastPayload(
                 title: "Checking for Updates…",
-                subtitle: slug.map { "Checking \($0) on skills.sh" } ?? "Checking skills.sh repos",
+                subtitle: slug.map { "Checking \($0) on \(targetSourceLabel)" } ?? "Checking skills.sh & GitHub repos",
                 symbol: "arrow.triangle.2.circlepath",
                 isLoading: true
             ))
@@ -2275,11 +2409,11 @@ public final class AppModel {
             title = results.isEmpty ? "Update Check Failed" : "\(updateCount) Updates Available"
             subtitle = "\(results.count) checked · \(report.failedSkillCount) failed · Try again"
         } else if results.isEmpty {
-            title = "No skills.sh Skills to Check"
-            subtitle = "Add a managed skill to check for updates."
+            title = "No Managed Skills to Check"
+            subtitle = "Install from skills.sh or link a GitHub repo to check for updates."
         } else {
             title = updateCount > 0 ? "\(updateCount) Update\(updateCount == 1 ? "" : "s") Available" : "All Up to Date"
-            subtitle = "Checked \(results.count) skills.sh skill\(results.count == 1 ? "" : "s")"
+            subtitle = "Checked \(results.count) upstream skill\(results.count == 1 ? "" : "s")"
         }
         let failed = report.failedSkillCount > 0 || report.persistenceError != nil
         onToast?(NotchToastPayload(
@@ -2305,10 +2439,11 @@ public final class AppModel {
             isUpdatingSkillsShSlug = nil
             startVersionWorkIfNeeded()
         }
+        let sourceName = cachedVersionSummary(for: skill)?.provenance.displaySourceName ?? "upstream"
         let operationTitle = "\(reverting ? "Reverting" : "Updating") \(skill.name)…"
         onToast?(NotchToastPayload(
             title: operationTitle,
-            subtitle: reverting ? "Restoring clean skills.sh copy" : "Pulling latest from skills.sh",
+            subtitle: reverting ? "Restoring clean \(sourceName) copy" : "Pulling latest from \(sourceName)",
             symbol: "arrow.down.circle.fill",
             isLoading: true
         ))
@@ -2364,6 +2499,470 @@ public final class AppModel {
 
     public func fetchSkillsShUpstreamDiff(for skill: Skill) async throws -> SkillDiffResult {
         try await skillsShClient.fetchUpstreamDiff(for: skill.slug, skillDir: skill.realPath)
+    }
+
+    // MARK: - GitHub Repo Detection & Linking
+
+    public func gitHubSuggestion(for skill: Skill) -> GitHubRepoCandidate? {
+        gitHubSuggestions[skill.slug.lowercased()]
+    }
+
+    public func isDetectingGitHubMatch(for skill: Skill) -> Bool {
+        loadingGitHubMatchSlugs.contains(skill.slug.lowercased())
+    }
+
+    private func isEligibleForGitHubLinking(_ skill: Skill) -> Bool {
+        guard skill.invalid != true else { return false }
+        guard !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key) else {
+            return false
+        }
+        guard ShelfHierarchyAnalyzer.skillRepoInfo(for: skill, apps: scanResult.apps, home: store.userHome) == nil else {
+            return false
+        }
+        return cachedVersionSummaries[skill.slug.lowercased()]?.isUpstreamTracked != true
+    }
+
+    private func eligibleUnlinkedSiblingSlugs(excluding slugKey: String) -> [String] {
+        let bestBySlug = SkillVersionStore.bestSkillsBySlug(from: scanResult.skills)
+        var slugs: [String] = []
+        for (key, other) in bestBySlug {
+            guard key != slugKey else { continue }
+            guard isEligibleForGitHubLinking(other) else { continue }
+            slugs.append(other.slug)
+        }
+        return slugs
+    }
+
+    public func detectGitHubMatch(for skill: Skill, force: Bool = false) async {
+        let key = skill.slug.lowercased()
+        guard !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key),
+              ShelfHierarchyAnalyzer.skillRepoInfo(for: skill, apps: scanResult.apps, home: store.userHome) == nil
+        else {
+            gitHubSuggestions.removeValue(forKey: key)
+            return
+        }
+        let summary = cachedVersionSummary(for: skill) ?? versionSummary(for: skill)
+        guard !summary.isUpstreamTracked else {
+            gitHubSuggestions.removeValue(forKey: key)
+            return
+        }
+        if !force && (checkedGitHubMatchSlugs.contains(key) || loadingGitHubMatchSlugs.contains(key)) {
+            return
+        }
+
+        let variantDirs = variants(for: skill).map(\.realPath)
+        let dismissed = Set(summary.provenance.dismissedSourceRefs ?? [])
+        let otherUnlinkedSlugs = eligibleUnlinkedSiblingSlugs(excluding: key)
+
+        loadingGitHubMatchSlugs.insert(key)
+        defer { loadingGitHubMatchSlugs.remove(key) }
+
+        let matcher = gitHubMatcher
+        let slug = skill.slug
+        let realPath = skill.realPath
+        let workingHash = summary.workingHash
+        let outcome = await Task.detached(priority: .utility) {
+            await matcher.findBestMatchOutcome(
+                slug: slug,
+                skillDir: realPath,
+                variantDirs: variantDirs,
+                dismissedRepos: dismissed,
+                otherUnlinkedSlugs: otherUnlinkedSlugs,
+                includeGitHubRepoSearch: true
+            )
+        }.value
+
+        guard !Task.isCancelled else { return }
+        switch outcome {
+        case .matched(let candidate):
+            checkedGitHubMatchSlugs.insert(key)
+            gitHubSuggestions[key] = candidate
+            await Task.detached(priority: .utility) {
+                var cache = matcher.loadMatchCache()
+                cache[key] = GitHubSkillMatcher.MatchCacheEntry(
+                    contentHash: workingHash,
+                    checkedAt: Date(),
+                    candidate: candidate
+                )
+                matcher.saveMatchCache(cache)
+            }.value
+        case .noMatch:
+            checkedGitHubMatchSlugs.insert(key)
+            gitHubSuggestions.removeValue(forKey: key)
+        case .rateLimited:
+            break
+        }
+    }
+
+    public func linkSkillToGitHub(
+        _ skill: Skill,
+        candidate: GitHubRepoCandidate,
+        includeSiblings: Bool = false
+    ) async {
+        guard canEditSkillVersions else { return }
+        linkingGitHubSlug = skill.slug
+        defer {
+            linkingGitHubSlug = nil
+            startVersionWorkIfNeeded()
+        }
+        await pauseVersionWorkForLibraryWrite()
+
+        let storeRef = versionStore
+        let matcher = gitHubMatcher
+        var linkedSlugs: [String] = []
+
+        do {
+            let primarySummary = try storeRef.linkToGitHub(
+                slug: skill.slug,
+                repo: candidate.repo,
+                skillPath: candidate.skillPath,
+                treeHash: candidate.treeHash,
+                exactMatch: candidate.exactMatch,
+                skillDir: skill.realPath
+            )
+            let primaryKey = skill.slug.lowercased()
+            cachedVersionSummaries[primaryKey] = primarySummary
+            gitHubSuggestions.removeValue(forKey: primaryKey)
+            linkedSlugs.append(skill.slug)
+
+            if includeSiblings && !candidate.siblings.isEmpty {
+                let bestBySlug = SkillVersionStore.bestSkillsBySlug(from: scanResult.skills)
+                for sibling in candidate.siblings {
+                    let sibKey = sibling.slug.lowercased()
+                    guard let sibSkill = bestBySlug[sibKey],
+                          isEligibleForGitHubLinking(sibSkill)
+                    else { continue }
+                    let sibExact = await matcher.isExactRemoteMatch(
+                        repo: candidate.repo,
+                        skillPath: sibling.skillPath,
+                        skillDir: sibSkill.realPath
+                    )
+                    if let sibSummary = try? storeRef.linkToGitHub(
+                        slug: sibSkill.slug,
+                        repo: candidate.repo,
+                        skillPath: sibling.skillPath,
+                        treeHash: sibling.treeHash,
+                        exactMatch: sibExact,
+                        skillDir: sibSkill.realPath
+                    ) {
+                        cachedVersionSummaries[sibKey] = sibSummary
+                        gitHubSuggestions.removeValue(forKey: sibKey)
+                        linkedSlugs.append(sibSkill.slug)
+                    }
+                }
+            }
+
+            versionRevision += 1
+            let title = linkedSlugs.count > 1
+                ? "Linked \(linkedSlugs.count) Skills to GitHub"
+                : "Linked to \(candidate.repo)"
+            let subtitle = linkedSlugs.count > 1
+                ? "Tracking \(candidate.repo) for updates"
+                : (primarySummary.state == .updateAvailable ? "Newer version available on GitHub" : "Up to date with GitHub")
+            onToast?(NotchToastPayload(
+                title: title,
+                subtitle: subtitle,
+                symbol: "checkmark.circle.fill"
+            ))
+        } catch {
+            onToast?(NotchToastPayload(
+                title: "Link Failed",
+                subtitle: error.localizedDescription,
+                symbol: "exclamationmark.triangle.fill",
+                isWarning: true
+            ))
+        }
+    }
+
+    public func linkSkillToManualGitHub(_ skill: Skill, repoInput: String) async throws {
+        guard canEditSkillVersions else { return }
+        let key = skill.slug.lowercased()
+        let otherUnlinkedSlugs = eligibleUnlinkedSiblingSlugs(excluding: key)
+        let candidate = try await gitHubMatcher.resolveManualRepo(
+            input: repoInput,
+            slug: skill.slug,
+            skillDir: skill.realPath,
+            otherUnlinkedSlugs: otherUnlinkedSlugs
+        )
+        await linkSkillToGitHub(skill, candidate: candidate, includeSiblings: false)
+    }
+
+    public func dismissGitHubMatch(for skill: Skill, repo: String) {
+        let key = skill.slug.lowercased()
+        gitHubSuggestions.removeValue(forKey: key)
+        checkedGitHubMatchSlugs.insert(key)
+        try? versionStore.dismissGitHubSuggestion(slug: skill.slug, repo: repo)
+        scheduleVersionSummaries(changedSlugs: [key])
+    }
+
+    public func unlinkSkillFromGitHub(_ skill: Skill) async {
+        guard canEditSkillVersions else { return }
+        await pauseVersionWorkForLibraryWrite()
+        defer { startVersionWorkIfNeeded() }
+        do {
+            let summary = try versionStore.unlinkGitHub(slug: skill.slug, skillDir: skill.realPath)
+            let key = skill.slug.lowercased()
+            cachedVersionSummaries[key] = summary
+            checkedGitHubMatchSlugs.insert(key)
+            gitHubSuggestions.removeValue(forKey: key)
+            versionRevision += 1
+            onToast?(NotchToastPayload(
+                title: "Unlinked from GitHub",
+                subtitle: "\(skill.name) is now tracked locally",
+                symbol: "link.badge.minus"
+            ))
+        } catch {
+            onToast?(NotchToastPayload(
+                title: "Unlink Failed",
+                subtitle: error.localizedDescription,
+                symbol: "exclamationmark.triangle.fill",
+                isWarning: true
+            ))
+        }
+    }
+
+    public func linkGitHubRepoBundle(_ bundle: GitHubRepoBundle) async {
+        guard canEditSkillVersions else { return }
+        linkingGitHubSlug = bundle.repo
+        defer {
+            linkingGitHubSlug = nil
+            startVersionWorkIfNeeded()
+        }
+        await pauseVersionWorkForLibraryWrite()
+
+        var linkedCount = 0
+        for item in bundle.items {
+            do {
+                let summary = try versionStore.linkToGitHub(
+                    slug: item.skill.slug,
+                    repo: item.candidate.repo,
+                    skillPath: item.candidate.skillPath,
+                    treeHash: item.candidate.treeHash,
+                    exactMatch: item.candidate.exactMatch,
+                    skillDir: item.skill.realPath
+                )
+                let key = item.skill.slug.lowercased()
+                cachedVersionSummaries[key] = summary
+                gitHubSuggestions.removeValue(forKey: key)
+                linkedCount += 1
+            } catch {
+                continue
+            }
+        }
+
+        if linkedCount > 0 {
+            versionRevision += 1
+            ensureValidSelection()
+            onToast?(NotchToastPayload(
+                title: linkedCount > 1 ? "Linked \(linkedCount) Skills to GitHub" : "Linked to \(bundle.repo)",
+                subtitle: "Tracking \(bundle.repo) for updates",
+                symbol: "checkmark.circle.fill"
+            ))
+        }
+    }
+
+    public func dismissGitHubRepoBundle(_ bundle: GitHubRepoBundle) {
+        var changed = Set<String>()
+        for item in bundle.items {
+            let key = item.skill.slug.lowercased()
+            gitHubSuggestions.removeValue(forKey: key)
+            checkedGitHubMatchSlugs.insert(key)
+            try? versionStore.dismissGitHubSuggestion(slug: item.skill.slug, repo: bundle.repo)
+            changed.insert(key)
+        }
+        if !changed.isEmpty {
+            scheduleVersionSummaries(changedSlugs: changed)
+        }
+        ensureValidSelection()
+    }
+
+    public func startBackgroundGitHubMatchScan(force: Bool = false) {
+        gitHubScanTask?.cancel()
+        gitHubScanTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runBackgroundGitHubMatchScan(force: force)
+        }
+    }
+
+    private func runBackgroundGitHubMatchScan(force: Bool) async {
+        let matcher = gitHubMatcher
+        let bestBySlug = SkillVersionStore.bestSkillsBySlug(from: scanResult.skills)
+        let apps = scanResult.apps
+        let home = store.userHome
+
+        struct ScanTarget: Sendable {
+            let slug: String
+            let key: String
+            let realPath: String
+            let variantDirs: [String]
+            let workingHash: String
+            let dismissed: Set<String>
+            var hasLocalMetadata: Bool = false
+        }
+
+        var rawTargets: [ScanTarget] = []
+        for (key, skill) in bestBySlug {
+            guard skill.invalid != true else { continue }
+            guard !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key) else {
+                continue
+            }
+            // Skip project-scoped workspace skills (they belong to their own local project repo)
+            if ShelfHierarchyAnalyzer.skillRepoInfo(for: skill, apps: apps, home: home) != nil { continue }
+            let summary = cachedVersionSummaries[key]
+            if summary?.isUpstreamTracked == true { continue }
+            let dismissed = Set(summary?.provenance.dismissedSourceRefs ?? [])
+            let variantDirs = variants(for: skill).map(\.realPath)
+            let workingHash = summary?.workingHash ?? ""
+            rawTargets.append(ScanTarget(
+                slug: skill.slug,
+                key: key,
+                realPath: skill.realPath,
+                variantDirs: variantDirs,
+                workingHash: workingHash,
+                dismissed: dismissed
+            ))
+        }
+        guard !rawTargets.isEmpty else { return }
+
+        // Classify local metadata (.git, Claude marketplace, plugin.json) and load cache off the main actor.
+        let prepared = await Task.detached(priority: .utility) { () -> (targets: [ScanTarget], cache: [String: GitHubSkillMatcher.MatchCacheEntry]) in
+            var classified = rawTargets.map { target -> ScanTarget in
+                var copy = target
+                copy.hasLocalMetadata = matcher.hasLocalSignals(
+                    slug: target.slug,
+                    skillDir: target.realPath,
+                    variantDirs: target.variantDirs
+                )
+                return copy
+            }
+            // Tier 1: skills with local metadata (.git, Claude marketplace, plugin.json) — 0 search API calls!
+            // Tier 2: user-installed top-level skills
+            // Tier 3: deep plugin skills
+            classified.sort { lhs, rhs in
+                if lhs.hasLocalMetadata != rhs.hasLocalMetadata { return lhs.hasLocalMetadata }
+                let lhsIsPlugin = lhs.realPath.contains("/plugins/")
+                let rhsIsPlugin = rhs.realPath.contains("/plugins/")
+                if lhsIsPlugin != rhsIsPlugin { return !lhsIsPlugin }
+                return lhs.slug.localizedCaseInsensitiveCompare(rhs.slug) == .orderedAscending
+            }
+            return (classified, matcher.loadMatchCache())
+        }.value
+
+        guard !Task.isCancelled else { return }
+        let targets = prepared.targets
+        var cache = prepared.cache
+
+        let now = Date()
+        var pending: [ScanTarget] = []
+        for target in targets {
+            if !force, let cached = cache[target.key], cached.contentHash == target.workingHash {
+                let ttl: TimeInterval = cached.candidate != nil ? (7 * 86_400) : 86_400
+                if now.timeIntervalSince(cached.checkedAt) < ttl {
+                    if let cand = cached.candidate,
+                       !target.dismissed.contains(cand.repo.lowercased()) {
+                        checkedGitHubMatchSlugs.insert(target.key)
+                        gitHubSuggestions[target.key] = cand
+                    }
+                    continue
+                }
+            }
+            pending.append(target)
+        }
+
+        guard !pending.isEmpty else { return }
+        isScanningGitHubMatches = true
+        defer { isScanningGitHubMatches = false }
+
+        let allTargetSlugs = targets.map(\.slug)
+        let targetByKey = Dictionary(uniqueKeysWithValues: targets.map { ($0.key, $0) })
+        var resolvedKeys = Set<String>()
+
+        for target in pending {
+            if Task.isCancelled { break }
+            if resolvedKeys.contains(target.key) { continue }
+
+            var outcome = await Task.detached(priority: .utility) {
+                await matcher.findBestMatchOutcome(
+                    slug: target.slug,
+                    skillDir: target.realPath,
+                    variantDirs: target.variantDirs,
+                    dismissedRepos: target.dismissed,
+                    otherUnlinkedSlugs: allTargetSlugs,
+                    includeGitHubRepoSearch: false
+                )
+            }.value
+
+            guard !Task.isCancelled else { break }
+            if outcome == .rateLimited {
+                // Brief backoff + single retry before stopping remote lookups cleanly.
+                try? await Task.sleep(for: .seconds(2))
+                if Task.isCancelled { break }
+                outcome = await Task.detached(priority: .utility) {
+                    await matcher.findBestMatchOutcome(
+                        slug: target.slug,
+                        skillDir: target.realPath,
+                        variantDirs: target.variantDirs,
+                        dismissedRepos: target.dismissed,
+                        otherUnlinkedSlugs: allTargetSlugs,
+                        includeGitHubRepoSearch: false
+                    )
+                }.value
+                if outcome == .rateLimited {
+                    break
+                }
+            }
+            let candidate: GitHubRepoCandidate? = {
+                if case .matched(let hit) = outcome { return hit }
+                return nil
+            }()
+            resolvedKeys.insert(target.key)
+            cache[target.key] = GitHubSkillMatcher.MatchCacheEntry(
+                contentHash: target.workingHash,
+                checkedAt: Date(),
+                candidate: candidate
+            )
+            if let candidate {
+                checkedGitHubMatchSlugs.insert(target.key)
+                gitHubSuggestions[target.key] = candidate
+
+                // Fan out to sibling skills from the same already-cached GitHub tree (0 extra search calls!)
+                for sib in candidate.siblings {
+                    let sibKey = sib.slug.lowercased()
+                    guard !resolvedKeys.contains(sibKey),
+                          let sibTarget = targetByKey[sibKey],
+                          !sibTarget.dismissed.contains(candidate.repo.lowercased())
+                    else { continue }
+
+                    let sibCandidate = await Task.detached(priority: .utility) {
+                        await matcher.verifyCandidate(
+                            repo: candidate.repo,
+                            skillPath: sib.skillPath,
+                            treeHash: sib.treeHash,
+                            slug: sibTarget.slug,
+                            skillDir: sibTarget.realPath,
+                            method: candidate.method
+                        )
+                    }.value
+                    if let sibCandidate {
+                        resolvedKeys.insert(sibKey)
+                        checkedGitHubMatchSlugs.insert(sibKey)
+                        gitHubSuggestions[sibKey] = sibCandidate
+                        cache[sibKey] = GitHubSkillMatcher.MatchCacheEntry(
+                            contentHash: sibTarget.workingHash,
+                            checkedAt: Date(),
+                            candidate: sibCandidate
+                        )
+                    }
+                }
+            }
+
+            // Persist progressively and pace politely to stay well below skills.sh/GitHub rate limits
+            let cacheSnapshot = cache
+            await Task.detached(priority: .utility) {
+                matcher.saveMatchCache(cacheSnapshot)
+            }.value
+            try? await Task.sleep(for: .milliseconds(240))
+        }
     }
 
     public func openSkillemetryEvaluation(for skill: Skill) {
