@@ -338,6 +338,7 @@ public final class AppModel {
     public var launcherSelectedIndex: Int = 0
     public private(set) var menuFilteredSkills: [Skill] = []
     public private(set) var launcherFilteredSkills: [(skill: Skill, locationCount: Int)] = []
+    public var commandKQuickLookSkillId: String? = nil
     var commandKQuery = "" {
         didSet {
             if commandKQuery != oldValue {

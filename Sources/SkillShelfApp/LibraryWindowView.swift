@@ -119,17 +119,31 @@ struct LibraryWindowView: View {
             }
         }
         .overlay {
-            // Keyboard-initiated ⌘K Quick Jump: instant (0ms) — never animate 100+/day command palettes
+            // Keyboard-initiated ⌘K Quick Jump: instant (0ms) — reuses Spotlight MenuBarPopoverView
             FastModalHost(
                 isPresented: model.showingCommandK,
                 isInstant: true,
-                maxWidth: 560,
-                maxHeight: 400,
-                onDismiss: { model.showingCommandK = false }
-            ) {
-                CommandKModalSheet(model: model) {
+                maxWidth: model.commandKQuickLookSkillId != nil
+                    ? DesktopShellCoordinator.expandedMenuSize.width
+                    : DesktopShellCoordinator.compactMenuSize.width,
+                maxHeight: DesktopShellCoordinator.expandedMenuSize.height,
+                onDismiss: {
+                    model.commandKQuickLookSkillId = nil
                     model.showingCommandK = false
                 }
+            ) {
+                MenuBarPopoverView(
+                    model: model,
+                    presentation: .commandPalette,
+                    onClosePopover: {
+                        model.commandKQuickLookSkillId = nil
+                        model.showingCommandK = false
+                    },
+                    onOpenLibrary: {
+                        model.commandKQuickLookSkillId = nil
+                        model.showingCommandK = false
+                    }
+                )
             }
         }
         .overlay {
