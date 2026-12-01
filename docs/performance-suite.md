@@ -20,6 +20,17 @@ Run the first two commands in their respective checkouts. The default is 500 ski
 
 `toggle.*.ready` records when the harness first observes that the model accepts another write. `toggle.*.reconciled` records when it observes that the scan has settled. Both are sampled at roughly 1 ms intervals. Startup, initial baselines, and the toggle during an existing rescan are one-shot scenarios. Repeat entire runs to compare those. These and the offscreen render measurements cover application work before presentation.
 
+## Cards and List window benchmark
+
+Run the hosted Library benchmark on macOS from each release checkout.
+
+```bash
+SKILLSHELF_RUN_BENCHMARKS=1 SKILLSHELF_BENCHMARK_HOSTED_LIBRARY=1 \
+  swift test -c release --build-system native --filter hostedLibrarySwitching
+```
+
+The test opens a 1280 × 800 Library window with 500 synthetic skills. It switches layouts with a short skill selected and again with a 160-row, eight-column table selected. Each direction reports the first switch and the median of 11 return visits. Timing starts at the layout selection and ends after AppKit lays out and draws the window. Use the screen-recording procedure below to include mouse delivery and display presentation.
+
 ## Native window and button timings
 
 Generate a fixture for the native pass with `--native-fixture /tmp/skillshelf-native-fixture`. Use a new directory. This adds a small Performance Fixture Plugin for the pack switch. The first 20 skills have drift copies for the Compare Diff check. Wait for the initial version labels before opening local history. Quit any running SkillShelf instance so the copy being measured receives its hotkeys. Launch the packaged app executable from Terminal with the same fixture for each release.

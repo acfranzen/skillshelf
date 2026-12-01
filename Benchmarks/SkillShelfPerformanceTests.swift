@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SkillShelfCore
 import SwiftUI
@@ -250,4 +251,124 @@ private struct Report: Encodable {
     let driftCopies: Int
     let requestedSamples: Int
     let metrics: [String: Metric]
+}
+
+@MainActor
+extension SkillShelfPerformanceTests {
+    @Test(
+        "Hosted Library view switching",
+        .enabled(if: ProcessInfo.processInfo.environment["SKILLSHELF_BENCHMARK_HOSTED_LIBRARY"] == "1")
+    )
+    func hostedLibrarySwitching() async throws {
+        let count = 500
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("skillshelf-ui-perf-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try makeFixture(at: root, count: count)
+
+        let store = ShelfStore(userHome: root.path, skillemetryHome: root.appendingPathComponent(".skillemetry").path)
+        let model = AppModel(store: store)
+        await model.refreshScan(reason: .startup)
+        try #require(model.uniqueSkillCount == count)
+        model.sidebarSelection = .all
+
+        _ = NSApplication.shared
+        let shared = model.scanResult.skills.filter { $0.store.key == "shared" }
+        let short = try #require(shared.first(where: { $0.slug == "audit-skill-0001" }))
+        let tableSlug = String(format: "audit-skill-%04d", count)
+        let table = try #require(shared.first(where: { $0.slug == tableSlug }))
+        for (scenario, skill) in [("short", short), ("table", table)] {
+            model.selectedSkillId = skill.id
+            let replacement = skill.id == short.id ? table : short
+            try await measureHostedSwitches(model: model, scenario: scenario, replacement: replacement)
+        }
+    }
+
+    private func measureHostedSwitches(model: AppModel, scenario: String, replacement: Skill) async throws {
+        let controller = NSHostingController(rootView: LibraryWindowView(model: model))
+        let window = NSWindow(contentViewController: controller)
+        window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
+        window.toolbarStyle = .unified
+        window.setContentSize(NSSize(width: 1280, height: 800))
+        window.isReleasedWhenClosed = false
+        window.orderBack(nil)
+        defer { window.close() }
+
+        // Measure application-side layout/display in a native window, before compositor presentation.
+        func updateWindow() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    controller.view.layoutSubtreeIfNeeded()
+                    window.displayIfNeeded()
+                    continuation.resume()
+                }
+            }
+        }
+
+        func splitViews(in view: NSView) -> [NSSplitView] {
+            let root = (view as? NSSplitView).map { [$0] } ?? []
+            return root + view.subviews.flatMap(splitViews)
+        }
+
+        try await Task.sleep(for: .milliseconds(500))
+        await updateWindow()
+        let cardsSplitCount = splitViews(in: controller.view).count
+        try #require(cardsSplitCount > 0)
+
+        let samples = Samples()
+        for _ in 0..<12 {
+            let listStart = ContinuousClock.now
+            model.browserLayoutMode = .list
+            await updateWindow()
+            samples.add("Cards → List", since: listStart)
+            try #require(splitViews(in: controller.view).count == cardsSplitCount + 1)
+            try await Task.sleep(for: .milliseconds(200))
+
+            let cardsStart = ContinuousClock.now
+            model.browserLayoutMode = .cards
+            await updateWindow()
+            samples.add("List → Cards", since: cardsStart)
+            try #require(splitViews(in: controller.view).count == cardsSplitCount)
+            try await Task.sleep(for: .milliseconds(200))
+        }
+
+        for (direction, times) in samples.values.sorted(by: { $0.key < $1.key }) {
+            let warm = Metric(Array(times.dropFirst()))
+            print("Hosted \(scenario), \(direction), ms: first \(times[0]), warm median \(warm.medianMs), samples \(times)")
+        }
+
+        func hasSkillToggle(in view: NSView) -> Bool {
+            (view.accessibilityRole() == .button && view.accessibilityValue() is NSNumber) ||
+                view.subviews.contains { hasSkillToggle(in: $0) }
+        }
+
+        func listHasSkillToggle() throws -> Bool {
+            let listSplit = try #require(splitViews(in: controller.view).last)
+            let rows = try #require(listSplit.arrangedSubviews.first)
+            return hasSkillToggle(in: rows)
+        }
+
+        // Switch the detached List to an empty search, then change the selection and restore results.
+        model.searchText = "no-matching-fixture-skill"
+        await updateWindow()
+        model.browserLayoutMode = .list
+        await updateWindow()
+        try #require(splitViews(in: controller.view).count == cardsSplitCount + 1)
+        let emptyListHasResults = try listHasSkillToggle()
+        try #require(!emptyListHasResults)
+
+        model.browserLayoutMode = .cards
+        await updateWindow()
+        model.searchText = replacement.slug
+        model.selectedSkillId = replacement.id
+        await updateWindow()
+        model.browserLayoutMode = .list
+        await updateWindow()
+        try #require(splitViews(in: controller.view).count == cardsSplitCount + 1)
+        let filteredListHasResults = try listHasSkillToggle()
+        try #require(filteredListHasResults)
+        try #require(model.selectedSkill?.id == replacement.id)
+
+        model.searchText = ""
+        model.browserLayoutMode = .cards
+    }
 }

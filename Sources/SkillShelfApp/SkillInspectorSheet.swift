@@ -108,7 +108,7 @@ struct SkillDetailPane: View {
                     .padding(.vertical, 24)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
+                        LazyVStack(alignment: .leading, spacing: 20) {
                             copyReviewCards
                             descriptionSection
                             instructionsColumn(scrolls: false)
