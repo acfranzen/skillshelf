@@ -56,7 +56,8 @@ struct SkillsShUpdateCheckTests {
         configuration.protocolClasses = [CatalogFixtureProtocol.self]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let client = SkillsShClient(store: store, session: session)
+        let client = SkillsShClient(store: store, session: session, githubTokenOverride: "test-gh-token")
+        CatalogFixtureProtocol.resetRecordedAuthHeaders()
 
         // Seed an existing lockfile with extra unknown fields that MUST be preserved
         let existingLock = """
@@ -158,15 +159,42 @@ struct SkillsShUpdateCheckTests {
         #expect(!wkInstall.usedNpxFallback)
         #expect(fm.fileExists(atPath: "\(root.path)/.agents/skills/ui-taste/SKILL.md"))
         #expect(fm.fileExists(atPath: "\(root.path)/.agents/skills/ui-taste/reference/craft.md"))
+
+        // 5. Security: GITHUB_TOKEN is ONLY sent to GitHub hosts, NEVER to skills.sh or third-party .well-known hosts
+        let recordedAuth = CatalogFixtureProtocol.snapshotRecordedAuthHeaders()
+        #expect(recordedAuth["api.github.com"] == "Bearer test-gh-token")
+        #expect(recordedAuth["raw.githubusercontent.com"] == "Bearer test-gh-token")
+        #expect(recordedAuth["skills.sh"] == nil)
+        #expect(recordedAuth["uizze.sh"] == nil)
     }
 }
 
 private final class CatalogFixtureProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var authByHost: [String: String] = [:]
+
+    static func resetRecordedAuthHeaders() {
+        lock.lock()
+        authByHost.removeAll()
+        lock.unlock()
+    }
+
+    static func snapshotRecordedAuthHeaders() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return authByHost
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         guard let url = request.url, let client else { return }
+        if let host = url.host, let auth = request.value(forHTTPHeaderField: "Authorization") {
+            Self.lock.lock()
+            Self.authByHost[host] = auth
+            Self.lock.unlock()
+        }
         let status: Int
         let body: String
 

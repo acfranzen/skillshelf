@@ -303,14 +303,21 @@ public enum SkillsShError: LocalizedError, Sendable {
 public struct SkillsShClient: Sendable {
     public let store: ShelfStore
     private let session: URLSession
+    private let githubTokenOverride: String?
+
+    private static let allowedGitHubAuthHosts: Set<String> = [
+        "api.github.com",
+        "raw.githubusercontent.com"
+    ]
 
     public init(store: ShelfStore = ShelfStore()) {
-        self.init(store: store, session: .shared)
+        self.init(store: store, session: .shared, githubTokenOverride: nil)
     }
 
-    init(store: ShelfStore, session: URLSession) {
+    init(store: ShelfStore, session: URLSession, githubTokenOverride: String? = nil) {
         self.store = store
         self.session = session
+        self.githubTokenOverride = githubTokenOverride
     }
 
     public var globalLockfilePath: String {
@@ -1080,7 +1087,7 @@ public struct SkillsShClient: Sendable {
         guard let indexUrl = URL(string: "https://\(domain)/.well-known/skills/index.json") else {
             throw SkillsShError.invalidRepositorySource(domain)
         }
-        let data = try await githubGet(url: indexUrl, acceptRaw: true)
+        let data = try await publicGet(url: indexUrl)
         let decoded = try JSONDecoder().decode(WellKnownIndexResponse.self, from: data)
         let entries = decoded.skills ?? []
         let lower = skillId.lowercased()
@@ -1096,7 +1103,7 @@ public struct SkillsShClient: Sendable {
         guard let mdUrl = URL(string: "https://\(domain)/.well-known/skills/\(encodedName)/SKILL.md") else {
             throw SkillsShError.invalidRepositorySource(domain)
         }
-        let rawData = try await githubGet(url: mdUrl, acceptRaw: true)
+        let rawData = try await publicGet(url: mdUrl)
         let rawText = String(data: rawData, encoding: .utf8) ?? ""
         var files = (entry.files ?? []).sorted()
         if !files.contains("SKILL.md") {
@@ -1138,7 +1145,7 @@ public struct SkillsShClient: Sendable {
             guard let encodedFile = relPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
                   let fileUrl = URL(string: "https://\(domain)/.well-known/skills/\(encodedName)/\(encodedFile)")
             else { continue }
-            let data = try await githubGet(url: fileUrl, acceptRaw: true)
+            let data = try await publicGet(url: fileUrl)
             let stagedPath = (tempStage as NSString).appendingPathComponent(relPath)
             try fm.createDirectory(atPath: (stagedPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
             try ZipArchiveWriter.writeDataAtomically(data, to: stagedPath)
@@ -1399,6 +1406,23 @@ public struct SkillsShClient: Sendable {
         return RepoTreeSnapshot(treeHashes: map, blobPaths: blobs)
     }
 
+    /// Unauthenticated HTTP GET for third-party `.well-known/skills` hosts.
+    /// Never attaches `GITHUB_TOKEN` or sends cookies.
+    private func publicGet(url: URL) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.httpShouldHandleCookies = false
+        request.setValue("SkillShelf/1.1", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw SkillsShError.networkFailed("Invalid HTTP response.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw SkillsShError.networkFailed("HTTP \(http.statusCode) from \(url.host ?? "remote host").")
+        }
+        return data
+    }
+
     private func githubGet(url: URL, acceptRaw: Bool = false) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
@@ -1406,7 +1430,10 @@ public struct SkillsShClient: Sendable {
         if !acceptRaw {
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         }
-        if let token = ProcessInfo.processInfo.environment["GITHUB_TOKEN"], !token.isEmpty {
+        let isGitHubHost = url.scheme?.lowercased() == "https"
+            && Self.allowedGitHubAuthHosts.contains(url.host?.lowercased() ?? "")
+        let token = githubTokenOverride ?? ProcessInfo.processInfo.environment["GITHUB_TOKEN"]
+        if isGitHubHost, let token, !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         let (data, response) = try await session.data(for: request)
