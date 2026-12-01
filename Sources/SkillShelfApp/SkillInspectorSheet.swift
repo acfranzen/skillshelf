@@ -54,13 +54,6 @@ struct SkillDetailPane: View {
         model.variants(for: skill)
     }
 
-    private var hasVariantDrift: Bool {
-        let variants = allVariants
-        guard variants.count > 1 else { return false }
-        return variants.contains { $0.apps.contains { $0.drifted == true } }
-            || Set(variants.map { $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines) }).count > 1
-    }
-
     private var repoInfo: SkillRepoInfo? {
         ShelfHierarchyAnalyzer.skillRepoInfo(for: skill, apps: model.scanResult.apps, home: model.store.userHome)
     }
@@ -92,26 +85,39 @@ struct SkillDetailPane: View {
             Divider()
 
             if allVariants.count > 1 {
-                multiLocationSwitcherBar
+                viewedCopyBar
                 Divider()
             }
 
-            HStack(alignment: .top, spacing: 28) {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 26) {
-                        descriptionSection
-                        harnessAvailabilitySection
-                    }
-                    .padding(.trailing, 2)
-                }
-                .frame(width: 365)
+            GeometryReader { geometry in
+                if geometry.size.width >= 740 {
+                    HStack(alignment: .top, spacing: 28) {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 22) {
+                                copyReviewCards
+                                descriptionSection
+                                harnessAvailabilitySection
+                            }
+                            .padding(.trailing, 2)
+                        }
+                        .frame(width: min(365, geometry.size.width * 0.34))
 
-                rightPromptColumn
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        instructionsColumn(scrolls: true)
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 24)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            copyReviewCards
+                            descriptionSection
+                            instructionsColumn(scrolls: false)
+                            harnessAvailabilitySection
+                        }
+                        .padding(20)
+                    }
+                }
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
 
@@ -802,79 +808,34 @@ struct SkillDetailPane: View {
         .help(inspectorIconTooltip)
     }
 
-    // MARK: - Multi-Location Switcher Bar
+    // MARK: - Installed copies
 
-    private var multiLocationSwitcherBar: some View {
-        let hasDrift = hasVariantDrift
-        return HStack(spacing: 12) {
-            Text("Locations (\(allVariants.count))")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(.secondary)
-
-            if hasDrift {
-                HStack(spacing: 5) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                    Text("Drifted")
-                        .font(.system(size: 12.5, weight: .semibold))
-                }
-                .foregroundStyle(Color.orange)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.orange.opacity(0.14), in: Capsule())
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(allVariants) { variant in
-                        let vRepo = ShelfHierarchyAnalyzer.skillRepoInfo(for: variant, apps: model.scanResult.apps, home: model.store.userHome)
-                        let vLabel = vRepo.map { "\($0.name) (\($0.scopeDir))" } ?? variant.store.label
-                        let isCurrent = variant.id == skill.id
-
-                        Button {
-                            model.selectedSkillId = variant.id
-                        } label: {
-                            Text(vLabel)
-                                .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
-                                .foregroundStyle(isCurrent ? Color.white : Color.primary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
-                                .background(
-                                    isCurrent ? Color.accentColor : cardSurfaceColor,
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(isCurrent ? Color.accentColor : cardBorderColor, lineWidth: 1)
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
-                        .buttonStyle(TactilePressButtonStyle())
-                        .accessibilityAddTraits(isCurrent ? .isSelected : [])
-                    }
+    private var viewedCopyBar: some View {
+        HStack {
+            Picker("Viewing", selection: Binding(
+                get: { skill.id },
+                set: { model.selectedSkillId = $0 }
+            )) {
+                ForEach(allVariants) { variant in
+                    let repo = ShelfHierarchyAnalyzer.skillRepoInfo(for: variant, apps: model.scanResult.apps, home: model.store.userHome)
+                    Text(repo.map { "\($0.name) (\($0.scopeDir))" } ?? variant.store.label)
+                        .tag(variant.id)
                 }
             }
+            .fixedSize()
+            .help(PathUtils.toTilde(skill.realPath, home: model.store.userHome))
 
             Spacer()
-
-            if hasDrift && allVariants.count >= 2 {
-                Button("Compare Drift…") {
-                    model.showDiffBetweenVariants(allVariants[0], allVariants[1])
-                }
-                .controlSize(.regular)
-            }
-
-            if repoInfo == nil {
-                Button("Consolidate") {
-                    model.promoteToGlobal(skill)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-            }
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 8)
         .background(cardSurfaceColor)
+    }
+
+    private var copyReviewCards: some View {
+        ForEach(model.copyReviews(for: skill, allowsLinking: repoInfo == nil)) { review in
+            SkillCopyReviewCard(model: model, review: review)
+        }
     }
 
     // MARK: - Project Scope Header Pill & Popover
@@ -1279,13 +1240,6 @@ struct SkillDetailPane: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(Color.red.opacity(0.14), in: Capsule())
-            } else if entry?.drifted == true {
-                Text("Drifted")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color.orange.opacity(0.14), in: Capsule())
             }
 
             Spacer(minLength: 8)
@@ -1318,7 +1272,7 @@ struct SkillDetailPane: View {
 
     // MARK: - Right Column: Instructions
 
-    private var rightPromptColumn: some View {
+    private func instructionsColumn(scrolls: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
                 Text("Instructions")
@@ -1349,27 +1303,15 @@ struct SkillDetailPane: View {
                 .controlSize(.regular)
             }
 
-            ScrollView(.vertical, showsIndicators: true) {
-                Group {
-                    if skill.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("No instructions found in SKILL.md.")
-                            .font(.system(size: 15.5))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if showRawPrompt {
-                        Text(skill.prompt)
-                            .font(.system(size: 14, design: .monospaced))
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        MarkdownDocumentView(source: skill.prompt)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+            Group {
+                if scrolls {
+                    ScrollView { instructionsContent }
+                        .frame(maxHeight: .infinity)
+                } else {
+                    instructionsContent
                 }
-                .padding(26)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
             .background(
                 colorScheme == .dark
                     ? Color(red: 0.095, green: 0.102, blue: 0.114)
@@ -1383,19 +1325,58 @@ struct SkillDetailPane: View {
         }
     }
 
+    private var instructionsContent: some View {
+        Group {
+            if skill.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text("No instructions found in SKILL.md.")
+                    .font(.system(size: 15.5))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if showRawPrompt {
+                Text(skill.prompt)
+                    .font(.system(size: 14, design: .monospaced))
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                MarkdownDocumentView(source: skill.prompt)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(26)
+    }
+
     // MARK: - Bottom Footer Bar
 
     private var bottomFooterBar: some View {
-        HStack(spacing: 10) {
-            Button("Reveal in Finder") {
+        ViewThatFits(in: .horizontal) {
+            footerActions(compact: false)
+            footerActions(compact: true)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 15)
+        .background(.bar)
+    }
+
+    private func footerActions(compact: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button {
                 model.store.revealInFinder(skill.realPath)
+            } label: {
+                if compact { Label("Reveal in Finder", systemImage: "folder").labelStyle(.iconOnly) }
+                else { Text("Reveal in Finder") }
             }
+            .help("Reveal in Finder")
             .buttonStyle(.bordered)
             .controlSize(.large)
 
-            Button("Open SKILL.md") {
+            Button {
                 model.store.openInDefaultEditor(skill.realPath)
+            } label: {
+                if compact { Label("Open SKILL.md", systemImage: "doc.text").labelStyle(.iconOnly) }
+                else { Text("Open SKILL.md") }
             }
+            .help("Open SKILL.md")
             .buttonStyle(.bordered)
             .controlSize(.large)
 
@@ -1421,10 +1402,9 @@ struct SkillDetailPane: View {
             .help("More actions")
 
             if model.isSkillMutationPending(skill), let progress = model.pendingMutation {
-                ProgressView(progress).controlSize(.small)
+                footerProgress(progress, compact: compact)
             } else if model.revealingSkillZipID == skill.id, let progress = model.exportProgress {
-                ProgressView(progress)
-                    .controlSize(.small)
+                footerProgress(progress, compact: compact)
             }
 
             Spacer()
@@ -1432,7 +1412,7 @@ struct SkillDetailPane: View {
             Button {
                 model.openSkillemetryEvaluation(for: skill)
             } label: {
-                Text("Evaluate in Skillemetry →")
+                Text(compact ? "Evaluate" : "Evaluate in Skillemetry →")
             }
             .buttonStyle(.borderedProminent)
             .tint(Color.accentColor)
@@ -1447,9 +1427,15 @@ struct SkillDetailPane: View {
                 .keyboardShortcut(.cancelAction)
             }
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 15)
-        .background(.bar)
+    }
+
+    @ViewBuilder
+    private func footerProgress(_ message: String, compact: Bool) -> some View {
+        if compact {
+            ProgressView().controlSize(.small).accessibilityLabel(message).help(message)
+        } else {
+            ProgressView(message).controlSize(.small)
+        }
     }
 
     private func formattedDate(_ iso: String) -> String {

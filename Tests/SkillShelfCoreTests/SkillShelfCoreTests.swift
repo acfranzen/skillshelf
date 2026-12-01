@@ -149,6 +149,122 @@ struct SkillShelfCoreTests {
         #expect(ShelfStore.isSymbolicLink(atPath: "\(root)/.cursor/skills/audit-ui"))
     }
 
+    @Test("A consolidation plan replaces the configured vault and leaves existing aliases and protected copies in place")
+    func consolidationPlanWithConfiguredVault() throws {
+        let (root, store) = try makeIsolatedSandbox()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: root) }
+        var state = ShelfStateFile()
+        state.syncSettings = SyncSettings(canonicalVaultPath: "~/vault")
+        try store.saveState(state)
+
+        let vault = "\(root)/vault/audit-ui"
+        let local = "\(root)/.claude/skills/audit-ui"
+        let alias = "\(root)/.codex/skills/audit-ui"
+        let protected = "\(root)/.claude/plugins/skills/audit-ui"
+        try writeSkill(at: vault, name: "audit-ui", description: "Audit frontend UI.", body: "Vault copy")
+        try writeSkill(at: local, name: "audit-ui", description: "Audit frontend UI.", body: "Chosen copy")
+        try writeSkill(at: protected, name: "audit-ui", description: "Audit frontend UI.", body: "Plugin copy")
+        try fm.createDirectory(atPath: "\(root)/.codex/skills", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: alias, withDestinationPath: "../../vault/audit-ui")
+
+        let triage = SkillTriage(store: store)
+        let aliasPlan = triage.consolidationPlan(slug: "audit-ui", sourcePath: alias, duplicatePaths: [local, protected])
+        #expect(aliasPlan.sourcePath == vault)
+        #expect(aliasPlan.linkPaths == [local])
+
+        let plan = triage.consolidationPlan(
+            slug: "audit-ui", sourcePath: local, duplicatePaths: [vault, alias, protected, "~/.claude/skills/audit-ui"]
+        )
+        #expect(plan.vaultPath == vault)
+        #expect(plan.vaultExists)
+        #expect(plan.linkPaths == [local])
+        #expect(try String(contentsOfFile: "\(vault)/SKILL.md", encoding: .utf8).contains("Vault copy"))
+        #expect(!ShelfStore.isSymbolicLink(atPath: local))
+
+        let result = triage.consolidateToShared(plan)
+        #expect(result.success)
+        #expect(try String(contentsOfFile: "\(alias)/SKILL.md", encoding: .utf8).contains("Chosen copy"))
+        #expect(try fm.destinationOfSymbolicLink(atPath: alias) == "../../vault/audit-ui")
+        #expect(try fm.destinationOfSymbolicLink(atPath: local) == vault)
+        #expect(!ShelfStore.isSymbolicLink(atPath: protected))
+    }
+
+    @Test("A vault symlink keeps its backing copy and rejects a stale destination")
+    func consolidationPlanWithVaultSymlink() throws {
+        let (root, store) = try makeIsolatedSandbox()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: root) }
+
+        let vault = "\(root)/.agents/skills/audit-ui"
+        let backing = "\(root)/.claude/skills/audit-ui"
+        let local = "\(root)/.cursor/skills/audit-ui"
+        try writeSkill(at: backing, name: "audit-ui", description: "Audit frontend UI.", body: "Same copy")
+        try writeSkill(at: local, name: "audit-ui", description: "Audit frontend UI.", body: "Same copy")
+        try fm.createDirectory(atPath: "\(root)/.agents/skills", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: vault, withDestinationPath: backing)
+
+        let triage = SkillTriage(store: store)
+        let plan = triage.consolidationPlan(slug: "audit-ui", sourcePath: local, duplicatePaths: [backing], matchingCopies: true)
+        #expect(plan.sourcePath == vault)
+        #expect(plan.linkPaths == [local])
+        let result = triage.consolidateToShared(plan)
+        #expect(result.success)
+        #expect(!ShelfStore.isSymbolicLink(atPath: backing))
+        #expect(try fm.destinationOfSymbolicLink(atPath: local) == vault)
+        #expect(fm.fileExists(atPath: "\(local)/SKILL.md"))
+
+        var state = ShelfStateFile()
+        state.syncSettings = SyncSettings(canonicalVaultPath: "~/new-vault")
+        try store.saveState(state)
+        #expect(!triage.consolidateToShared(plan).success)
+        #expect(!fm.fileExists(atPath: "\(root)/new-vault"))
+    }
+
+    @Test("A failed vault replacement restores the original entry", arguments: [false, true])
+    func failedVaultReplacementRestoresOriginal(vaultIsShortcut: Bool) throws {
+        let (root, _) = try makeIsolatedSandbox()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: root) }
+
+        let vault = "\(root)/audit-ui"
+        let backing = "\(root)/original"
+        try writeSkill(at: vaultIsShortcut ? backing : vault, name: "audit-ui", description: "Audit UI.", body: "Original copy")
+        if vaultIsShortcut {
+            try fm.createSymbolicLink(atPath: vault, withDestinationPath: "original")
+        }
+
+        let missingReplacement = "\(root)/.staged"
+        #expect(throws: (any Error).self) {
+            try SkillTriage.replaceVaultCopy(at: vault, with: missingReplacement)
+        }
+        #expect(try String(contentsOfFile: "\(vault)/SKILL.md", encoding: .utf8).contains("Original copy"))
+        #expect(ShelfStore.isSymbolicLink(atPath: vault) == vaultIsShortcut)
+        #expect(!fm.fileExists(atPath: "\(missingReplacement).backup"))
+    }
+
+    @Test("Shortcut repair previews and uses the configured vault")
+    func proposedShortcutRepairTarget() throws {
+        let (root, store) = try makeIsolatedSandbox()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: root) }
+        var state = ShelfStateFile()
+        state.syncSettings = SyncSettings(canonicalVaultPath: "~/vault")
+        try store.saveState(state)
+
+        let vault = "\(root)/vault/audit-ui"
+        let shortcut = "\(root)/.claude/skills/audit-ui"
+        try writeSkill(at: vault, name: "audit-ui", description: "Audit frontend UI.", body: "Configured vault copy")
+        try writeSkill(at: "\(root)/.agents/skills/audit-ui", name: "audit-ui", description: "Audit frontend UI.", body: "Default vault copy")
+        try fm.createDirectory(atPath: "\(root)/.claude/skills", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: shortcut, withDestinationPath: "\(root)/missing")
+
+        let triage = SkillTriage(store: store)
+        #expect(triage.proposedRepairTarget(brokenPath: shortcut) == vault)
+        #expect(triage.repairBrokenSymlink(brokenPath: shortcut).success)
+        #expect(try fm.destinationOfSymbolicLink(atPath: shortcut) == vault)
+    }
+
     @Test("Probes nested skill paths, links duplicates, and deletes skills cleanly")
     func probeLinkAndDelete() async throws {
         let (root, store) = try makeIsolatedSandbox()

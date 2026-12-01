@@ -142,7 +142,6 @@ public struct DiffInspectorContext: Identifiable {
     public var appKeyB: String
     public var appLabelB: String
     public var pathB: String
-    public var allDuplicatePaths: [String]
     public var diff: SkillDiffResult? = nil
     public var splitRows: [SideBySideDiffRow] = []
 }
@@ -1479,18 +1478,6 @@ public final class AppModel {
     }
 
     @discardableResult
-    public func repairIssue(_ issue: SkillIssue) -> Bool {
-        guard let location = issue.locations.first(where: { $0.kind == "broken" }) ?? issue.locations.first else {
-            return reportMissingShortcut(for: issue)
-        }
-        return runTriageMutation(
-            slug: issue.slug,
-            message: "Repairing \(issue.name)…",
-            completion: NotchToastPayload(title: "Repaired Shortcut", subtitle: issue.name, symbol: "checkmark.circle.fill")
-        ) { [triage] in triage.repairBrokenSymlink(brokenPath: location.path) }
-    }
-
-    @discardableResult
     public func removeBrokenIssue(_ issue: SkillIssue) -> Bool {
         let broken = issue.locations.filter { $0.kind == "broken" }
         let targets = broken.isEmpty ? Array(issue.locations.prefix(1)) : broken
@@ -1511,31 +1498,27 @@ public final class AppModel {
         }
     }
 
-    @discardableResult
-    public func consolidateIssue(_ issue: SkillIssue, preferredSourcePath: String? = nil) -> Bool {
-        let paths = issue.locations.map(\.path)
-        guard let winner = preferredSourcePath ?? issue.locations.first(where: { $0.app == "shared" })?.path ?? paths.first, !winner.isEmpty else { return false }
-        return runTriageMutation(slug: issue.slug, message: "Consolidating \(issue.name)…") { [triage] in
-            triage.consolidateToShared(slug: issue.slug, sourcePath: winner, duplicatePaths: paths.filter { $0 != winner })
+    func applyCopyReview(_ plan: SkillConsolidationPlan, slug: String) -> Bool {
+        runTriageMutation(
+            slug: slug,
+            message: "Linking copies of \(slug)…",
+            completion: NotchToastPayload(title: "Shared Copy Updated", subtitle: slug, symbol: "checkmark.circle.fill")
+        ) { [triage] in
+            triage.consolidateToShared(plan)
         }
     }
 
-    public func consolidateDiff(_ context: DiffInspectorContext, keeping path: String) {
-        let duplicates = context.allDuplicatePaths.filter { $0 != path }
-        let slug = context.slug
-        runTriageMutation(slug: slug, message: "Consolidating \(context.skillName)…", onSuccess: {
-            if self.activeDiffContext?.id == context.id { self.activeDiffContext = nil }
-        }) { [triage] in
-            triage.consolidateToShared(slug: slug, sourcePath: path, duplicatePaths: duplicates)
-        }
-    }
-
-    @discardableResult
-    public func linkDuplicateIssue(_ issue: SkillIssue) -> Bool {
-        let paths = issue.locations.map(\.path)
-        guard let first = paths.first else { return false }
-        return runTriageMutation(slug: issue.slug, message: "Linking copies of \(issue.name)…") { [triage] in
-            triage.linkToShared(slug: issue.slug, localPath: first, duplicatePaths: Array(paths.dropFirst()))
+    func applyShortcutRepair(path: String, target: String, slug: String) -> Bool {
+        runTriageMutation(
+            slug: slug,
+            message: "Repairing shortcut…",
+            completion: NotchToastPayload(title: "Repaired Shortcut", subtitle: slug, symbol: "checkmark.circle.fill")
+        ) { [triage] in
+            let expanded = PathUtils.expandTilde(path, home: triage.store.userHome)
+            guard ShelfStore.isSymbolicLink(atPath: expanded), !FileManager.default.fileExists(atPath: expanded) else {
+                return TriageActionResult(success: false, error: "This shortcut has changed. Review it again before repairing.")
+            }
+            return triage.repairBrokenSymlink(brokenPath: path, canonicalTarget: target)
         }
     }
 
@@ -1599,42 +1582,42 @@ public final class AppModel {
             pathA: locA.path,
             appKeyB: locB.app,
             appLabelB: locB.appLabel,
-            pathB: locB.path,
-            allDuplicatePaths: issue.locations.map(\.path)
+            pathB: locB.path
         ))
     }
 
-    public func showDiffBetweenVariants(_ a: Skill, _ b: Skill) {
-        let pathA = PathUtils.toTilde(a.realPath, home: store.userHome)
-        let pathB = PathUtils.toTilde(b.realPath, home: store.userHome)
-        let allPaths = variants(for: a).map { PathUtils.toTilde($0.realPath, home: store.userHome) }
-        loadDiff(DiffInspectorContext(
+    func compareSkillCopies(_ a: Skill, _ b: Skill) async -> DiffInspectorContext {
+        await computedDiff(DiffInspectorContext(
             skillName: a.name,
             slug: a.slug,
             appKeyA: a.store.appKey ?? a.store.key,
             appLabelA: a.store.label,
-            pathA: pathA,
+            pathA: PathUtils.toTilde(a.realPath, home: store.userHome),
             appKeyB: b.store.appKey ?? b.store.key,
             appLabelB: b.store.label,
-            pathB: pathB,
-            allDuplicatePaths: allPaths
+            pathB: PathUtils.toTilde(b.realPath, home: store.userHome)
         ))
+    }
+
+    private func computedDiff(_ context: DiffInspectorContext) async -> DiffInspectorContext {
+        let triage = self.triage
+        let (pathA, pathB) = (context.pathA, context.pathB)
+        let (diff, rows) = await Task.detached(priority: .userInitiated) {
+            let diff = triage.computeDiff(fileA: pathA, fileB: pathB)
+            return (diff, ShelfHierarchyAnalyzer.buildSideBySideRows(from: diff.lines))
+        }.value
+        var result = context
+        result.diff = diff
+        result.splitRows = rows
+        return result
     }
 
     @discardableResult
     private func loadDiff(_ context: DiffInspectorContext) -> Task<Void, Never> {
         activeDiffContext = context
-        let triage = self.triage
-        let (id, pathA, pathB) = (context.id, context.pathA, context.pathB)
         return Task {
-            let (diff, rows) = await Task.detached(priority: .userInitiated) {
-                let diff = triage.computeDiff(fileA: pathA, fileB: pathB)
-                return (diff, ShelfHierarchyAnalyzer.buildSideBySideRows(from: diff.lines))
-            }.value
-            guard var current = activeDiffContext, current.id == id else { return }
-            current.diff = diff
-            current.splitRows = rows
-            activeDiffContext = current
+            let resolved = await computedDiff(context)
+            if activeDiffContext?.id == context.id { activeDiffContext = resolved }
         }
     }
 

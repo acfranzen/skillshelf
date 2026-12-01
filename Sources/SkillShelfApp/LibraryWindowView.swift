@@ -113,7 +113,7 @@ struct LibraryWindowView: View {
                 maxHeight: 600,
                 onDismiss: { model.activeDiffContext = nil }
             ) { ctx in
-                SkillDiffInspectorSheet(context: ctx, model: model) {
+                SkillDiffInspectorSheet(context: ctx) {
                     model.activeDiffContext = nil
                 }
             }
