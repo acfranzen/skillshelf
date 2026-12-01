@@ -125,8 +125,8 @@ final class GlobalHotKeyCenter {
 /// Coordinates the minimal Menu Bar `NSStatusItem`, anchored Search + Quick Look `NSPanel`, Spotlight `⌘⇧S` Launcher, native macOS notifications, and on-demand `NSWindow`.
 @MainActor
 final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificationCenterDelegate {
-    static let compactMenuSize = NSSize(width: 416, height: 448)
-    static let expandedMenuSize = NSSize(width: 784, height: 456)
+    static let compactMenuSize = NSSize(width: 520, height: 460)
+    static let expandedMenuSize = NSSize(width: 900, height: 472)
 
     let model: AppModel
 
