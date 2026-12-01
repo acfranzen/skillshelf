@@ -914,18 +914,19 @@ public struct GitHubSkillMatcher: Sendable {
         snapshot: SkillsShClient.RepoTreeSnapshot
     ) -> Bool {
         let trimmedFolder = remoteFolder.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let prefix = trimmedFolder.isEmpty ? "" : "\(trimmedFolder)/"
+        let isRepoRoot = trimmedFolder.isEmpty
+        let prefix = isRepoRoot ? "" : "\(trimmedFolder)/"
 
         var remoteFiles: [String: String] = [:]
         for path in snapshot.blobPaths {
             let rel: String
-            if prefix.isEmpty {
+            if isRepoRoot {
                 rel = path
             } else {
                 guard path.hasPrefix(prefix) else { continue }
                 rel = String(path.dropFirst(prefix.count))
             }
-            guard !rel.isEmpty, !shouldIgnoreRelativePath(rel) else { continue }
+            guard !rel.isEmpty, !shouldIgnoreRelativePath(rel, isRepoRoot: isRepoRoot) else { continue }
             remoteFiles[rel] = snapshot.blobHashes[path] ?? ""
         }
         guard !remoteFiles.isEmpty else { return false }
@@ -936,7 +937,7 @@ public struct GitHubSkillMatcher: Sendable {
 
         var localFiles: [String: URL] = [:]
         while let rel = enumerator.nextObject() as? String {
-            if shouldIgnoreRelativePath(rel) {
+            if shouldIgnoreRelativePath(rel, isRepoRoot: isRepoRoot) {
                 enumerator.skipDescendants()
                 continue
             }
@@ -964,10 +965,28 @@ public struct GitHubSkillMatcher: Sendable {
         return true
     }
 
-    private static func shouldIgnoreRelativePath(_ rel: String) -> Bool {
+    private static let repoRootMetadataFiles: Set<String> = [
+        "readme.md", "readme", "license", "license.md", "license.txt",
+        "changelog.md", "contributing.md", "code_of_conduct.md", "security.md",
+        ".gitignore", ".gitattributes", ".editorconfig", ".npmignore",
+        "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"
+    ]
+
+    private static func shouldIgnoreRelativePath(_ rel: String, isRepoRoot: Bool) -> Bool {
         let components = rel.split(separator: "/").map(String.init)
         for comp in components {
-            if comp == ".DS_Store" || comp == ".git" || comp == "node_modules" || comp == "__pycache__" {
+            if comp == ".DS_Store" || HarnessCatalog.isIgnoredDir(comp) {
+                return true
+            }
+        }
+        if isRepoRoot, let first = components.first {
+            let lowerFirst = first.lowercased()
+            // Ignore hidden repo-root folders (.github, .cursor, .claude-plugin, .vscode, etc.)
+            // and standard repository docs/manifests that skill installers do not copy into skill folders.
+            if first.hasPrefix(".") {
+                return true
+            }
+            if components.count == 1 && repoRootMetadataFiles.contains(lowerFirst) {
                 return true
             }
         }

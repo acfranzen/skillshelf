@@ -469,6 +469,31 @@ struct GitHubSkillMatcherTests {
             remoteFolder: "skills/i-have-adhd",
             snapshot: snapshot
         ))
+
+        // Local ignored paths (.env, .venv/) do not break exact match
+        try Data("SECRET=1\n".utf8).write(to: skillDir.appendingPathComponent(".env"))
+        try fm.createDirectory(at: skillDir.appendingPathComponent(".venv/bin"), withIntermediateDirectories: true)
+        try Data("bin".utf8).write(to: skillDir.appendingPathComponent(".venv/bin/python"))
+        #expect(GitHubSkillMatcher.folderMatchesRemoteTree(
+            localDir: skillDir.path,
+            remoteFolder: "skills/i-have-adhd",
+            snapshot: snapshot
+        ))
+
+        // Root-level SKILL.md repo ignores repo-root metadata (README.md, LICENSE, .github/)
+        let rootSkillDir = root.appendingPathComponent("root-skill")
+        try fm.createDirectory(at: rootSkillDir, withIntermediateDirectories: true)
+        try skillMdData.write(to: rootSkillDir.appendingPathComponent("SKILL.md"))
+        let rootSnapshot = SkillsShClient.RepoTreeSnapshot(
+            treeHashes: ["__ROOT__": "root-sha"],
+            blobPaths: ["SKILL.md", "README.md", "LICENSE", ".github/workflows/ci.yml", ".gitignore"],
+            blobHashes: ["SKILL.md": GitHubSkillMatcher.gitBlobSha1Hex(for: skillMdData)]
+        )
+        #expect(GitHubSkillMatcher.folderMatchesRemoteTree(
+            localDir: rootSkillDir.path,
+            remoteFolder: "",
+            snapshot: rootSnapshot
+        ))
     }
 }
 
