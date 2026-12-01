@@ -33,25 +33,31 @@ struct LibraryWindowView: View {
                 .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
         } detail: {
             Group {
-                if showingSplitListMode {
-                    HSplitView {
-                        middleContentColumn
-                            .frame(minWidth: 320, idealWidth: 370, maxWidth: 460)
-                        detailInspectorColumn
-                            .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
-                    }
+                if model.sidebarSelection == .discover {
+                    DiscoverCatalogView(model: model)
                 } else {
-                    cardsGalleryColumn
+                    Group {
+                        if showingSplitListMode {
+                            HSplitView {
+                                middleContentColumn
+                                    .frame(minWidth: 320, idealWidth: 370, maxWidth: 460)
+                                detailInspectorColumn
+                                    .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
+                            }
+                        } else {
+                            cardsGalleryColumn
+                        }
+                    }
+                    .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search skills")
                 }
             }
             .navigationTitle(model.navigationHeadline.title)
             .navigationSubtitle(model.navigationHeadline.subtitle)
-            .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search skills")
             .toolbar { windowToolbarContent }
         }
         // In-window GPU-composited modal overlays (replaces macOS AppKit `.sheet()` slow linear fade/scale)
         .overlay {
-            if !showingSplitListMode {
+            if !showingSplitListMode && model.sidebarSelection != .discover {
                 FastModalHost(
                     isPresented: isInspectorOverlayPresented,
                     maxWidth: 1120,
@@ -179,6 +185,13 @@ struct LibraryWindowView: View {
                 }
                 .badge(model.issues.count)
                 .tag(SidebarSelection.attention)
+
+                Label {
+                    Text("Discover")
+                } icon: {
+                    BrandIconView(appKey: "skills.sh", size: 13)
+                }
+                .tag(SidebarSelection.discover)
             }
 
             Section("Skill Sets") {
@@ -329,7 +342,7 @@ struct LibraryWindowView: View {
     @ToolbarContentBuilder
     private var windowToolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .automatic) {
-            if model.sidebarSelection != .attention {
+            if model.sidebarSelection != .attention && model.sidebarSelection != .discover {
                 Picker("View", selection: $model.browserLayoutMode) {
                     Label("Cards", systemImage: "square.grid.2x2").tag(BrowserLayoutMode.cards)
                     Label("List", systemImage: "list.bullet").tag(BrowserLayoutMode.list)
@@ -338,29 +351,31 @@ struct LibraryWindowView: View {
                 .help("Switch between Cards (⌘1) and List (⌘2)")
             }
 
-            Menu {
-                Picker("Sort By", selection: $model.sortOrder) {
-                    ForEach(SkillSortOrder.allCases) { opt in
-                        Text(opt.rawValue).tag(opt)
+            if model.sidebarSelection != .discover {
+                Menu {
+                    Picker("Sort By", selection: $model.sortOrder) {
+                        ForEach(SkillSortOrder.allCases) { opt in
+                            Text(opt.rawValue).tag(opt)
+                        }
                     }
-                }
-                Divider()
-                Toggle(
-                    "Auto-Sync Watcher",
-                    isOn: Binding(
-                        get: { model.autoSyncWatcherEnabled },
-                        set: { model.setAutoSyncWatcher($0) }
+                    Divider()
+                    Toggle(
+                        "Auto-Sync Watcher",
+                        isOn: Binding(
+                            get: { model.autoSyncWatcherEnabled },
+                            set: { model.setAutoSyncWatcher($0) }
+                        )
                     )
-                )
-                .disabled(!model.canMutateLibrary)
-                Button(model.isSelectingSkills ? "Finish Selecting Skills" : "Select Multiple Skills…") {
-                    model.isSelectingSkills.toggle()
-                    if !model.isSelectingSkills { model.selectedSkillSlugs.removeAll() }
+                    .disabled(!model.canMutateLibrary)
+                    Button(model.isSelectingSkills ? "Finish Selecting Skills" : "Select Multiple Skills…") {
+                        model.isSelectingSkills.toggle()
+                        if !model.isSelectingSkills { model.selectedSkillSlugs.removeAll() }
+                    }
+                } label: {
+                    Label("Options", systemImage: "line.3.horizontal.decrease.circle")
                 }
-            } label: {
-                Label("Options", systemImage: "line.3.horizontal.decrease.circle")
+                .help("Sort and Sync Options")
             }
-            .help("Sort and Sync Options")
 
             Menu {
                 Button {
