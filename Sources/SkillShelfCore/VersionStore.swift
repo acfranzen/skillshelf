@@ -18,6 +18,7 @@ public struct SkillProvenance: Codable, Sendable, Hashable {
     public var upstreamHash: String?
     public var checkedAt: String?
     public var isForked: Bool?
+    public var dismissedSourceRefs: [String]?
 
     public init(
         kind: SkillProvenanceKind = .local,
@@ -29,7 +30,8 @@ public struct SkillProvenance: Codable, Sendable, Hashable {
         upstreamVersion: String? = nil,
         upstreamHash: String? = nil,
         checkedAt: String? = nil,
-        isForked: Bool? = nil
+        isForked: Bool? = nil,
+        dismissedSourceRefs: [String]? = nil
     ) {
         self.kind = kind
         self.sourceRef = sourceRef
@@ -41,10 +43,44 @@ public struct SkillProvenance: Codable, Sendable, Hashable {
         self.upstreamHash = upstreamHash
         self.checkedAt = checkedAt
         self.isForked = isForked
+        self.dismissedSourceRefs = dismissedSourceRefs
+    }
+
+    public var isRemoteUpstreamKind: Bool {
+        kind == .skillsSh || kind == .github
     }
 
     public var isManagedUpstream: Bool {
-        kind == .skillsSh && isForked != true
+        isRemoteUpstreamKind && isForked != true
+    }
+
+    public var displaySourceName: String {
+        switch kind {
+        case .skillsSh: return "skills.sh"
+        case .github: return "GitHub"
+        case .local: return "Local"
+        case .skillVault: return "SkillVault"
+        }
+    }
+
+    public var iconAppKey: String? {
+        switch kind {
+        case .skillsSh: return "skills.sh"
+        case .github: return "github"
+        case .local, .skillVault: return nil
+        }
+    }
+
+    public var githubRepoUrl: URL? {
+        guard isRemoteUpstreamKind, let sourceRef else { return nil }
+        let cleaned = sourceRef
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "https://github.com/", with: "")
+            .replacingOccurrences(of: "http://github.com/", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let parts = cleaned.split(separator: "/")
+        guard parts.count >= 2 else { return nil }
+        return URL(string: "https://github.com/\(parts[0])/\(parts[1])")
     }
 }
 
@@ -172,8 +208,16 @@ public struct SkillVersionSummary: Codable, Sendable, Hashable {
         provenance.isManagedUpstream
     }
 
+    public var isUpstreamTracked: Bool {
+        provenance.isRemoteUpstreamKind
+    }
+
+    public var isGitHubTracked: Bool {
+        provenance.kind == .github
+    }
+
     public var isForkedFromSkillsSh: Bool {
-        provenance.kind == .skillsSh && provenance.isForked == true
+        provenance.isRemoteUpstreamKind && provenance.isForked == true
     }
 
     public var statusBadgeText: String {
@@ -188,10 +232,11 @@ public struct SkillVersionSummary: Codable, Sendable, Hashable {
                     let prefix = declared.lowercased().hasPrefix("v") ? declared : "v\(declared)"
                     return "\(prefix) · Up to date"
                 }
+                let sourceName = provenance.displaySourceName
                 if let dateLabel = Self.shortMonthDay(provenance.upstreamUpdatedAt) {
-                    return "skills.sh · \(dateLabel)"
+                    return "\(sourceName) · \(dateLabel)"
                 }
-                return "skills.sh · Up to date"
+                return "\(sourceName) · Up to date"
             }
         }
 
@@ -316,7 +361,7 @@ public struct SkillVersionStore: Sendable {
         return out
     }
 
-    private static func bestSkillsBySlug(from skills: [Skill]) -> [String: Skill] {
+    public static func bestSkillsBySlug(from skills: [Skill]) -> [String: Skill] {
         var bestBySlug: [String: Skill] = [:]
         for skill in skills where skill.invalid != true {
             let key = skill.slug.lowercased()
@@ -431,7 +476,23 @@ public struct SkillVersionStore: Sendable {
         for (key, skill) in bestBySlug {
             if Task.isCancelled { break }
             let existing = index.skills[key]
-            if lockByLower[key] == nil, let existing, !existing.versions.isEmpty { continue }
+            if lockByLower[key] == nil, let existing {
+                if existing.provenance.kind == .github {
+                    if existing.provenance.isForked != true && existing.provenance.installedContentHash == nil {
+                        let resolvedDir = PathUtils.expandTilde(skill.realPath, home: store.userHome)
+                        let skillMdPath = (resolvedDir as NSString).appendingPathComponent("SKILL.md")
+                        if fm.fileExists(atPath: skillMdPath) {
+                            let fp = SkillScanner.computeDirectoryFingerprint(at: resolvedDir)
+                            var updated = existing
+                            updated.provenance.installedContentHash = fp.contentHash
+                            index.skills[key] = updated
+                            changed += 1
+                        }
+                    }
+                    continue
+                }
+                if !existing.versions.isEmpty { continue }
+            }
             let resolvedDir = PathUtils.expandTilde(skill.realPath, home: store.userHome)
             let skillMdPath = (resolvedDir as NSString).appendingPathComponent("SKILL.md")
             guard fm.fileExists(atPath: skillMdPath) else { continue }
@@ -495,7 +556,10 @@ public struct SkillVersionStore: Sendable {
                     currentVersion: 1,
                     activeChannel: "default",
                     pinnedVersion: nil,
-                    provenance: SkillProvenance(kind: .local),
+                    provenance: SkillProvenance(
+                        kind: .local,
+                        dismissedSourceRefs: existing?.provenance.dismissedSourceRefs
+                    ),
                     versions: [record]
                 )
                 changed += 1
@@ -510,7 +574,7 @@ public struct SkillVersionStore: Sendable {
         return changed
     }
 
-    /// Explicitly forks a `skills.sh`-managed skill into a locally versioned skill starting at `v1`.
+    /// Explicitly forks an upstream-managed (`skills.sh` or `GitHub`) skill into a locally versioned skill starting at `v1`.
     @discardableResult
     public func forkFromSkillsSh(
         slug: String,
@@ -521,25 +585,120 @@ public struct SkillVersionStore: Sendable {
         var index = loadIndex()
         var history = index.skills[key] ?? SkillVersionHistory(slug: slug)
         let lockEntry = SkillsShClient(store: store).lockEntry(for: slug)
-        history.provenance.kind = .skillsSh
         if let lockEntry {
+            history.provenance.kind = .skillsSh
             history.provenance.sourceRef = lockEntry.source
             history.provenance.skillPath = lockEntry.skillPath
             history.provenance.installedHash = lockEntry.skillFolderHash
             history.provenance.upstreamUpdatedAt = lockEntry.updatedAt ?? lockEntry.installedAt
+        } else if history.provenance.kind != .github {
+            history.provenance.kind = .skillsSh
         }
         history.provenance.isForked = true
         index.skills[key] = history
         try saveIndex(index)
 
-        let sourceLabel = history.provenance.sourceRef ?? "skills.sh"
+        let sourceKindName = history.provenance.displaySourceName
+        let sourceLabel = history.provenance.sourceRef ?? sourceKindName
         let effectiveNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         return try publish(
             slug: slug,
             skillDir: skillDir,
-            note: (effectiveNote?.isEmpty == false) ? effectiveNote : "Forked from skills.sh (\(sourceLabel))",
+            note: (effectiveNote?.isEmpty == false) ? effectiveNote : "Forked from \(sourceKindName) (\(sourceLabel))",
             force: true
         )
+    }
+
+    /// Associates a local skill with a GitHub repository so it participates in upstream update checks, diffs, and 1-click updates.
+    @discardableResult
+    public func linkToGitHub(
+        slug: String,
+        repo: String,
+        skillPath: String,
+        treeHash: String?,
+        exactMatch: Bool,
+        skillDir: String
+    ) throws -> SkillVersionSummary {
+        let resolvedDir = PathUtils.expandTilde(skillDir, home: store.userHome)
+        let fp = SkillScanner.computeDirectoryFingerprint(at: resolvedDir)
+        let now = PathUtils.isoTimestamp()
+        let key = slug.lowercased()
+
+        var index = loadIndex()
+        var history = index.skills[key] ?? SkillVersionHistory(slug: slug)
+        var dismissed = history.provenance.dismissedSourceRefs ?? []
+        dismissed.removeAll { $0.caseInsensitiveCompare(repo) == .orderedSame }
+
+        let installedHash: String?
+        if exactMatch {
+            installedHash = treeHash
+        } else if let treeHash {
+            // Distinct sentinel hash so skills older than GitHub HEAD immediately surface "Update available" + What Changed diff.
+            installedHash = "linked-\(String(fp.contentHash.prefix(12)))"
+            _ = treeHash
+        } else {
+            installedHash = nil
+        }
+
+        history.provenance.kind = .github
+        history.provenance.sourceRef = repo
+        history.provenance.skillPath = skillPath
+        history.provenance.installedHash = installedHash
+        history.provenance.installedContentHash = fp.contentHash
+        history.provenance.upstreamHash = treeHash
+        history.provenance.upstreamVersion = treeHash.map { String($0.prefix(7)) }
+        history.provenance.upstreamUpdatedAt = exactMatch ? now : nil
+        history.provenance.checkedAt = now
+        history.provenance.isForked = false
+        history.provenance.dismissedSourceRefs = dismissed.isEmpty ? nil : dismissed
+        history.currentVersion = nil
+        history.versions = []
+
+        index.skills[key] = history
+        try saveIndex(index)
+
+        return status(for: slug, skillDir: resolvedDir)
+    }
+
+    /// Removes a GitHub repository association and returns the skill to local versioning.
+    @discardableResult
+    public func unlinkGitHub(
+        slug: String,
+        skillDir: String,
+        rememberDismissal: Bool = true
+    ) throws -> SkillVersionSummary {
+        let resolvedDir = PathUtils.expandTilde(skillDir, home: store.userHome)
+        let key = slug.lowercased()
+        var index = loadIndex()
+        var history = index.skills[key] ?? SkillVersionHistory(slug: slug)
+        var dismissed = history.provenance.dismissedSourceRefs ?? []
+        if rememberDismissal, let prevRepo = history.provenance.sourceRef?.lowercased(), !prevRepo.isEmpty,
+           !dismissed.contains(prevRepo) {
+            dismissed.append(prevRepo)
+        }
+        history.provenance = SkillProvenance(
+            kind: .local,
+            dismissedSourceRefs: dismissed.isEmpty ? nil : dismissed
+        )
+        index.skills[key] = history
+        try saveIndex(index)
+        return status(for: slug, skillDir: resolvedDir)
+    }
+
+    /// Permanently dismisses a suggested GitHub repository for a skill so it won't be suggested again.
+    public func dismissGitHubSuggestion(slug: String, repo: String) throws {
+        let normalized = repo.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        let key = slug.lowercased()
+        var index = loadIndex()
+        var history = index.skills[key] ?? SkillVersionHistory(slug: slug)
+        var dismissed = history.provenance.dismissedSourceRefs ?? []
+        if !dismissed.contains(normalized) {
+            dismissed.append(normalized)
+        }
+        history.provenance.dismissedSourceRefs = dismissed
+        index.skills[key] = history
+        try saveIndex(index)
     }
 
     @discardableResult

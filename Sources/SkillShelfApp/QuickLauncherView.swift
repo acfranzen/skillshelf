@@ -199,29 +199,47 @@ struct QuickLauncherView: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
+                        let versionSummary = model.cachedVersionSummary(for: skill)
                         ZStack {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(Color.accentColor.gradient)
-                                .frame(width: 34, height: 34)
-                            if let appKey = skill.store.appKey {
-                                BrandIconView(appKey: appKey, size: 17)
-                                    .foregroundStyle(.white)
-                            } else if skill.store.key.hasPrefix("workspace:") {
-                                Image(systemName: "folder.fill")
-                                    .font(.system(size: 15, weight: .semibold))
+                            if let iconKey = versionSummary?.provenance.iconAppKey {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [Color(white: 0.14), Color(white: 0.08)],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                    )
+                                    .frame(width: 34, height: 34)
+                                BrandIconView(appKey: iconKey, size: versionSummary?.isGitHubTracked == true ? 17 : 15)
                                     .foregroundStyle(.white)
                             } else {
-                                BrandIconView(appKey: "skills.sh", size: 16)
-                                    .foregroundStyle(.white)
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Color.accentColor.gradient)
+                                    .frame(width: 34, height: 34)
+                                if let appKey = skill.store.appKey {
+                                    BrandIconView(appKey: appKey, size: 17)
+                                        .foregroundStyle(.white)
+                                } else if skill.store.key.hasPrefix("workspace:") {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                } else {
+                                    BrandIconView(appKey: "skills.sh", size: 16)
+                                        .foregroundStyle(.white)
+                                }
                             }
                         }
 
                         VStack(alignment: .leading, spacing: 1) {
                             Text(skill.name)
                                 .font(.headline)
-                            Text(skill.store.label)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text(
+                                (versionSummary?.isUpstreamTracked == true ? versionSummary?.provenance.sourceRef : nil)
+                                ?? skill.store.label
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         }
 
                         Spacer()

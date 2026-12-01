@@ -27,6 +27,11 @@ struct SkillDetailPane: View {
     @State private var showingUpstreamDiffSheet = false
     @State private var upstreamDiffError: String?
     @State private var upstreamDiffRetry = 0
+    @State private var showingManualGitHubSheet = false
+    @State private var showingGitHubMatchPopover = false
+    @State private var manualGitHubInput = ""
+    @State private var manualGitHubError: String?
+    @State private var isLinkingManualGitHub = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -124,6 +129,16 @@ struct SkillDetailPane: View {
             bottomFooterBar
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .task(id: skill.id) {
+            guard skill.invalid != true,
+                  repoInfo == nil,
+                  !versionSummary.isUpstreamTracked
+            else { return }
+            await model.detectGitHubMatch(for: skill)
+        }
+        .sheet(isPresented: $showingManualGitHubSheet) {
+            manualGitHubLinkSheet
+        }
     }
 
     // MARK: - Top Header Bar
@@ -142,18 +157,24 @@ struct SkillDetailPane: View {
                     if let repo = repoInfo {
                         repoScopePill(repo)
                     } else if versionSummary.isForkedFromSkillsSh {
+                        let sourceName = versionSummary.provenance.displaySourceName
                         HStack(spacing: 4) {
                             Image(systemName: "tuningfork")
                                 .font(.system(size: 10.5))
-                            Text(versionSummary.provenance.sourceRef.map { "Forked from skills.sh (\($0))" } ?? "Forked from skills.sh")
+                            Text(versionSummary.provenance.sourceRef.map { "Forked from \(sourceName) (\($0))" } ?? "Forked from \(sourceName)")
                                 .fontWeight(.medium)
                         }
                         .foregroundStyle(Color.purple)
                     } else if versionSummary.isManagedBySkillsSh {
+                        let sourceName = versionSummary.provenance.displaySourceName
                         HStack(spacing: 4) {
-                            Image(systemName: "shippingbox.fill")
-                                .font(.system(size: 10.5))
-                            Text(versionSummary.provenance.sourceRef.map { "skills.sh · \($0)" } ?? "skills.sh")
+                            if versionSummary.isGitHubTracked {
+                                BrandIconView(appKey: "github", size: 11.5)
+                            } else {
+                                Image(systemName: "shippingbox.fill")
+                                    .font(.system(size: 10.5))
+                            }
+                            Text(versionSummary.provenance.sourceRef.map { "\(sourceName) · \($0)" } ?? sourceName)
                                 .fontWeight(.medium)
                         }
                         .foregroundStyle(colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
@@ -174,7 +195,12 @@ struct SkillDetailPane: View {
 
             Spacer(minLength: 12)
 
-            if skill.invalid != true { versionHeaderControls }
+            if skill.invalid != true {
+                HStack(spacing: 8) {
+                    gitHubMatchHeaderPill
+                    versionHeaderControls
+                }
+            }
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 18)
@@ -230,7 +256,7 @@ struct SkillDetailPane: View {
                             .frame(width: 7, height: 7)
                         Text(summary.statusBadgeText)
                             .font(.system(size: 12.5, weight: .medium))
-                        if !summary.history.isEmpty || summary.provenance.kind == .skillsSh {
+                        if !summary.history.isEmpty || summary.isUpstreamTracked {
                             Image(systemName: "clock.arrow.circlepath")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
@@ -343,10 +369,11 @@ struct SkillDetailPane: View {
         let commits = model.cachedUpstreamHistory(for: historyKey)
         let historyError = upstreamHistoryError?.key == historyKey ? upstreamHistoryError?.message : nil
         let installedSha = installedCommitSha(in: commits ?? [], updatedAtIso: summary.provenance.upstreamUpdatedAt)
+        let sourceName = summary.provenance.displaySourceName
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(summary.isManagedBySkillsSh ? "skills.sh History" : "Version History")
+                Text(summary.isManagedBySkillsSh ? "\(sourceName) History" : "Version History")
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
                 if summary.state == .localEdits {
@@ -383,7 +410,7 @@ struct SkillDetailPane: View {
             if summary.isManagedBySkillsSh && summary.state == .localEdits {
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("You edited a skills.sh skill locally")
+                        Text("You edited a \(sourceName) skill locally")
                             .font(.system(size: 13, weight: .semibold))
                         Text("Fork it to track your own versions (v1, v2…), or revert back to the clean upstream copy.")
                             .font(.system(size: 12))
@@ -400,7 +427,7 @@ struct SkillDetailPane: View {
                         .controlSize(.regular)
                         .disabled(!model.canEditSkillVersions)
 
-                        Button(isUpdatingThis ? "Reverting…" : "Revert to skills.sh") {
+                        Button(isUpdatingThis ? "Reverting…" : "Revert to \(sourceName)") {
                             Task {
                                 showingHistoryPopover = false
                                 await model.revertSkillsShSkill(skill)
@@ -423,7 +450,7 @@ struct SkillDetailPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("A newer version is available")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("Review what changed on skills.sh or update directly to the latest version.")
+                        Text("Review what changed on \(sourceName) or update directly to the latest version.")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -518,19 +545,30 @@ struct SkillDetailPane: View {
                 }
             }
 
-            if summary.provenance.kind == .skillsSh {
+            if summary.isUpstreamTracked {
                 if !summary.isManagedBySkillsSh {
                     Divider()
                 }
 
                 HStack {
-                    Label(
-                        summary.isForkedFromSkillsSh
-                            ? (summary.provenance.sourceRef.map { "Forked from skills.sh · \($0)" } ?? "Forked from skills.sh")
-                            : (summary.provenance.sourceRef.map { "skills.sh · \($0)" } ?? "skills.sh"),
-                        systemImage: summary.isForkedFromSkillsSh ? "tuningfork" : "shippingbox.fill"
-                    )
-                    .font(.system(size: 13, weight: .semibold))
+                    HStack(spacing: 6) {
+                        if summary.isForkedFromSkillsSh {
+                            Image(systemName: "tuningfork")
+                                .font(.system(size: 12, weight: .semibold))
+                        } else if summary.isGitHubTracked {
+                            BrandIconView(appKey: "github", size: 13)
+                        } else {
+                            Image(systemName: "shippingbox.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        Text(
+                            summary.isForkedFromSkillsSh
+                                ? (summary.provenance.sourceRef.map { "Forked from \(sourceName) · \($0)" } ?? "Forked from \(sourceName)")
+                                : (summary.provenance.sourceRef.map { "\(sourceName) · \($0)" } ?? sourceName)
+                        )
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    }
                     .foregroundStyle(summary.isForkedFromSkillsSh ? Color.purple : Color.blue)
                     Spacer()
                     if summary.isForkedFromSkillsSh {
@@ -613,7 +651,7 @@ struct SkillDetailPane: View {
         .padding(20)
         .frame(width: 480)
         .task(id: UpstreamHistoryRequest(key: historyKey, retry: upstreamHistoryRetry)) {
-            guard showingHistoryPopover, summary.provenance.kind == .skillsSh else { return }
+            guard showingHistoryPopover, summary.isUpstreamTracked else { return }
             let force = historyError != nil
             upstreamHistoryError = nil
             refreshingUpstreamHistory = historyKey
@@ -712,32 +750,34 @@ struct SkillDetailPane: View {
 
     private var inspectorIconTooltip: String {
         let summary = versionSummary
-        guard summary.provenance.kind == .skillsSh else {
+        guard summary.isUpstreamTracked else {
             return skill.store.label
         }
-        let repo = summary.provenance.sourceRef ?? "skills.sh"
+        let sourceName = summary.provenance.displaySourceName
+        let repo = summary.provenance.sourceRef ?? sourceName
         if summary.isForkedFromSkillsSh {
             let ver = summary.currentVersion?.label ?? "v1"
-            return "Forked from a skills.sh skill originally maintained in \(repo) — now tracking your own versions (\(ver))."
+            return "Forked from a \(sourceName) skill originally maintained in \(repo) — now tracking your own versions (\(ver))."
         }
         switch summary.state {
         case .updateAvailable:
-            return "This skill is a skills.sh skill maintained from \(repo). An update is available."
+            return "This skill is a \(sourceName) skill maintained from \(repo). An update is available."
         case .localEdits:
-            return "This skill is a skills.sh skill maintained from \(repo), with local edits."
+            return "This skill is a \(sourceName) skill maintained from \(repo), with local edits."
         default:
-            return "This skill is a skills.sh skill maintained from \(repo) (up to date)."
+            return "This skill is a \(sourceName) skill maintained from \(repo) (up to date)."
         }
     }
 
     private var skillIconBadge: some View {
         let summary = versionSummary
-        let isSkillsSh = summary.provenance.kind == .skillsSh
+        let isUpstream = summary.isUpstreamTracked
+        let upstreamIconKey = summary.provenance.iconAppKey ?? "skills.sh"
         let barCutoutColor = colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color(nsColor: .controlBackgroundColor)
 
         return ZStack(alignment: .bottomTrailing) {
             ZStack {
-                if isSkillsSh {
+                if isUpstream {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(
                             LinearGradient(
@@ -751,7 +791,7 @@ struct SkillDetailPane: View {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                         )
-                    BrandIconView(appKey: "skills.sh", size: 18)
+                    BrandIconView(appKey: upstreamIconKey, size: summary.isGitHubTracked ? 20 : 18)
                         .foregroundStyle(.white)
                 } else {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -772,7 +812,7 @@ struct SkillDetailPane: View {
                 }
             }
 
-            if isSkillsSh {
+            if isUpstream {
                 Group {
                     if summary.isForkedFromSkillsSh {
                         ZStack {
@@ -835,6 +875,260 @@ struct SkillDetailPane: View {
     private var copyReviewCards: some View {
         ForEach(model.copyReviews(for: skill, allowsLinking: repoInfo == nil)) { review in
             SkillCopyReviewCard(model: model, review: review)
+        }
+    }
+
+    @ViewBuilder
+    private var gitHubMatchHeaderPill: some View {
+        if skill.invalid != true, repoInfo == nil, !versionSummary.isUpstreamTracked {
+            if let candidate = model.gitHubSuggestion(for: skill) {
+                let confTint: Color = candidate.confidence >= 90 ? .green : Color.accentColor
+                Button {
+                    showingGitHubMatchPopover.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        BrandIconView(appKey: "github", size: 12.5)
+                        Text("Link \(candidate.repo)?")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("\(candidate.confidence)%")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(confTint)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(confTint.opacity(colorScheme == .dark ? 0.14 : 0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(confTint.opacity(0.34), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(TactilePressButtonStyle())
+                .help("We're \(candidate.confidence)% confident this skill is from \(candidate.repo)")
+                .popover(isPresented: $showingGitHubMatchPopover, arrowEdge: .bottom) {
+                    gitHubMatchPopover(candidate: candidate)
+                }
+                .onChange(of: skill.id) { _, _ in
+                    showingGitHubMatchPopover = false
+                }
+            } else if model.isDetectingGitHubMatch(for: skill) {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Checking GitHub…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+        }
+    }
+
+    private func gitHubMatchPopover(candidate: GitHubRepoCandidate) -> some View {
+        let isLinking = model.linkingGitHubSlug == skill.slug
+        let confTint: Color = candidate.confidence >= 90 ? .green : Color.accentColor
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(white: 0.16), Color(white: 0.09)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 32, height: 32)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                        )
+                    BrandIconView(appKey: "github", size: 16)
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if let repoUrl = candidate.repoUrl {
+                        Link(destination: repoUrl) {
+                            HStack(spacing: 4) {
+                                Text("Is this \(candidate.repo)?")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .help("Open https://github.com/\(candidate.repo)")
+                    } else {
+                        Text("Is this \(candidate.repo)?")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+
+                    Text("We're \(candidate.confidence)% confident")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(confTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(confTint.opacity(0.14), in: Capsule())
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(candidate.reason)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let fileUrl = candidate.skillFileUrl {
+                    Link(destination: fileUrl) {
+                        HStack(spacing: 4) {
+                            Text(candidate.skillPath)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .help("View \(candidate.skillPath) on GitHub")
+                }
+
+                if !candidate.siblings.isEmpty {
+                    Text("Also found \(candidate.siblings.count) other local skill\(candidate.siblings.count == 1 ? "" : "s") in this repo.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button(isLinking ? "Linking…" : "Link Repo") {
+                    showingGitHubMatchPopover = false
+                    Task {
+                        await model.linkSkillToGitHub(skill, candidate: candidate, includeSiblings: false)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.accentColor)
+                .controlSize(.small)
+                .disabled(isLinking || !model.canEditSkillVersions)
+
+                if !candidate.siblings.isEmpty {
+                    Button("Link All \(1 + candidate.siblings.count)") {
+                        showingGitHubMatchPopover = false
+                        Task {
+                            await model.linkSkillToGitHub(skill, candidate: candidate, includeSiblings: true)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isLinking || !model.canEditSkillVersions)
+                }
+
+                Button("Not this one") {
+                    showingGitHubMatchPopover = false
+                    model.dismissGitHubMatch(for: skill, repo: candidate.repo)
+                }
+                .buttonStyle(.link)
+                .foregroundStyle(.secondary)
+                .controlSize(.small)
+                .disabled(isLinking)
+
+                Spacer(minLength: 4)
+
+                Button("Other…") {
+                    showingGitHubMatchPopover = false
+                    manualGitHubInput = ""
+                    manualGitHubError = nil
+                    showingManualGitHubSheet = true
+                }
+                .buttonStyle(.link)
+                .controlSize(.small)
+                .disabled(isLinking)
+            }
+        }
+        .padding(16)
+        .frame(width: 368)
+    }
+
+    private var manualGitHubLinkSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(white: 0.16), Color(white: 0.09)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 34, height: 34)
+                    BrandIconView(appKey: "github", size: 17)
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Link \(skill.name) to GitHub")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("Track upstream updates, diffs, and 1-click updates from a GitHub repo.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            TextField("owner/repo or https://github.com/owner/repo", text: $manualGitHubInput)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { submitManualGitHubLink() }
+
+            if let error = manualGitHubError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    showingManualGitHubSheet = false
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
+
+                Button(isLinkingManualGitHub ? "Verifying…" : "Link Repo") {
+                    submitManualGitHubLink()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isLinkingManualGitHub || manualGitHubInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    private func submitManualGitHubLink() {
+        let trimmed = manualGitHubInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isLinkingManualGitHub else { return }
+        isLinkingManualGitHub = true
+        manualGitHubError = nil
+        Task {
+            defer { isLinkingManualGitHub = false }
+            do {
+                try await model.linkSkillToManualGitHub(skill, repoInput: trimmed)
+                showingManualGitHubSheet = false
+                manualGitHubInput = ""
+            } catch {
+                manualGitHubError = error.localizedDescription
+            }
         }
     }
 
@@ -1381,6 +1675,29 @@ struct SkillDetailPane: View {
             .controlSize(.large)
 
             Menu {
+                if let repoUrl = versionSummary.provenance.githubRepoUrl {
+                    Button("Open on GitHub") {
+                        NSWorkspace.shared.open(repoUrl)
+                    }
+                }
+                if versionSummary.isGitHubTracked {
+                    Button("Unlink GitHub Repo") {
+                        Task { await model.unlinkSkillFromGitHub(skill) }
+                    }
+                    .disabled(!model.canEditSkillVersions)
+                    Divider()
+                } else if !versionSummary.isUpstreamTracked && repoInfo == nil && skill.invalid != true {
+                    Button("Link to GitHub Repo…") {
+                        manualGitHubInput = ""
+                        manualGitHubError = nil
+                        showingManualGitHubSheet = true
+                    }
+                    .disabled(!model.canEditSkillVersions)
+                    Button("Find Matching GitHub Repo") {
+                        Task { await model.detectGitHubMatch(for: skill, force: true) }
+                    }
+                    Divider()
+                }
                 Button("Copy Skill Path") {
                     model.copyToPasteboard(skill.realPath, label: "Path")
                 }

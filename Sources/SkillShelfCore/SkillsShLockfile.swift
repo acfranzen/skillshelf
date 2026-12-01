@@ -279,6 +279,7 @@ public enum SkillsShError: LocalizedError, Sendable {
     case invalidRepositorySource(String)
     case invalidSkillSlug(String)
     case previewUnavailable(String)
+    case rateLimited(String)
     case networkFailed(String)
     case updateFailed(String)
 
@@ -292,6 +293,8 @@ public enum SkillsShError: LocalizedError, Sendable {
             return "Invalid skill identifier '\(slug)'."
         case .previewUnavailable(let detail):
             return "Preview unavailable: \(detail)"
+        case .rateLimited(let host):
+            return "Rate limited by \(host). Try again shortly."
         case .networkFailed(let detail):
             return "Network lookup failed: \(detail)"
         case .updateFailed(let detail):
@@ -309,6 +312,53 @@ public struct SkillsShClient: Sendable {
         "api.github.com",
         "raw.githubusercontent.com"
     ]
+
+    private final class CachedGhTokenBox: @unchecked Sendable {
+        static let shared = CachedGhTokenBox()
+        private let lock = NSLock()
+        private var resolved = false
+        private var token: String?
+
+        func get() -> String? {
+            lock.lock()
+            if resolved {
+                let value = token
+                lock.unlock()
+                return value
+            }
+            lock.unlock()
+
+            let fetched = Self.readGhCliToken()
+            lock.lock()
+            if !resolved {
+                token = fetched
+                resolved = true
+            }
+            let value = token
+            lock.unlock()
+            return value
+        }
+
+        private static func readGhCliToken() -> String? {
+            guard NSClassFromString("XCTestCase") == nil else { return nil }
+            let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
+            guard let ghPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                return nil
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: ghPath)
+            proc.arguments = ["auth", "token"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            guard (try? proc.run()) != nil else { return nil }
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let trimmed = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+    }
 
     public init(store: ShelfStore = ShelfStore()) {
         self.init(store: store, session: .shared, githubTokenOverride: nil)
@@ -344,30 +394,172 @@ public struct SkillsShClient: Sendable {
         return lock.skills.first { $0.key.lowercased() == lower }?.value
     }
 
+    private struct UpstreamTarget: Sendable {
+        var kind: SkillProvenanceKind
+        var slug: String
+        var source: String
+        var repo: String
+        var skillPath: String?
+        var installedHash: String?
+        var updatedAt: String?
+        var lockEntry: SkillsShLockEntry?
+
+        var skillFolderPath: String {
+            guard let skillPath else { return "" }
+            let trimmed = skillPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if trimmed == "SKILL.md" || trimmed.isEmpty { return "" }
+            let dir = (trimmed as NSString).deletingLastPathComponent
+            return dir == "." ? "" : dir
+        }
+    }
+
+    public static func normalizeGitHubRepoSlug(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("git@github.com:") {
+            trimmed = String(trimmed.dropFirst("git@github.com:".count))
+        } else if trimmed.hasPrefix("ssh://git@github.com/") {
+            trimmed = String(trimmed.dropFirst("ssh://git@github.com/".count))
+        } else if trimmed.hasPrefix("https://github.com/") {
+            trimmed = String(trimmed.dropFirst("https://github.com/".count))
+        } else if trimmed.hasPrefix("http://github.com/") {
+            trimmed = String(trimmed.dropFirst("http://github.com/".count))
+        } else if trimmed.hasPrefix("github.com/") {
+            trimmed = String(trimmed.dropFirst("github.com/".count))
+        } else if trimmed.contains("://") {
+            return nil
+        }
+
+        trimmed = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let parts = trimmed.split(separator: "/").map(String.init)
+        guard parts.count >= 2 else { return nil }
+        let owner = parts[0]
+        var repo = parts[1]
+        if repo.hasSuffix(".git") {
+            repo = String(repo.dropLast(4))
+        }
+        guard !owner.isEmpty, !repo.isEmpty,
+              owner.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }),
+              repo.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." })
+        else { return nil }
+        return "\(owner)/\(repo)"
+    }
+
+    /// Extracts `(owner/repo, optionalSubpath)` from a GitHub repo string or `/tree/<branch>/<subpath>` URL.
+    public static func parseGitHubInput(_ raw: String) -> (repo: String, subpath: String?)? {
+        guard let repo = normalizeGitHubRepoSlug(raw) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = trimmed.range(of: "github.com/") {
+            let afterHost = String(trimmed[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let parts = afterHost.split(separator: "/").map(String.init)
+            // owner / repo / (tree|blob) / branch / subpath...
+            if parts.count >= 5 && (parts[2] == "tree" || parts[2] == "blob") {
+                let subpath = parts.dropFirst(4).joined(separator: "/")
+                return (repo, subpath.isEmpty ? nil : subpath)
+            }
+        }
+        return (repo, nil)
+    }
+
+    private func resolveUpstreamTarget(for slug: String) -> UpstreamTarget? {
+        if let entry = lockEntry(for: slug), let repo = entry.githubRepoSlug {
+            return UpstreamTarget(
+                kind: .skillsSh,
+                slug: slug,
+                source: entry.source,
+                repo: repo,
+                skillPath: entry.skillPath,
+                installedHash: entry.skillFolderHash,
+                updatedAt: entry.updatedAt ?? entry.installedAt,
+                lockEntry: entry
+            )
+        }
+        let versionStore = SkillVersionStore(store: store)
+        let index = versionStore.loadIndex()
+        if let history = index.skills[slug.lowercased()],
+           history.provenance.kind == .github,
+           let sourceRef = history.provenance.sourceRef,
+           let repo = Self.normalizeGitHubRepoSlug(sourceRef) {
+            return UpstreamTarget(
+                kind: .github,
+                slug: history.slug,
+                source: repo,
+                repo: repo,
+                skillPath: history.provenance.skillPath,
+                installedHash: history.provenance.installedHash,
+                updatedAt: history.provenance.upstreamUpdatedAt,
+                lockEntry: nil
+            )
+        }
+        return nil
+    }
+
     public func checkForUpdates(slugs: [String]? = nil) async -> [SkillsShUpdateCheckResult] {
         await checkForUpdatesReport(slugs: slugs).results
     }
 
-    /// Checks a limited number of repositories at once and reports how many skills could not be compared.
+    /// Checks a limited number of repositories at once (covering both `skills.sh` and GitHub-linked skills)
+    /// and reports how many skills could not be compared.
     public func checkForUpdatesReport(slugs: [String]? = nil) async -> SkillsShUpdateCheckReport {
         let lock = loadLockfile()
+        let versionStore = SkillVersionStore(store: store)
+        let initialIndex = versionStore.loadIndex()
         let filterSet = slugs.map { Set($0.map { $0.lowercased() }) }
-        let targets = lock.skills.filter { slug, _ in filterSet?.contains(slug.lowercased()) ?? true }
-        let byRepo = Dictionary(grouping: targets.compactMap { slug, entry in
-            entry.githubRepoSlug.map { (repo: $0, slug: slug, entry: entry) }
-        }, by: \.repo)
+
+        var targetsByLower: [String: UpstreamTarget] = [:]
+        var skippedInvalidTargets = 0
+        for (slug, entry) in lock.skills {
+            let lower = slug.lowercased()
+            guard filterSet?.contains(lower) ?? true else { continue }
+            guard let repo = entry.githubRepoSlug else {
+                skippedInvalidTargets += 1
+                continue
+            }
+            targetsByLower[lower] = UpstreamTarget(
+                kind: .skillsSh,
+                slug: slug,
+                source: entry.source,
+                repo: repo,
+                skillPath: entry.skillPath,
+                installedHash: entry.skillFolderHash,
+                updatedAt: entry.updatedAt ?? entry.installedAt,
+                lockEntry: entry
+            )
+        }
+
+        for (lower, history) in initialIndex.skills {
+            guard filterSet?.contains(lower) ?? true else { continue }
+            guard targetsByLower[lower] == nil else { continue }
+            guard history.provenance.kind == .github,
+                  history.provenance.isForked != true,
+                  let sourceRef = history.provenance.sourceRef,
+                  let repo = Self.normalizeGitHubRepoSlug(sourceRef)
+            else { continue }
+            targetsByLower[lower] = UpstreamTarget(
+                kind: .github,
+                slug: history.slug,
+                source: repo,
+                repo: repo,
+                skillPath: history.provenance.skillPath,
+                installedHash: history.provenance.installedHash,
+                updatedAt: history.provenance.upstreamUpdatedAt,
+                lockEntry: nil
+            )
+        }
+
+        let byRepo = Dictionary(grouping: Array(targetsByLower.values), by: \.repo)
         let checkedAt = PathUtils.isoTimestamp()
         let compare: @Sendable (String) async -> [SkillsShUpdateCheckResult] = { repo in
             guard let tree = try? await fetchRepoTreeHashes(repo: repo), let skills = byRepo[repo] else {
                 return []
             }
             return skills.compactMap { skill in
-                let folder = skill.entry.skillFolderPath
+                let folder = skill.skillFolderPath
                 guard let upstreamHash = tree[folder.isEmpty ? "__ROOT__" : folder],
-                      let installedHash = skill.entry.skillFolderHash else { return nil }
+                      let installedHash = skill.installedHash else { return nil }
                 return SkillsShUpdateCheckResult(
                     slug: skill.slug,
-                    source: skill.entry.source,
+                    source: skill.source,
                     installedHash: installedHash,
                     upstreamHash: upstreamHash,
                     updateAvailable: upstreamHash != installedHash,
@@ -394,23 +586,42 @@ public struct SkillsShClient: Sendable {
         }
 
         let currentLock = loadLockfile()
+        let currentIndex = versionStore.loadIndex()
         let results = checked
-            .filter { currentLock.skills[$0.slug] == targets[$0.slug] }
+            .filter { result in
+                let lower = result.slug.lowercased()
+                guard let target = targetsByLower[lower] else { return false }
+                switch target.kind {
+                case .skillsSh:
+                    return currentLock.skills[result.slug] == target.lockEntry
+                case .github:
+                    return currentIndex.skills[lower]?.provenance.kind == .github
+                        && currentIndex.skills[lower]?.provenance.sourceRef == target.source
+                default:
+                    return false
+                }
+            }
             .sorted { $0.slug.localizedCaseInsensitiveCompare($1.slug) == .orderedAscending }
 
         var persistenceError: String?
         if !results.isEmpty, !Task.isCancelled {
-            let versionStore = SkillVersionStore(store: store)
-            var index = versionStore.loadIndex()
+            var index = currentIndex
             for result in results {
-                guard let entry = currentLock.skills[result.slug] else { continue }
                 let key = result.slug.lowercased()
+                guard let target = targetsByLower[key] else { continue }
                 var history = index.skills[key] ?? SkillVersionHistory(slug: result.slug)
-                history.provenance.kind = .skillsSh
-                history.provenance.sourceRef = entry.source
-                history.provenance.skillPath = entry.skillPath
-                history.provenance.installedHash = result.installedHash
-                history.provenance.upstreamUpdatedAt = entry.updatedAt ?? entry.installedAt
+                if target.kind == .skillsSh, let entry = currentLock.skills[result.slug] {
+                    history.provenance.kind = .skillsSh
+                    history.provenance.sourceRef = entry.source
+                    history.provenance.skillPath = entry.skillPath
+                    history.provenance.installedHash = result.installedHash
+                    history.provenance.upstreamUpdatedAt = entry.updatedAt ?? entry.installedAt
+                } else if target.kind == .github {
+                    history.provenance.kind = .github
+                    history.provenance.sourceRef = target.source
+                    history.provenance.skillPath = target.skillPath
+                    history.provenance.installedHash = result.installedHash
+                }
                 history.provenance.upstreamVersion = result.upstreamHash.map { String($0.prefix(7)) }
                 history.provenance.upstreamHash = result.upstreamHash
                 history.provenance.checkedAt = result.checkedAt
@@ -423,19 +634,19 @@ public struct SkillsShClient: Sendable {
             }
         }
         return SkillsShUpdateCheckReport(
-            results: results, failedSkillCount: targets.count - results.count, persistenceError: persistenceError
+            results: results,
+            failedSkillCount: (targetsByLower.count + skippedInvalidTargets) - results.count,
+            persistenceError: persistenceError
         )
     }
 
     /// Fetches recent upstream commits touching this skill's folder on GitHub.
     public func fetchUpstreamHistory(for slug: String, limit: Int = 8) async throws -> [UpstreamCommitEntry] {
-        guard let entry = lockEntry(for: slug) else {
+        guard let target = resolveUpstreamTarget(for: slug) else {
             throw SkillsShError.notManagedBySkillsSh(slug)
         }
-        guard let repo = entry.githubRepoSlug else {
-            throw SkillsShError.invalidRepositorySource(entry.source)
-        }
-        let folder = entry.skillFolderPath
+        let repo = target.repo
+        let folder = target.skillFolderPath
         var components = URLComponents(string: "https://api.github.com/repos/\(repo)/commits")!
         var queryItems = [URLQueryItem(name: "per_page", value: "\(max(1, min(limit, 20)))")]
         if !folder.isEmpty {
@@ -475,14 +686,14 @@ public struct SkillsShClient: Sendable {
 
     /// Fetches the latest upstream `SKILL.md` from GitHub and computes a diff against the local working copy.
     public func fetchUpstreamDiff(for slug: String, skillDir: String) async throws -> SkillDiffResult {
-        guard let entry = lockEntry(for: slug) else {
+        guard let target = resolveUpstreamTarget(for: slug) else {
             throw SkillsShError.notManagedBySkillsSh(slug)
         }
-        guard let repo = entry.githubRepoSlug else {
-            throw SkillsShError.invalidRepositorySource(entry.source)
-        }
-        let remotePath = entry.skillPath?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? "SKILL.md"
-        guard let rawUrl = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/\(remotePath)") else {
+        let repo = target.repo
+        let remotePath = target.skillPath?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? "SKILL.md"
+        guard let encodedPath = remotePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let rawUrl = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/\(encodedPath)")
+        else {
             throw SkillsShError.invalidRepositorySource(repo)
         }
         let data = try await githubGet(url: rawUrl, acceptRaw: true)
@@ -502,18 +713,18 @@ public struct SkillsShClient: Sendable {
         let triage = SkillTriage(store: store)
         var result = triage.computeDiff(fileA: localFile, fileB: remoteFile)
         result.fileA = "\(slug) (Installed)"
-        result.fileB = "\(slug) (Latest on \(entry.source))"
+        result.fileB = "\(slug) (Latest on \(target.source))"
         return result
     }
 
-    /// Safely updates a `skills.sh`-managed skill to the latest upstream version without creating
+    /// Safely updates an upstream-managed (`skills.sh` or `GitHub`) skill to the latest upstream version without creating
     /// a fake local `v1`/`v2` (saves a silent backup under `~/.skillemetry/shelf/backups/<slug>/`).
     @discardableResult
     public func updateSkill(slug: String, skillDir: String) async throws -> SkillVersionSummary {
         try await syncFromUpstream(slug: slug, skillDir: skillDir, backupPrefix: "pre-update", resetFork: false)
     }
 
-    /// Reverts local edits (or un-forks a forked skill) back to the clean `skills.sh` upstream copy,
+    /// Reverts local edits (or un-forks a forked skill) back to the clean upstream copy,
     /// saving a silent backup of local changes first.
     @discardableResult
     public func revertToUpstream(slug: String, skillDir: String) async throws -> SkillVersionSummary {
@@ -526,7 +737,7 @@ public struct SkillsShClient: Sendable {
         backupPrefix: String,
         resetFork: Bool
     ) async throws -> SkillVersionSummary {
-        guard let entry = lockEntry(for: slug) else {
+        guard let target = resolveUpstreamTarget(for: slug) else {
             throw SkillsShError.notManagedBySkillsSh(slug)
         }
         let resolvedDir = PathUtils.expandTilde(skillDir, home: store.userHome)
@@ -547,7 +758,7 @@ public struct SkillsShClient: Sendable {
         let preHash = SkillScanner.computeDirectoryFingerprint(at: resolvedDir).contentHash
         var updatedViaNpx = false
 
-        if !resetFork, let npxPath = findNpxExecutable() {
+        if target.kind == .skillsSh, !resetFork, let npxPath = findNpxExecutable() {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: npxPath)
             proc.arguments = ["-y", "skills", "update", slug]
@@ -565,12 +776,10 @@ public struct SkillsShClient: Sendable {
 
         let postNpxHash = SkillScanner.computeDirectoryFingerprint(at: resolvedDir).contentHash
         var resolvedUpstreamSha: String?
-        if resetFork || !updatedViaNpx || postNpxHash == preHash {
-            guard let repo = entry.githubRepoSlug else {
-                throw SkillsShError.invalidRepositorySource(entry.source)
-            }
+        if target.kind == .github || resetFork || !updatedViaNpx || postNpxHash == preHash {
+            let repo = target.repo
             let snapshot = try await fetchRepoTree(repo: repo)
-            let folder = entry.skillFolderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let folder = target.skillFolderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let prefix = folder.isEmpty ? "" : "\(folder)/"
             let remoteFiles: [(repoPath: String, relativePath: String)] = snapshot.blobPaths.compactMap { path in
                 if prefix.isEmpty {
@@ -623,24 +832,27 @@ public struct SkillsShClient: Sendable {
 
             if let newSha = folder.isEmpty ? snapshot.treeHashes["__ROOT__"] : snapshot.treeHashes[folder] {
                 resolvedUpstreamSha = newSha
-                updateLockfileHash(slug: slug, newHash: newSha)
+                if target.kind == .skillsSh {
+                    updateLockfileHash(slug: slug, newHash: newSha)
+                }
             }
         }
 
         let newContentHash = SkillScanner.computeDirectoryFingerprint(at: resolvedDir).contentHash
-        let refreshedLock = lockEntry(for: slug) ?? entry
+        let refreshedLock = target.kind == .skillsSh ? (lockEntry(for: slug) ?? target.lockEntry) : nil
         let now = PathUtils.isoTimestamp()
 
         let key = slug.lowercased()
         var index = versionStore.loadIndex()
         var history = index.skills[key] ?? SkillVersionHistory(slug: slug)
-        history.provenance.kind = .skillsSh
-        history.provenance.sourceRef = refreshedLock.source
-        history.provenance.skillPath = refreshedLock.skillPath
-        history.provenance.installedHash = resolvedUpstreamSha ?? refreshedLock.skillFolderHash
+        history.provenance.kind = target.kind
+        history.provenance.sourceRef = refreshedLock?.source ?? target.source
+        history.provenance.skillPath = refreshedLock?.skillPath ?? target.skillPath
+        history.provenance.installedHash = resolvedUpstreamSha ?? refreshedLock?.skillFolderHash ?? target.installedHash
         history.provenance.installedContentHash = newContentHash
-        history.provenance.upstreamUpdatedAt = refreshedLock.updatedAt ?? now
-        history.provenance.upstreamHash = resolvedUpstreamSha ?? refreshedLock.skillFolderHash
+        history.provenance.upstreamUpdatedAt = refreshedLock?.updatedAt ?? now
+        history.provenance.upstreamHash = resolvedUpstreamSha ?? refreshedLock?.skillFolderHash ?? target.installedHash
+        history.provenance.upstreamVersion = (resolvedUpstreamSha ?? refreshedLock?.skillFolderHash).map { String($0.prefix(7)) }
         history.provenance.checkedAt = now
         history.provenance.isForked = false
         history.currentVersion = nil
@@ -678,6 +890,9 @@ public struct SkillsShClient: Sendable {
             throw SkillsShError.networkFailed("Invalid HTTP response from skills.sh.")
         }
         guard (200..<300).contains(http.statusCode) else {
+            if http.statusCode == 429 {
+                throw SkillsShError.rateLimited("skills.sh")
+            }
             throw SkillsShError.networkFailed("HTTP \(http.statusCode) from skills.sh.")
         }
 
@@ -956,7 +1171,7 @@ public struct SkillsShClient: Sendable {
         var files: [String]
     }
 
-    private struct RepoTreeSnapshot: Sendable {
+    struct RepoTreeSnapshot: Sendable {
         var treeHashes: [String: String]
         var blobPaths: [String]
     }
@@ -977,7 +1192,48 @@ public struct SkillsShClient: Sendable {
         }
     }
 
-    private func fetchRepoTreeCached(repo: String) async throws -> RepoTreeSnapshot {
+    struct RepoMetadata: Sendable, Codable, Hashable {
+        var stars: Int
+        var isFork: Bool
+    }
+
+    private actor RepoMetadataCache {
+        static let shared = RepoMetadataCache()
+        private var entries: [String: (fetchedAt: Date, metadata: RepoMetadata)] = [:]
+
+        func get(_ repo: String) -> RepoMetadata? {
+            guard let hit = entries[repo.lowercased()], Date().timeIntervalSince(hit.fetchedAt) < 1800 else {
+                return nil
+            }
+            return hit.metadata
+        }
+
+        func set(_ repo: String, metadata: RepoMetadata) {
+            entries[repo.lowercased()] = (Date(), metadata)
+        }
+    }
+
+    func fetchRepoMetadataCached(repo: String) async throws -> RepoMetadata {
+        if session === URLSession.shared, let cached = await RepoMetadataCache.shared.get(repo) {
+            return cached
+        }
+        guard let url = URL(string: "https://api.github.com/repos/\(repo)") else {
+            throw SkillsShError.invalidRepositorySource(repo)
+        }
+        let data = try await githubGet(url: url)
+        struct RawRepo: Decodable {
+            var stargazers_count: Int?
+            var fork: Bool?
+        }
+        let decoded = try JSONDecoder().decode(RawRepo.self, from: data)
+        let meta = RepoMetadata(stars: decoded.stargazers_count ?? 0, isFork: decoded.fork ?? false)
+        if session === URLSession.shared {
+            await RepoMetadataCache.shared.set(repo, metadata: meta)
+        }
+        return meta
+    }
+
+    func fetchRepoTreeCached(repo: String) async throws -> RepoTreeSnapshot {
         // Only cache when using URLSession.shared so isolated URLProtocol unit tests stay deterministic
         if session === URLSession.shared, let cached = await RepoTreeCache.shared.get(repo) {
             return cached
@@ -1379,7 +1635,7 @@ public struct SkillsShClient: Sendable {
         try await fetchRepoTree(repo: repo).treeHashes
     }
 
-    private func fetchRepoTree(repo: String) async throws -> RepoTreeSnapshot {
+    func fetchRepoTree(repo: String) async throws -> RepoTreeSnapshot {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/git/trees/HEAD?recursive=1") else {
             throw SkillsShError.invalidRepositorySource(repo)
         }
@@ -1423,7 +1679,7 @@ public struct SkillsShClient: Sendable {
         return data
     }
 
-    private func githubGet(url: URL, acceptRaw: Bool = false) async throws -> Data {
+    func githubGet(url: URL, acceptRaw: Bool = false) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue("SkillShelf/1.0", forHTTPHeaderField: "User-Agent")
@@ -1432,15 +1688,25 @@ public struct SkillsShClient: Sendable {
         }
         let isGitHubHost = url.scheme?.lowercased() == "https"
             && Self.allowedGitHubAuthHosts.contains(url.host?.lowercased() ?? "")
-        let token = githubTokenOverride ?? ProcessInfo.processInfo.environment["GITHUB_TOKEN"]
-        if isGitHubHost, let token, !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let envToken = ProcessInfo.processInfo.environment["GITHUB_TOKEN"]
+        let resolvedToken: String? = {
+            if let githubTokenOverride, !githubTokenOverride.isEmpty { return githubTokenOverride }
+            if let envToken, !envToken.isEmpty { return envToken }
+            if session === URLSession.shared { return CachedGhTokenBox.shared.get() }
+            return nil
+        }()
+        if isGitHubHost, let resolvedToken, !resolvedToken.isEmpty {
+            request.setValue("Bearer \(resolvedToken)", forHTTPHeaderField: "Authorization")
         }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw SkillsShError.networkFailed("Invalid HTTP response.")
         }
         guard (200..<300).contains(http.statusCode) else {
+            let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining")
+            if http.statusCode == 429 || (http.statusCode == 403 && remaining == "0") {
+                throw SkillsShError.rateLimited(url.host ?? "GitHub")
+            }
             throw SkillsShError.networkFailed("HTTP \(http.statusCode) from \(url.host ?? "GitHub").")
         }
         return data

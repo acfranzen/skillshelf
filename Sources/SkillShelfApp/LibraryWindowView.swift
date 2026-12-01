@@ -726,10 +726,11 @@ private struct LibraryBrowserPane: View {
         let isOn = hasActiveApp || (repoInfo?.harnesses.isEmpty == false)
         let isSelectedForBatch = model.selectedSkillSlugs.contains(skill.slug)
         let versionSummary = model.cachedVersionSummary(for: skill)
-        let isSkillsSh = versionSummary?.provenance.kind == .skillsSh
+        let isUpstreamOrigin = versionSummary?.isUpstreamTracked == true
+        let upstreamIconKey = versionSummary?.provenance.iconAppKey ?? "skills.sh"
         let subtitleBase: String = {
             if let repo = repoInfo { return repo.path }
-            if isSkillsSh, let src = versionSummary?.provenance.sourceRef, !src.isEmpty { return src }
+            if isUpstreamOrigin, let src = versionSummary?.provenance.sourceRef, !src.isEmpty { return src }
             return skill.store.label
         }()
         let subtitle = locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase
@@ -756,7 +757,7 @@ private struct LibraryBrowserPane: View {
                 HStack(spacing: 10) {
                     ZStack(alignment: .bottomTrailing) {
                         ZStack {
-                            if isSkillsSh {
+                            if isUpstreamOrigin {
                                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                                     .fill(
                                         isOn
@@ -776,7 +777,7 @@ private struct LibraryBrowserPane: View {
                                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                                             .strokeBorder(Color.white.opacity(isOn ? 0.14 : 0.06), lineWidth: 1)
                                     )
-                                BrandIconView(appKey: "skills.sh", size: 11.5)
+                                BrandIconView(appKey: upstreamIconKey, size: versionSummary?.isGitHubTracked == true ? 13 : 11.5)
                                     .foregroundStyle(isOn ? .white : .secondary)
                             } else {
                                 RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -794,7 +795,7 @@ private struct LibraryBrowserPane: View {
                             }
                         }
 
-                        if let summary = versionSummary, isSkillsSh {
+                        if let summary = versionSummary, isUpstreamOrigin {
                             Group {
                                 if summary.isForkedFromSkillsSh {
                                     ZStack {
@@ -909,7 +910,9 @@ private struct LibraryBrowserPane: View {
     @ViewBuilder
     private var detailInspectorColumn: some View {
         if model.sidebarSelection == .attention {
-            if let issue = model.selectedIssue {
+            if let bundle = model.selectedGitHubRepoBundle {
+                FlaggedGitHubBundleDetailPane(model: model, bundle: bundle)
+            } else if let issue = model.selectedIssue {
                 FlaggedIssueDetailPane(model: model, issue: issue)
             } else {
                 ContentUnavailableView(
@@ -1165,34 +1168,36 @@ private struct NativeSkillCard: View {
         model.cachedVersionSummary(for: skill)
     }
 
-    private var isSkillsShOrigin: Bool {
-        versionSummary?.provenance.kind == .skillsSh
+    private var isUpstreamOrigin: Bool {
+        versionSummary?.isUpstreamTracked == true
     }
 
     private var iconTileTooltip: String {
-        guard let summary = versionSummary, summary.provenance.kind == .skillsSh else {
+        guard let summary = versionSummary, summary.isUpstreamTracked else {
             return skill.store.label
         }
-        let repo = summary.provenance.sourceRef ?? "skills.sh"
+        let sourceName = summary.provenance.displaySourceName
+        let repo = summary.provenance.sourceRef ?? sourceName
         if summary.isForkedFromSkillsSh {
             let ver = summary.currentVersion?.label ?? "v1"
-            return "Forked from a skills.sh skill originally maintained in \(repo) — now tracking your own versions (\(ver))."
+            return "Forked from a \(sourceName) skill originally maintained in \(repo) — now tracking your own versions (\(ver))."
         }
         switch summary.state {
         case .updateAvailable:
-            return "This skill is a skills.sh skill maintained from \(repo). An update is available."
+            return "This skill is a \(sourceName) skill maintained from \(repo). An update is available."
         case .localEdits:
-            return "This skill is a skills.sh skill maintained from \(repo), with local edits."
+            return "This skill is a \(sourceName) skill maintained from \(repo), with local edits."
         default:
-            return "This skill is a skills.sh skill maintained from \(repo) (up to date)."
+            return "This skill is a \(sourceName) skill maintained from \(repo) (up to date)."
         }
     }
 
     @ViewBuilder
     private var iconTileView: some View {
+        let upstreamIconKey = versionSummary?.provenance.iconAppKey ?? "skills.sh"
         ZStack(alignment: .bottomTrailing) {
             ZStack {
-                if isSkillsShOrigin {
+                if isUpstreamOrigin {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(
                             isOn
@@ -1213,7 +1218,7 @@ private struct NativeSkillCard: View {
                                 .strokeBorder(Color.white.opacity(isOn ? 0.14 : 0.06), lineWidth: 1)
                         )
 
-                    BrandIconView(appKey: "skills.sh", size: 18)
+                    BrandIconView(appKey: upstreamIconKey, size: versionSummary?.isGitHubTracked == true ? 20 : 18)
                         .foregroundStyle(isOn ? .white : .secondary)
                 } else {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1231,7 +1236,7 @@ private struct NativeSkillCard: View {
                 }
             }
 
-            if let summary = versionSummary, summary.provenance.kind == .skillsSh {
+            if let summary = versionSummary, summary.isUpstreamTracked {
                 skillsShMiniBadge(summary: summary)
                     .offset(x: 4, y: 4)
             }
@@ -1274,20 +1279,90 @@ private struct NativeSkillCard: View {
         }
     }
 
+    private var githubMatchCandidate: GitHubRepoCandidate? {
+        guard !isUpstreamOrigin, repoInfo == nil, skill.invalid != true else { return nil }
+        return model.gitHubSuggestion(for: skill)
+    }
+
+    private func topMatchBar(_ match: GitHubRepoCandidate) -> some View {
+        let confTint: Color = match.confidence >= 90 ? .green : Color.accentColor
+        let barGradient = LinearGradient(
+            colors: [
+                confTint.opacity(colorScheme == .dark ? 0.13 : 0.10),
+                Color.accentColor.opacity(colorScheme == .dark ? 0.08 : 0.05)
+            ],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+
+        return HStack(spacing: 7) {
+            BrandIconView(appKey: "github", size: 12)
+                .foregroundStyle(.primary.opacity(0.9))
+
+            HStack(spacing: 5) {
+                Text("\(match.repo)?")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(match.confidence)%")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(confTint)
+            }
+
+            Spacer(minLength: 6)
+
+            Button("Link") {
+                model.openFlaggedGitHubBundle(forRepo: match.repo)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color.accentColor)
+            .controlSize(.mini)
+            .help("Review \(match.repo) in Flagged")
+
+            Button {
+                model.dismissGitHubMatch(for: skill, repo: match.repo)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss GitHub match")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(barGradient)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(confTint.opacity(colorScheme == .dark ? 0.24 : 0.18))
+                .frame(height: 1)
+        }
+    }
+
     var body: some View {
-        Button(action: toggleInspector) {
-            cardContent
-                .padding(24)
-                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        VStack(spacing: 0) {
+            if let match = githubMatchCandidate {
+                topMatchBar(match)
+            }
+
+            Button(action: toggleInspector) {
+                cardContent
+                    .padding(24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 1))
+            .accessibilityLabel("Inspect \(skill.name)")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .overlay(alignment: .topTrailing) {
+                cardControls
+                    .frame(height: 44)
+                    .padding(24)
+            }
         }
-        .buttonStyle(TactilePressButtonStyle(pressedScale: 1))
-        .accessibilityLabel("Inspect \(skill.name)")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .overlay(alignment: .topTrailing) {
-            cardControls
-                .frame(height: 44)
-                .padding(24)
-        }
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(cardFill)
@@ -1403,7 +1478,7 @@ private struct NativeSkillCard: View {
                                 .foregroundStyle(hasDrift ? Color.orange : Color.secondary)
                         }
                     } else if let sourceRef = versionSummary?.provenance.sourceRef,
-                              versionSummary?.provenance.kind == .skillsSh,
+                              versionSummary?.isUpstreamTracked == true,
                               !sourceRef.isEmpty {
                         Text(sourceRef)
                             .font(.system(size: 12.5, weight: .medium))

@@ -184,9 +184,9 @@ struct LibrarySidebarView: View {
                 Text("Flagged")
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(model.issues.isEmpty ? Color.secondary : Color.orange)
+                    .foregroundStyle(model.flaggedBadgeCount == 0 ? Color.secondary : Color.orange)
             }
-            .badge(model.issues.count)
+            .badge(model.flaggedBadgeCount)
             .tag(SidebarSelection.attention)
             Label {
                 Text("Discover")

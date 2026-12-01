@@ -6,19 +6,43 @@ import SkillShelfCore
 struct FlaggedIssuesListColumn: View {
     @Bindable var model: AppModel
 
+    private var repoBundles: [AppModel.GitHubRepoBundle] { model.gitHubRepoBundles }
     private var brokenIssues: [SkillIssue] { model.issues.filter { $0.type == .broken } }
     private var driftIssues: [SkillIssue] { model.issues.filter { $0.type == .drift } }
     private var duplicateIssues: [SkillIssue] { model.issues.filter { $0.type == .duplicate } }
 
     var body: some View {
         List(selection: $model.selectedIssueId) {
-            if model.issues.isEmpty {
+            if model.issues.isEmpty && repoBundles.isEmpty && !model.isScanningGitHubMatches {
                 ContentUnavailableView(
                     "No Flagged Issues",
                     systemImage: "checkmark.seal",
-                    description: Text("All shortcuts and copies are healthy.")
+                    description: Text("All shortcuts, copies, and GitHub links are healthy.")
                 )
             } else {
+                if !repoBundles.isEmpty || model.isScanningGitHubMatches {
+                    let matchedSkillCount = repoBundles.reduce(0) { $0 + $1.items.count }
+                    Section(
+                        repoBundles.isEmpty
+                            ? "GitHub Repositories"
+                            : "GitHub Repositories (\(repoBundles.count) repo\(repoBundles.count == 1 ? "" : "s") · \(matchedSkillCount) skill\(matchedSkillCount == 1 ? "" : "s"))"
+                    ) {
+                        ForEach(repoBundles) { bundle in
+                            repoBundleRow(bundle)
+                                .tag(bundle.id)
+                        }
+                        if model.isScanningGitHubMatches {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Scanning local skills for GitHub repos…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
                 if !brokenIssues.isEmpty {
                     Section("Broken Shortcuts (\(brokenIssues.count))") {
                         ForEach(brokenIssues) { issue in
@@ -45,9 +69,14 @@ struct FlaggedIssuesListColumn: View {
                 }
             }
 
-            let dismissedCount = (model.state.dismissedIssues ?? []).count
-            if dismissedCount > 0 {
-                Section {
+            Section {
+                if !model.isScanningGitHubMatches {
+                    Button("Scan Local Skills for GitHub Repos") {
+                        model.startBackgroundGitHubMatchScan(force: true)
+                    }
+                }
+                let dismissedCount = (model.state.dismissedIssues ?? []).count
+                if dismissedCount > 0 {
                     Button("Restore \(dismissedCount) Dismissed Issue\(dismissedCount == 1 ? "" : "s")") {
                         model.resetDismissedIssues()
                     }
@@ -56,6 +85,62 @@ struct FlaggedIssuesListColumn: View {
             }
         }
         .listStyle(.inset)
+    }
+
+    private func repoBundleRow(_ bundle: AppModel.GitHubRepoBundle) -> some View {
+        let isLinking = model.linkingGitHubSlug == bundle.repo
+        let confTint: Color = bundle.topConfidence >= 90 ? .green : Color.accentColor
+        let countLabel = "\(bundle.items.count) local skill\(bundle.items.count == 1 ? "" : "s")"
+        let statusLabel = bundle.hasNewerUpstream ? "Newer on GitHub" : "Up to date"
+
+        return HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(white: 0.16), Color(white: 0.09)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 24, height: 24)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    )
+                BrandIconView(appKey: "github", size: 12.5)
+                    .foregroundStyle(.white)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(bundle.repo)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("\(bundle.topConfidence)%")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(confTint)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(confTint.opacity(0.15), in: Capsule())
+                }
+                Text("\(countLabel) · \(statusLabel)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Button(isLinking ? "…" : (bundle.items.count > 1 ? "Link All" : "Link")) {
+                Task { await model.linkGitHubRepoBundle(bundle) }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .disabled(isLinking || !model.canEditSkillVersions)
+        }
+        .padding(.vertical, 3)
     }
 
     private func issueRow(_ issue: SkillIssue, symbol: String, color: Color) -> some View {
@@ -78,6 +163,179 @@ struct FlaggedIssuesListColumn: View {
     }
 }
 
+// MARK: - Column 3: Native Grouped Detail Pane for Selected GitHub Repo Bundle
+
+struct FlaggedGitHubBundleDetailPane: View {
+    @Bindable var model: AppModel
+    let bundle: AppModel.GitHubRepoBundle
+
+    var body: some View {
+        let isLinkingBundle = model.linkingGitHubSlug == bundle.repo
+        let confTint: Color = bundle.topConfidence >= 90 ? .green : Color.accentColor
+
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top, spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color(white: 0.16), Color(white: 0.08)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .frame(width: 42, height: 42)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                                )
+                            BrandIconView(appKey: "github", size: 21)
+                                .foregroundStyle(.white)
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            if let repoUrl = bundle.repoUrl {
+                                Link(destination: repoUrl) {
+                                    HStack(spacing: 5) {
+                                        Text(bundle.repo)
+                                            .font(.title2.weight(.semibold))
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 13, weight: .semibold))
+                                    }
+                                    .foregroundStyle(Color.accentColor)
+                                }
+                                .help("Open https://github.com/\(bundle.repo) in browser")
+                            } else {
+                                Text(bundle.repo)
+                                    .font(.title2.weight(.semibold))
+                            }
+
+                            HStack(spacing: 8) {
+                                Text("We're \(bundle.topConfidence)% confident")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(confTint)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2.5)
+                                    .background(confTint.opacity(0.14), in: Capsule())
+
+                                Text(bundle.reason)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await model.linkGitHubRepoBundle(bundle) }
+                        } label: {
+                            Text(
+                                isLinkingBundle
+                                    ? "Linking…"
+                                    : (bundle.items.count > 1 ? "Link All \(bundle.items.count) Skills" : "Link Repo")
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isLinkingBundle || !model.canEditSkillVersions)
+
+                        if let repoUrl = bundle.repoUrl {
+                            Link(destination: repoUrl) {
+                                Label("Open on GitHub", systemImage: "arrow.up.right.square")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Button("Ignore Repo") {
+                            model.dismissGitHubRepoBundle(bundle)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isLinkingBundle)
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+
+            Section("Matched Local Skills (\(bundle.items.count))") {
+                ForEach(bundle.items) { item in
+                    let isLinkingItem = model.linkingGitHubSlug == item.skill.slug || isLinkingBundle
+                    let itemTint: Color = item.candidate.confidence >= 90 ? .green : Color.accentColor
+
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(item.candidate.exactMatch ? Color.green : Color.blue)
+                            .frame(width: 8, height: 8)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.skill.name)
+                                    .font(.body.weight(.semibold))
+                                Text("\(item.candidate.confidence)%")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(itemTint)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1)
+                                    .background(itemTint.opacity(0.14), in: Capsule())
+                            }
+
+                            if let fileUrl = item.fileUrl {
+                                Link(destination: fileUrl) {
+                                    HStack(spacing: 3) {
+                                        Text(item.candidate.skillPath)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(Color.accentColor)
+                                }
+                                .help("View \(item.candidate.skillPath) on GitHub")
+                            } else {
+                                Text(item.candidate.skillPath)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Text(item.candidate.exactMatch ? "Up to date" : "Newer on GitHub")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(item.candidate.exactMatch ? Color.secondary : Color.blue)
+
+                        if bundle.items.count > 1 {
+                            Button("Link") {
+                                Task {
+                                    await model.linkSkillToGitHub(item.skill, candidate: item.candidate, includeSiblings: false)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isLinkingItem || !model.canEditSkillVersions)
+                        }
+
+                        Button {
+                            model.selectedSkillId = item.skill.id
+                            model.isInspectorPresented = true
+                        } label: {
+                            Image(systemName: "arrow.right.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Inspect \(item.skill.name)")
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
 // MARK: - Column 3: Native Grouped Form Detail Pane for Selected Issue
 
 struct FlaggedIssueDetailPane: View {
@@ -85,12 +343,57 @@ struct FlaggedIssueDetailPane: View {
     let issue: SkillIssue
 
     var body: some View {
+        let matchingBundle = model.gitHubSuggestions[issue.slug.lowercased()].map { cand in
+            (repo: cand.repo, confidence: cand.confidence, repoUrl: cand.repoUrl)
+        }
+
         Form {
             Section {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(issue.name).font(.title2.weight(.semibold))
                     SkillCopyReviewCard(model: model, review: model.copyReview(for: issue))
                         .id(issue.id)
+
+                    if let match = matchingBundle {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color(white: 0.12))
+                                    .frame(width: 24, height: 24)
+                                BrandIconView(appKey: "github", size: 12.5)
+                                    .foregroundStyle(.white)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text("Matched GitHub repo:")
+                                        .font(.callout.weight(.medium))
+                                    if let url = match.repoUrl {
+                                        Link(destination: url) {
+                                            HStack(spacing: 3) {
+                                                Text(match.repo)
+                                                    .font(.callout.weight(.semibold))
+                                                Image(systemName: "arrow.up.right")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                            }
+                                        }
+                                    } else {
+                                        Text(match.repo).font(.callout.weight(.semibold))
+                                    }
+                                }
+                                Text("We're \(match.confidence)% confident")
+                                    .font(.caption)
+                                    .foregroundStyle(match.confidence >= 90 ? Color.green : Color.accentColor)
+                            }
+                            Spacer()
+                            Button("Review Repo") {
+                                model.openFlaggedGitHubBundle(forRepo: match.repo)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(11)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+                    }
 
                     if issue.type == .broken {
                         Button("Remove Broken Link", role: .destructive) {
