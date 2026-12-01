@@ -17,6 +17,8 @@ struct SkillDetailPane: View {
     @State private var showingPublishPopover: Bool = false
     @State private var publishFailed = false
     @State private var showingHistoryPopover: Bool = false
+    @State private var showingScopePopover: Bool = false
+    @State private var confirmingGlobalMove: Bool = false
     @State private var publishNote: String = ""
     @State private var upstreamHistoryError: (key: AppModel.UpstreamHistoryKey, message: String)?
     @State private var upstreamHistoryRetry = 0
@@ -87,11 +89,6 @@ struct SkillDetailPane: View {
                 Divider()
             }
 
-            if let repo = repoInfo {
-                workspaceIsolationBanner(repo)
-                Divider()
-            }
-
             GeometryReader { geometry in
                 if geometry.size.width >= 740 {
                     HStack(alignment: .top, spacing: 28) {
@@ -143,12 +140,7 @@ struct SkillDetailPane: View {
 
                 HStack(spacing: 6) {
                     if let repo = repoInfo {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text(repo.path)
-                            .fontWeight(.medium)
-                            .foregroundStyle(Color.orange)
+                        repoScopePill(repo)
                     } else if versionSummary.isForkedFromSkillsSh {
                         HStack(spacing: 4) {
                             Image(systemName: "tuningfork")
@@ -846,33 +838,198 @@ struct SkillDetailPane: View {
         }
     }
 
-    // MARK: - Workspace Isolation Banner
+    // MARK: - Project Scope Header Pill & Popover
 
-    private func workspaceIsolationBanner(_ repo: SkillRepoInfo) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "folder.fill")
-                .font(.system(size: 14))
-                .foregroundStyle(Color.orange)
+    private func repoScopePill(_ repo: SkillRepoInfo) -> some View {
+        let isOpen = showingScopePopover
+        let fillOpacity: Double = colorScheme == .dark ? (isOpen ? 0.14 : 0.07) : (isOpen ? 0.10 : 0.05)
+        let borderOpacity: Double = colorScheme == .dark ? (isOpen ? 0.24 : 0.12) : (isOpen ? 0.18 : 0.10)
+        let tintBase: Color = colorScheme == .dark ? .white : .black
 
-            Text("Scoped to \(repo.path) (\(repo.relativeSkillPath))")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(colorScheme == .dark ? Color.orange : Color(red: 0.60, green: 0.20, blue: 0.07))
+        return Button {
+            showingScopePopover.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "folder")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(repo.path)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isOpen ? 180 : 0))
+                    .animation(SkillemetryMotion.disclosure(expanding: isOpen, reduceMotion: reduceMotion), value: isOpen)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tintBase.opacity(fillOpacity), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(tintBase.opacity(borderOpacity), lineWidth: 1)
+            )
+        }
+        .buttonStyle(TactilePressButtonStyle())
+        .help("Inspect folder scope and path")
+        .popover(isPresented: $showingScopePopover, arrowEdge: .bottom) {
+            projectScopePopover(repo)
+        }
+        .onChange(of: showingScopePopover) { _, open in
+            if !open {
+                confirmingGlobalMove = false
+            }
+        }
+        .onChange(of: skill.id) { _, _ in
+            showingScopePopover = false
+            confirmingGlobalMove = false
+        }
+    }
+
+    private func projectScopePopover(_ repo: SkillRepoInfo) -> some View {
+        let loadedByText: String = {
+            let labels = repo.harnesses.map(\.label)
+            if labels.isEmpty {
+                return repo.scopeDir
+            }
+            return "\(labels.joined(separator: ", ")) (\(repo.scopeDir))"
+        }()
+        let badgeTint = colorScheme == .dark ? Color(red: 0.35, green: 0.78, blue: 0.98) : Color.accentColor
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("Project-Scoped Skill")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 8)
+
+                Text(isPromotedInSession ? "Shared globally" : "1 folder")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isPromotedInSession ? Color.green : badgeTint)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        (isPromotedInSession ? Color.green : badgeTint).opacity(0.13),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder((isPromotedInSession ? Color.green : badgeTint).opacity(0.24), lineWidth: 1)
+                    )
+            }
+
+            Text("Active only when working inside \(repo.name). Keeps repo-specific workflows isolated and version-controlled with the project.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 7) {
+                scopeDetailRow(label: "Folder", value: repo.path)
+                scopeDetailRow(label: "Path", value: repo.relativeSkillPath)
+                scopeDetailRow(label: "Loaded by", value: loadedByText)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(cardBorderColor, lineWidth: 1)
+            )
+
+            HStack(spacing: 8) {
+                Button("Reveal") {
+                    showingScopePopover = false
+                    model.store.revealInFinder(skill.realPath)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Copy Path") {
+                    model.copyToPasteboard(skill.realPath, label: "Path")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer(minLength: 8)
+
+                if isPromotedInSession {
+                    Label("Promoted", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.green)
+                } else if !confirmingGlobalMove {
+                    Button("Move to Global…") {
+                        withAnimation(SkillemetryMotion.disclosure(expanding: true, reduceMotion: reduceMotion)) {
+                            confirmingGlobalMove = true
+                        }
+                    }
+                    .buttonStyle(TactilePressButtonStyle())
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .disabled(!model.canMutateLibrary)
+                }
+            }
+
+            if confirmingGlobalMove && !isPromotedInSession {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Move to ~/.agents/skills/\(skill.slug) and link \(repo.relativeSkillPath) to it so every workspace can use this skill?")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        Spacer()
+                        Button("Cancel") {
+                            withAnimation(SkillemetryMotion.disclosure(expanding: false, reduceMotion: reduceMotion)) {
+                                confirmingGlobalMove = false
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Share Globally") {
+                            confirmingGlobalMove = false
+                            showingScopePopover = false
+                            model.promoteToGlobal(skill)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.accentColor)
+                        .controlSize(.small)
+                        .disabled(!model.canMutateLibrary)
+                    }
+                }
+                .padding(11)
+                .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(cardBorderColor, lineWidth: 1)
+                )
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -3)))
+            }
+        }
+        .padding(16)
+        .frame(width: 368)
+    }
+
+    private func scopeDetailRow(label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(.tertiary)
+                .frame(width: 64, alignment: .leading)
+
+            Text(value)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-
-            Spacer()
-
-            Button(isPromotedInSession ? "Promoted" : "Promote to Global") {
-                model.promoteToGlobal(skill)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(isPromotedInSession ? .green : .accentColor)
-            .controlSize(.regular)
-            .disabled(isPromotedInSession)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 11)
-        .background(Color.orange.opacity(colorScheme == .dark ? 0.12 : 0.10))
     }
 
     // MARK: - Left Column Sections
@@ -999,6 +1156,12 @@ struct SkillDetailPane: View {
                 }
             } else if let repo = repoInfo {
                 let activeKeys = Set(repo.harnesses.map(\.harnessKey))
+                Text("Controlled by \(repo.scopeDir)/ inside \(repo.path).")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, -4)
+
                 VStack(spacing: 0) {
                     ForEach(Array(model.primaryHarnesses.enumerated()), id: \.element.id) { index, app in
                         let isActive = activeKeys.contains(app.key)
