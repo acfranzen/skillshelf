@@ -56,6 +56,14 @@ public struct ShelfStore: Sendable {
         (shelfHome as NSString).appendingPathComponent("versions.json")
     }
 
+    public var vaultStatePath: String {
+        (shelfHome as NSString).appendingPathComponent("vault.json")
+    }
+
+    public var vaultCredentialsPath: String {
+        (skillemetryBase as NSString).appendingPathComponent("vault-credentials.json")
+    }
+
     public func versionsDir(for slug: String) -> String {
         ((shelfHome as NSString).appendingPathComponent("versions") as NSString).appendingPathComponent(slug)
     }
@@ -260,7 +268,9 @@ public struct ShelfStore: Sendable {
         let fm = FileManager.default
         let now = PathUtils.isoTimestamp()
 
-        if HarnessCatalog.cloudExportHarnessKeys.contains(app) {
+        let isCloudExport = HarnessCatalog.cloudExportHarnessKeys.contains(app)
+            || (state.customHarnesses ?? []).contains(where: { $0.key == app && $0.deliveryKind == .cloudExport })
+        if isCloudExport {
             let targetExportDir = "\(exportsRoot)/targets/\(app)"
             let destSkillDir = "\(targetExportDir)/\(targetSkill.slug)"
             var cloudMap = state.cloudTargetSkills ?? [:]
@@ -374,6 +384,14 @@ public struct ShelfStore: Sendable {
                             )
                         )
                     } else {
+                        if targetSkill.store.category == .project
+                            || VaultClient.isProtectedNonOverwritePath(fullAppPath, home: userHome)
+                        {
+                            return ToggleSkillResult(
+                                success: false,
+                                error: "Cannot move a project repo or built-in skill folder into quarantine."
+                            )
+                        }
                         let qDir = quarantineDir(for: app)
                         try fm.createDirectory(atPath: qDir, withIntermediateDirectories: true)
                         let qPath = (qDir as NSString).appendingPathComponent(targetSkill.slug)
@@ -600,17 +618,77 @@ public struct ShelfStore: Sendable {
         try fm.createDirectory(atPath: destDir, withIntermediateDirectories: true)
         let entries = try fm.contentsOfDirectory(atPath: sourceDir)
         for name in entries {
-            if name == ".DS_Store" || HarnessCatalog.isIgnoredDir(name) { continue }
+            if HarnessCatalog.isAlwaysIgnoredEntry(name) { continue }
             let srcItem = (sourceDir as NSString).appendingPathComponent(name)
             let dstItem = (destDir as NSString).appendingPathComponent(name)
             let resolvedSrc = resolveRealPath(srcItem)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: resolvedSrc, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
+                if HarnessCatalog.isIgnoredDir(name) { continue }
                 try copyDirectoryDereferencingSymlinks(from: resolvedSrc, to: dstItem, visited: nextVisited, depth: depth + 1)
             } else {
                 try fm.copyItem(atPath: resolvedSrc, toPath: dstItem)
             }
         }
+    }
+
+    /// Replaces the contents of `destinationDir` with items from `tempStage` in place
+    /// (so existing symlinks pointing to `destinationDir` remain valid), preserving any `.git`
+    /// directory/file, removing any broken symlink at `destinationDir`, and rolling back
+    /// atomically if copying any staged item fails.
+    public static func replaceDirectoryContentsAtomically(
+        at destinationDir: String,
+        withStagedDirectory tempStage: String
+    ) throws {
+        let fm = FileManager.default
+        if isSymbolicLink(atPath: destinationDir) && !fm.fileExists(atPath: destinationDir) {
+            try fm.removeItem(atPath: destinationDir)
+        }
+        try fm.createDirectory(atPath: destinationDir, withIntermediateDirectories: true)
+
+        let realDest = resolveRealPath(destinationDir)
+        let rollbackParent = (realDest as NSString).deletingLastPathComponent
+        let rollbackDir = (rollbackParent as NSString)
+            .appendingPathComponent(".skillshelf-rollback-\(UUID().uuidString)")
+        try fm.createDirectory(atPath: rollbackDir, withIntermediateDirectories: true)
+
+        var movedToRollback: [String] = []
+        var placedNewItems: [String] = []
+
+        do {
+            let existingItems = try fm.contentsOfDirectory(atPath: destinationDir)
+            for item in existingItems where item != ".git" {
+                let src = (destinationDir as NSString).appendingPathComponent(item)
+                let dst = (rollbackDir as NSString).appendingPathComponent(item)
+                try fm.moveItem(atPath: src, toPath: dst)
+                movedToRollback.append(item)
+            }
+
+            let stagedItems = try fm.contentsOfDirectory(atPath: tempStage)
+            for item in stagedItems where item != ".git" {
+                let src = (tempStage as NSString).appendingPathComponent(item)
+                let dst = (destinationDir as NSString).appendingPathComponent(item)
+                try fm.copyItem(atPath: src, toPath: dst)
+                placedNewItems.append(item)
+            }
+        } catch {
+            // Roll back any partially placed items and restore original directory contents
+            for item in placedNewItems {
+                try? fm.removeItem(atPath: (destinationDir as NSString).appendingPathComponent(item))
+            }
+            for item in movedToRollback {
+                let backupSrc = (rollbackDir as NSString).appendingPathComponent(item)
+                let origDst = (destinationDir as NSString).appendingPathComponent(item)
+                if fm.fileExists(atPath: origDst) || isSymbolicLink(atPath: origDst) {
+                    try? fm.removeItem(atPath: origDst)
+                }
+                try? fm.moveItem(atPath: backupSrc, toPath: origDst)
+            }
+            try? fm.removeItem(atPath: rollbackDir)
+            throw error
+        }
+
+        try? fm.removeItem(atPath: rollbackDir)
     }
 }

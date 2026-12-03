@@ -40,6 +40,17 @@
     <true/>
     <key>NSSupportsAutomaticTermination</key>
     <false/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.skillemetry.skillshelf.auth</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>skillshelf</string>
+            </array>
+        </dict>
+    </array>
     <key>UTExportedTypeDeclarations</key>
     <array>
         <dict>

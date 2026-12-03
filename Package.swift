@@ -38,7 +38,8 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("z"),
                 .linkedFramework("CoreServices"),
-                .linkedFramework("AppKit")
+                .linkedFramework("AppKit"),
+                .linkedFramework("Security")
             ]
         ),
         .executableTarget(

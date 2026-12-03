@@ -28,6 +28,26 @@ struct LibrarySidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .sheet(
+            isPresented: Binding(
+                get: { model.vault.showingAddPackSheet },
+                set: { model.vault.showingAddPackSheet = $0 }
+            )
+        ) {
+            AddVaultPackSheet(vault: model.vault) {
+                model.vault.showingAddPackSheet = false
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { model.vault.showingSetupSheet },
+                set: { model.vault.showingSetupSheet = $0 }
+            )
+        ) {
+            VaultGuidedSetupSheet(model: model) {
+                model.vault.showingSetupSheet = false
+            }
+        }
     }
 
     private func header(for section: SidebarSection, isExpanded: Bool) -> some View {
@@ -114,7 +134,25 @@ struct LibrarySidebarView: View {
                 .help("Library Options")
             }
         case .skillSets:
-            headerButton("New Skill Set…", symbol: "plus", action: model.presentNewSkillSet)
+            Menu {
+                Button("New Skill Set…", systemImage: "shippingbox") {
+                    model.presentNewSkillSet()
+                }
+                Button("Add Shared Skill Set…", systemImage: "icloud.and.arrow.down") {
+                    if model.vault.isSignedIn {
+                        model.vault.showingAddPackSheet = true
+                    } else {
+                        model.vault.showingSetupSheet = true
+                    }
+                }
+            } label: {
+                Label("Add Skill Set", systemImage: "plus")
+                    .labelStyle(.iconOnly)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("New or Shared Skill Set")
         case .harnesses:
             Menu {
                 Button("Add Harness…", systemImage: "cpu") { model.showingAddHarnessSheet = true }
@@ -134,6 +172,8 @@ struct LibrarySidebarView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Add or Show Harnesses")
+        case .sources:
+            EmptyView()
         case .locations:
             headerButton("Watch Folders…", symbol: "plus") { model.showingWatchFoldersSheet = true }
         }
@@ -196,12 +236,64 @@ struct LibrarySidebarView: View {
             .tag(SidebarSelection.discover)
         case .skillSets:
             let sets = model.state.skillSets ?? []
-            if sets.isEmpty { emptyRow("No skill sets yet") }
+            let cloudPacks = model.vault.subscribedPacks
+            if sets.isEmpty && cloudPacks.isEmpty { emptyRow("No skill sets yet") }
             ForEach(sets) { set in
                 Label(set.name, systemImage: "shippingbox")
                     .badge(set.skillSlugs.count)
                     .tag(SidebarSelection.set(set.id))
-                    .contextMenu { skillSetMenu(set) }
+                    .contextMenu {
+                        skillSetMenu(set)
+                        Divider()
+                        Button("Share via SkillVault") {
+                            Task {
+                                _ = await model.vault.syncAndShareLocalSkillSet(
+                                    set,
+                                    allSkills: model.scanResult.skills
+                                )
+                            }
+                        }
+                        .disabled(model.vault.isBusy)
+                    }
+            }
+            ForEach(cloudPacks) { pack in
+                HStack(spacing: 6) {
+                    Label("\(pack.vaultId) · \(pack.pinnedRelease)", systemImage: "icloud.fill")
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if pack.hasUpdate {
+                        Button("Update") {
+                            Task { await model.vault.updateSubscribedPack(pack.vaultId) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.blue)
+                        .controlSize(.mini)
+                        .disabled(model.vault.isBusy)
+                    }
+                }
+                .tag(SidebarSelection.vaultPack(pack.vaultId))
+                .contextMenu {
+                    Button("Copy Share Link") {
+                        Task { _ = await model.vault.sharePackToClipboard(pack.vaultId) }
+                    }
+                    .disabled(model.vault.isBusy)
+                    Button("Sync Now") {
+                        Task { _ = await model.vault.syncAllPinnedSkills() }
+                    }
+                    .disabled(model.vault.isBusy)
+                    Button("Check for Updates") {
+                        Task { await model.vault.updateSubscribedPack(pack.vaultId) }
+                    }
+                    .disabled(model.vault.isBusy)
+                    Divider()
+                    Button("Remove from Library", role: .destructive) {
+                        if model.sidebarSelection == .vaultPack(pack.vaultId) {
+                            model.sidebarSelection = .all
+                        }
+                        Task { await model.vault.unsubscribePack(pack.vaultId) }
+                    }
+                    .disabled(model.vault.isBusy)
+                }
             }
         case .harnesses:
             let harnesses = model.sidebarHarnesses
@@ -210,15 +302,67 @@ struct LibrarySidebarView: View {
                 harnessRow(harness)
                     .contextMenu { harnessMenu(harness) }
             }
+        case .sources:
+            let tierCounts = model.originTierCounts
+            let hasVaultSource = model.vault.isSignedIn || tierCounts.vault > 0
+            if !hasVaultSource && tierCounts.unsavedLocal == 0 && tierCounts.tracked == 0 && tierCounts.builtIn == 0 {
+                emptyRow("No sources yet")
+            }
+            if hasVaultSource {
+                let isVaultSelected = model.sidebarSelection == .vaultCloud
+                Label {
+                    Text(model.vault.localState.githubRepo ?? "SkillVault")
+                } icon: {
+                    FlightNodeGlyph(size: 13, color: isVaultSelected ? .white : Color.accentColor)
+                }
+                .badge(max(model.vault.allProfileSkills.count, tierCounts.vault))
+                .tag(SidebarSelection.vaultCloud)
+            }
+            if tierCounts.unsavedLocal > 0 {
+                Label {
+                    Text("Custom")
+                } icon: {
+                    Image(systemName: "pencil.line")
+                        .foregroundStyle(.secondary)
+                }
+                .badge(tierCounts.unsavedLocal)
+                .tag(SidebarSelection.unsavedLocal)
+            }
+            if tierCounts.tracked > 0 {
+                Label {
+                    Text("Community")
+                } icon: {
+                    Image(systemName: "globe")
+                        .foregroundStyle(.secondary)
+                }
+                .badge(tierCounts.tracked)
+                .tag(SidebarSelection.community)
+            }
+            if tierCounts.builtIn > 0 {
+                Label {
+                    Text("Built-in & Plugins")
+                } icon: {
+                    Image(systemName: "puzzlepiece.extension")
+                        .foregroundStyle(.secondary)
+                }
+                .badge(tierCounts.builtIn)
+                .tag(SidebarSelection.builtInAndPlugins)
+            }
         case .locations:
-            if model.hierarchicalStores.isEmpty { emptyRow("No locations yet") }
+            if model.hierarchicalStores.isEmpty {
+                emptyRow("No folders yet")
+            }
             ForEach(model.hierarchicalStores) { store in
-                Label(store.label, systemImage: store.key == "shared" ? "tray.full" : "folder")
-                    .badge(store.count)
-                    .tag(SidebarSelection.store(store.key))
-                    .contextMenu {
-                        Button("Reveal in Finder") { model.store.revealInFinder(store.path) }
-                    }
+                Label {
+                    Text(store.key == "shared" ? "Shared (~/.agents)" : store.label)
+                } icon: {
+                    Image(systemName: store.key == "shared" ? "tray.full" : "folder")
+                }
+                .badge(store.count)
+                .tag(SidebarSelection.store(store.key))
+                .contextMenu {
+                    Button("Reveal in Finder") { model.store.revealInFinder(store.path) }
+                }
             }
         }
     }
@@ -236,7 +380,7 @@ struct LibrarySidebarView: View {
         if subStores.count > 1 {
             DisclosureGroup {
                 ForEach(subStores) { sub in
-                    Label(sub.label, systemImage: sub.key == "shared" ? "tray.full" : "folder")
+                    Label(sub.key == "shared" ? "Shared (~/.agents)" : sub.label, systemImage: sub.key == "shared" ? "tray.full" : "folder")
                         .badge(sub.active)
                         .tag(SidebarSelection.app(harness.key, subStoreKey: sub.key))
                 }

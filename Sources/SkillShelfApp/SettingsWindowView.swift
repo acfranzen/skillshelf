@@ -13,12 +13,27 @@ struct SettingsWindowView: View {
     enum SettingsTab: String, CaseIterable, Identifiable {
         case general = "General"
         case sync = "Sync"
+        case vault = "SkillVault"
         case alerts = "Alerts"
 
         var id: String { rawValue }
     }
 
-    @State private var selectedTab: SettingsTab = .general
+    @State private var selectedTab: SettingsTab
+
+    init(
+        model: AppModel,
+        updates: AppUpdates? = nil,
+        initialTab: SettingsTab = .general,
+        onOpenLibrary: @escaping () -> Void,
+        onOpenFlaggedTriage: @escaping () -> Void
+    ) {
+        self.model = model
+        self.updates = updates
+        self._selectedTab = State(initialValue: initialTab)
+        self.onOpenLibrary = onOpenLibrary
+        self.onOpenFlaggedTriage = onOpenFlaggedTriage
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,6 +57,8 @@ struct SettingsWindowView: View {
                         generalSection
                     case .sync:
                         syncSection
+                    case .vault:
+                        VaultSettingsTabView(vault: model.vault)
                     case .alerts:
                         alertsSection
                     }

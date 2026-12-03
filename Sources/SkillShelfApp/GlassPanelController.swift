@@ -584,7 +584,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
                 },
                 onInspectInLibrary: { [weak self] skill in
                     self?.closeLauncherPanel()
-                    if self?.model.sidebarSelection == .attention {
+                    if self?.model.sidebarSelection == .attention || self?.model.sidebarSelection == .discover {
                         self?.model.sidebarSelection = .all
                     }
                     self?.model.selectedSkillId = skill.id
@@ -598,6 +598,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
 
         model.launcherQuery = ""
         model.launcherSelectedIndex = 0
+        model.launcherFocusToken += 1
         guard let panel = launcherPanel else { return }
         launcherAnimationGeneration += 1
         panel.ignoresMouseEvents = false
@@ -763,7 +764,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             let window = NSWindow(contentViewController: hostingController)
             window.styleMask = [.titled, .closable]
             window.title = "SkillShelf Settings"
-            window.setContentSize(NSSize(width: 460, height: 344))
+            window.setContentSize(NSSize(width: 460, height: 396))
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.center()

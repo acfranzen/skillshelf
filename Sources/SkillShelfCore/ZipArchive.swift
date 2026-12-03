@@ -1,7 +1,195 @@
 import Foundation
 import zlib
 
+public enum ZipValidationError: Error, LocalizedError, Sendable {
+    case invalidArchive(String)
+    case unsafePath(String)
+    case unsupportedFileType(String)
+    case tooManyFiles(Int, max: Int)
+    case exceedsMaxSize(UInt64, max: UInt64)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidArchive(let detail):
+            return "Invalid ZIP archive: \(detail)"
+        case .unsafePath(let path):
+            return "ZIP archive contains unsafe entry path: '\(path)'"
+        case .unsupportedFileType(let path):
+            return "ZIP archive contains disallowed symlink or special file: '\(path)'"
+        case .tooManyFiles(let count, let max):
+            return "ZIP archive contains too many entries (\(count) > \(max))."
+        case .exceedsMaxSize(let bytes, let max):
+            return "ZIP archive uncompressed size exceeds limit (\(bytes) > \(max) bytes)."
+        }
+    }
+}
+
 public enum ZipArchiveWriter {
+    /// Parses EOCD + Central Directory (and validates corresponding local headers) to block Zip Slip,
+    /// symlink/device/FIFO extraction, and zip bombs before handing archive bytes to external extractors.
+    public static func validateZipEntries(
+        _ data: Data,
+        maxFiles: Int = 500,
+        maxTotalUncompressedBytes: UInt64 = 50_000_000
+    ) throws {
+        let count = data.count
+        guard count >= 22 else {
+            throw ZipValidationError.invalidArchive("Archive is smaller than minimum ZIP EOCD size.")
+        }
+
+        // Locate EOCD record from the end of the archive (max ZIP comment length is 65535 bytes)
+        let minSearch = max(0, count - 22 - 65535)
+        var eocdOffset: Int?
+        var pos = count - 22
+        while pos >= minSearch {
+            if data.readUInt32LE(at: pos) == 0x06054b50 {
+                let commentLen = Int(data.readUInt16LE(at: pos + 20))
+                if pos + 22 + commentLen == count {
+                    eocdOffset = pos
+                    break
+                }
+            }
+            pos -= 1
+        }
+
+        guard let eocdPos = eocdOffset else {
+            throw ZipValidationError.invalidArchive("Missing End of Central Directory record.")
+        }
+
+        let diskNumber = data.readUInt16LE(at: eocdPos + 4)
+        let cdDisk = data.readUInt16LE(at: eocdPos + 6)
+        let entriesOnDisk = data.readUInt16LE(at: eocdPos + 8)
+        let totalEntries = data.readUInt16LE(at: eocdPos + 10)
+        let cdSize = data.readUInt32LE(at: eocdPos + 12)
+        let cdOffset = data.readUInt32LE(at: eocdPos + 16)
+
+        guard diskNumber == 0, cdDisk == 0, entriesOnDisk == totalEntries else {
+            throw ZipValidationError.invalidArchive("Multi-disk ZIP archives are not supported.")
+        }
+        guard totalEntries != 0xFFFF, cdSize != 0xFFFFFFFF, cdOffset != 0xFFFFFFFF else {
+            throw ZipValidationError.invalidArchive("ZIP64 archives are not supported.")
+        }
+
+        let expectedCount = Int(totalEntries)
+        if expectedCount > maxFiles {
+            throw ZipValidationError.tooManyFiles(expectedCount, max: maxFiles)
+        }
+
+        let cdStart = Int(cdOffset)
+        let cdEnd = cdStart + Int(cdSize)
+        guard cdStart >= 0, cdEnd >= cdStart, cdEnd <= eocdPos else {
+            throw ZipValidationError.invalidArchive("Central Directory bounds exceed archive size.")
+        }
+
+        func validateEntryPath(_ rawNameData: Data) throws -> String {
+            if rawNameData.contains(0) {
+                throw ZipValidationError.unsafePath("<NUL>")
+            }
+            guard let name = String(data: rawNameData, encoding: .utf8), !name.isEmpty else {
+                throw ZipValidationError.unsafePath("<invalid-utf8>")
+            }
+            if name.hasPrefix("/") || name.hasPrefix("\\") {
+                throw ZipValidationError.unsafePath(name)
+            }
+            let segments = name.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            if segments.contains(where: { $0 == ".." }) {
+                throw ZipValidationError.unsafePath(name)
+            }
+            return name
+        }
+
+        var cursor = cdStart
+        var parsedEntries = 0
+        var totalUncompressed: UInt64 = 0
+
+        while parsedEntries < expectedCount {
+            guard cursor + 46 <= cdEnd else {
+                throw ZipValidationError.invalidArchive("Truncated Central Directory entry.")
+            }
+            guard data.readUInt32LE(at: cursor) == 0x02014b50 else {
+                throw ZipValidationError.invalidArchive("Invalid Central Directory entry signature.")
+            }
+
+            let uncompressedSize = data.readUInt32LE(at: cursor + 24)
+            let nameLen = Int(data.readUInt16LE(at: cursor + 28))
+            let extraLen = Int(data.readUInt16LE(at: cursor + 30))
+            let commentLen = Int(data.readUInt16LE(at: cursor + 32))
+            let externalAttrs = data.readUInt32LE(at: cursor + 38)
+            let localHeaderOffset = Int(data.readUInt32LE(at: cursor + 42))
+
+            guard uncompressedSize != 0xFFFFFFFF else {
+                throw ZipValidationError.exceedsMaxSize(UInt64(UInt32.max), max: maxTotalUncompressedBytes)
+            }
+
+            let nameStart = cursor + 46
+            let nameEnd = nameStart + nameLen
+            let entryEnd = nameEnd + extraLen + commentLen
+            guard entryEnd <= cdEnd else {
+                throw ZipValidationError.invalidArchive("Central Directory entry overflows directory bounds.")
+            }
+
+            let nameData = data.subdata(in: nameStart..<nameEnd)
+            let entryName = try validateEntryPath(nameData)
+
+            // Reject Unix symlinks (S_IFLNK = 0o120000), FIFOs (0o010000), devices (0o020000 / 0o060000), sockets (0o140000)
+            let unixFileType = (externalAttrs >> 16) & 0o170000
+            if unixFileType != 0 && unixFileType != 0o100000 && unixFileType != 0o040000 {
+                throw ZipValidationError.unsupportedFileType(entryName)
+            }
+
+            // Cross-check Local File Header to prevent parser-differential Zip Slip
+            guard localHeaderOffset >= 0, localHeaderOffset + 30 <= cdStart else {
+                throw ZipValidationError.invalidArchive("Local header offset out of bounds for '\(entryName)'.")
+            }
+            guard data.readUInt32LE(at: localHeaderOffset) == 0x04034b50 else {
+                throw ZipValidationError.invalidArchive("Invalid Local File Header signature for '\(entryName)'.")
+            }
+            let localNameLen = Int(data.readUInt16LE(at: localHeaderOffset + 26))
+            let localNameStart = localHeaderOffset + 30
+            let localNameEnd = localNameStart + localNameLen
+            guard localNameEnd <= cdStart else {
+                throw ZipValidationError.invalidArchive("Local File Header filename overflows bounds for '\(entryName)'.")
+            }
+            let localNameData = data.subdata(in: localNameStart..<localNameEnd)
+            let localName = try validateEntryPath(localNameData)
+            if localName != entryName {
+                throw ZipValidationError.unsafePath(localName)
+            }
+
+            parsedEntries += 1
+            if parsedEntries > maxFiles {
+                throw ZipValidationError.tooManyFiles(parsedEntries, max: maxFiles)
+            }
+
+            let (nextTotal, overflow) = totalUncompressed.addingReportingOverflow(UInt64(uncompressedSize))
+            if overflow || nextTotal > maxTotalUncompressedBytes {
+                throw ZipValidationError.exceedsMaxSize(overflow ? UInt64.max : nextTotal, max: maxTotalUncompressedBytes)
+            }
+            totalUncompressed = nextTotal
+
+            cursor = entryEnd
+        }
+    }
+
+    /// Recursively checks whether a directory tree contains any symbolic link (without following symlinks).
+    public static func containsSymlink(in rootDir: String) -> Bool {
+        let fm = FileManager.default
+        var stack: [String] = [rootDir]
+        while let current = stack.popLast() {
+            guard let items = try? fm.contentsOfDirectory(atPath: current) else { continue }
+            for item in items {
+                let full = (current as NSString).appendingPathComponent(item)
+                if ShelfStore.isSymbolicLink(atPath: full) {
+                    return true
+                }
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
+                    stack.append(full)
+                }
+            }
+        }
+        return false
+    }
     private struct SourceEntry {
         var relPath: String
         var data: Data
@@ -283,13 +471,14 @@ public enum ZipArchiveWriter {
             guard depth <= 8 else { return }
             guard let names = try? fm.contentsOfDirectory(atPath: current).sorted() else { return }
             for name in names {
-                if name == ".DS_Store" || HarnessCatalog.isIgnoredDir(name) { continue }
+                if HarnessCatalog.isAlwaysIgnoredEntry(name) { continue }
                 let full = (current as NSString).appendingPathComponent(name)
                 let rel = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
                 let resolved = ShelfStore.resolveRealPath(full)
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: resolved, isDirectory: &isDir) else { continue }
                 if isDir.boolValue {
+                    if HarnessCatalog.isIgnoredDir(name) { continue }
                     guard !visitedDirs.contains(resolved) else { continue }
                     visitedDirs.insert(resolved)
                     walk(resolved, relPrefix: rel, depth: depth + 1)
@@ -372,5 +561,19 @@ private extension Data {
     mutating func appendUInt32LE(_ value: UInt32) {
         var le = value.littleEndian
         Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+    }
+
+    func readUInt16LE(at offset: Int) -> UInt16 {
+        let b0 = UInt16(self[startIndex + offset])
+        let b1 = UInt16(self[startIndex + offset + 1])
+        return b0 | (b1 << 8)
+    }
+
+    func readUInt32LE(at offset: Int) -> UInt32 {
+        let b0 = UInt32(self[startIndex + offset])
+        let b1 = UInt32(self[startIndex + offset + 1])
+        let b2 = UInt32(self[startIndex + offset + 2])
+        let b3 = UInt32(self[startIndex + offset + 3])
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
     }
 }

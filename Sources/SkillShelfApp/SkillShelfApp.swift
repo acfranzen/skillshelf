@@ -25,8 +25,11 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
         let snapshotDirArg = args.first(where: { $0.hasPrefix("--snapshot-dir=") }).map {
             String($0.dropFirst("--snapshot-dir=".count))
         }
+        let vaultSnapshotDirArg = args.first(where: { $0.hasPrefix("--vault-snapshot-dir=") }).map {
+            String($0.dropFirst("--vault-snapshot-dir=".count))
+        }
 
-        NSApp.setActivationPolicy((openWindowOnLaunch || snapshotDirArg != nil) ? .regular : .accessory)
+        NSApp.setActivationPolicy((openWindowOnLaunch || snapshotDirArg != nil || vaultSnapshotDirArg != nil) ? .regular : .accessory)
 
         let appModel = AppModel()
         let coordinator = DesktopShellCoordinator(model: appModel)
@@ -35,6 +38,15 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
 
         setupMainMenu()
         coordinator.setup()
+
+        if let vaultSnapshotDir = vaultSnapshotDirArg {
+            Task { @MainActor in
+                await UISnapshotRenderer.renderVaultShowcase(outputDir: vaultSnapshotDir)
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
         let startup = appModel.start(launchArguments: args)
 
         if let snapshotDir = snapshotDirArg {
@@ -62,6 +74,19 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
             shell.showLibraryWindow()
         }
         return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            if url.scheme?.lowercased() == "skillshelf" {
+                Task { @MainActor in
+                    let handled = await model.vault.handleDeepLink(url)
+                    if handled || model.vault.showingSetupSheet || model.vault.showingAddPackSheet {
+                        shell.showLibraryWindow()
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Standard macOS Menu Bar
@@ -187,8 +212,7 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func newSkillSetAction() {
-        model.editingSkillSet = nil
-        model.showingSkillSetSheet = true
+        model.presentNewSkillSet()
         shell.showLibraryWindow()
     }
 

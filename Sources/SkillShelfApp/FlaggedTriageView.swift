@@ -319,6 +319,7 @@ struct FlaggedGitHubBundleDetailPane: View {
                         }
 
                         Button {
+                            model.sidebarSelection = .all
                             model.selectedSkillId = item.skill.id
                             model.isInspectorPresented = true
                         } label: {
@@ -412,11 +413,18 @@ struct FlaggedIssueDetailPane: View {
                 Section("Locations (\(issue.locations.count))") {
                     ForEach(issue.locations) { loc in
                         HStack(spacing: 10) {
-                            BrandIconView(appKey: loc.app, size: 14)
-                                .frame(width: 18)
+                            if loc.app == "shared" {
+                                Image(systemName: "tray.full")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18)
+                            } else {
+                                BrandIconView(appKey: loc.app, size: 14)
+                                    .frame(width: 18)
+                            }
 
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(loc.appLabel)
+                                Text(loc.app == "shared" ? "Shared (~/.agents)" : loc.appLabel)
                                     .font(.body.weight(.medium))
                                 Text(loc.path)
                                     .font(.system(.caption, design: .monospaced))
@@ -545,8 +553,12 @@ struct SkillDiffInspectorSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    BrandIconView(appKey: context.appKeyA, size: 12)
-                    Text("\(context.appLabelA) — \(context.pathA)")
+                    if context.appKeyA == "shared" {
+                        Image(systemName: "tray.full").font(.system(size: 11)).foregroundStyle(.secondary)
+                    } else {
+                        BrandIconView(appKey: context.appKeyA, size: 12)
+                    }
+                    Text("\(context.appKeyA == "shared" ? "Shared (~/.agents)" : context.appLabelA) — \(context.pathA)")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -559,8 +571,12 @@ struct SkillDiffInspectorSheet: View {
                     .frame(width: 1)
 
                 HStack(spacing: 6) {
-                    BrandIconView(appKey: context.appKeyB, size: 12)
-                    Text("\(context.appLabelB) — \(context.pathB)")
+                    if context.appKeyB == "shared" {
+                        Image(systemName: "tray.full").font(.system(size: 11)).foregroundStyle(.secondary)
+                    } else {
+                        BrandIconView(appKey: context.appKeyB, size: 12)
+                    }
+                    Text("\(context.appKeyB == "shared" ? "Shared (~/.agents)" : context.appLabelB) — \(context.pathB)")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)

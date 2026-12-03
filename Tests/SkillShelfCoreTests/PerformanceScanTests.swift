@@ -48,9 +48,11 @@ struct PerformanceScanTests {
         let claude = try #require(skill.apps.first { $0.app == "claude" })
         #expect(claude.path == "~/.claude/skills/write-alias")
         #expect(claude.targetPath == "~/.agents/skills/writer")
-        #expect(claude.kind == .copy)
+        #expect(claude.kind == .link)
         #expect(claude.drifted == true)
-        #expect(skill.apps.contains { $0.app == "codex" && $0.drifted == true })
+        #expect(skill.apps.contains { $0.app == "codex" && $0.kind == .link && $0.drifted == true })
+        let independentSkill = try #require(scan.skills.first { $0.realPath == independent })
+        #expect(independentSkill.apps.contains { $0.app == "grok" && $0.kind == .copy && $0.drifted == true })
 
         let broken = try #require(scan.skills.first { $0.slug == "missing" })
         #expect(broken.invalid == true)

@@ -13,21 +13,21 @@ struct AppModelSidebarTests {
         let store = ShelfStore(userHome: FileManager.default.temporaryDirectory.appendingPathComponent(suite).path)
         let model = AppModel(store: store, sidebarDefaults: defaults)
 
-        #expect(model.sidebarSectionOrder == [.library, .skillSets, .harnesses, .locations])
+        #expect(model.sidebarSectionOrder == [.library, .sources, .skillSets, .harnesses, .locations])
         #expect(model.sidebarSectionOrder.allSatisfy { model.isSidebarSectionExpanded($0) })
         model.moveSidebarSection(.harnesses, to: 1)
-        model.moveSidebarSection(.library, to: 3)
+        model.moveSidebarSection(.library, to: 4)
         model.setSidebarSection(.library, expanded: false)
         model.setSidebarSection(.harnesses, expanded: false)
         model.setSidebarSection(.library, expanded: true)
 
         let reopened = AppModel(store: store, sidebarDefaults: defaults)
-        #expect(reopened.sidebarSectionOrder == [.harnesses, .skillSets, .locations, .library])
+        #expect(reopened.sidebarSectionOrder == [.harnesses, .sources, .skillSets, .locations, .library])
         #expect(!reopened.isSidebarSectionExpanded(.harnesses))
         #expect(reopened.isSidebarSectionExpanded(.library))
     }
 
-    @Test("Saved order keeps known sections and fills in missing ones")
+    @Test("Saved order keeps known sections and inserts missing Sources right after Library")
     func incompleteSectionOrder() throws {
         let suite = "SkillShelfSidebarTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -36,7 +36,7 @@ struct AppModelSidebarTests {
         defaults.set(["harnesses", "repositories", "harnesses", "library"], forKey: "skillshelf.sidebar.sectionOrder")
 
         let model = AppModel(store: store, sidebarDefaults: defaults)
-        #expect(model.sidebarSectionOrder == [.harnesses, .library, .skillSets, .locations])
+        #expect(model.sidebarSectionOrder == [.harnesses, .library, .sources, .skillSets, .locations])
     }
 
     @Test("Hiding a selected harness preserves the catalog and persists while detection changes")

@@ -75,7 +75,7 @@ struct QuickLauncherView: View {
                                                     .foregroundStyle(isSelected ? Color.white : Color.primary)
                                                     .lineLimit(1)
                                                 HStack(spacing: 4) {
-                                                    Text(skill.store.label)
+                                                    Text(model.displayOriginLabel(for: skill))
                                                         .font(.caption2)
                                                         .foregroundStyle(isSelected ? Color.white.opacity(0.82) : Color.secondary)
                                                         .lineLimit(1)
@@ -87,7 +87,8 @@ struct QuickLauncherView: View {
                                                 }
                                             }
                                             Spacer()
-                                            Text("\(skill.activeHarnessCount)")
+                                            let liveCount = model.skillAppEntries(for: skill).count { $0.enabled && $0.kind != .broken }
+                                            Text("\(liveCount)")
                                                 .font(.caption2.monospacedDigit().weight(.medium))
                                                 .foregroundStyle(isSelected ? Color.white : Color.secondary)
                                                 .padding(.horizontal, 6)
@@ -136,6 +137,11 @@ struct QuickLauncherView: View {
                 shortcutHint("↩", "Open")
                 if let entry = activeEntry {
                     let skill = entry.skill
+                    let isProjectScoped = ShelfHierarchyAnalyzer.skillRepoInfo(
+                        for: skill,
+                        apps: model.scanResult.apps,
+                        home: model.store.userHome
+                    ) != nil
                     Button {
                         model.requestToggleSkillMaster(skill, requireConfirmationOnDisable: false)
                     } label: {
@@ -147,7 +153,7 @@ struct QuickLauncherView: View {
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut("t", modifiers: [.command])
-                    .disabled(!model.canMutateLibrary)
+                    .disabled(!model.canMutateLibrary || isProjectScoped)
 
                     Button {
                         model.copyToPasteboard(skill.prompt, label: "Prompt")
@@ -176,6 +182,9 @@ struct QuickLauncherView: View {
         .onAppear {
             isSearchFocused = true
         }
+        .onChange(of: model.launcherFocusToken) { _, _ in
+            isSearchFocused = true
+        }
         .onKeyPress(.downArrow) {
             if !results.isEmpty {
                 model.launcherSelectedIndex = (model.launcherSelectedIndex + 1) % results.count
@@ -199,9 +208,11 @@ struct QuickLauncherView: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
-                        let versionSummary = model.cachedVersionSummary(for: skill)
+                        let originTier = model.originTier(for: skill)
                         ZStack {
-                            if let iconKey = versionSummary?.provenance.iconAppKey {
+                            if case .skillVault = originTier {
+                                FlightNodeAppIconView(size: 34)
+                            } else if case .trackedExternal(let iconKey, _, _, _, _, _) = originTier {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                                     .fill(
                                         LinearGradient(
@@ -211,22 +222,19 @@ struct QuickLauncherView: View {
                                         )
                                     )
                                     .frame(width: 34, height: 34)
-                                BrandIconView(appKey: iconKey, size: versionSummary?.isGitHubTracked == true ? 17 : 15)
+                                BrandIconView(appKey: iconKey, size: iconKey == "github" ? 17 : 15)
                                     .foregroundStyle(.white)
                             } else {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(Color.accentColor.gradient)
+                                    .fill(Color.primary.opacity(0.07))
                                     .frame(width: 34, height: 34)
                                 if let appKey = skill.store.appKey {
                                     BrandIconView(appKey: appKey, size: 17)
-                                        .foregroundStyle(.white)
-                                } else if skill.store.key.hasPrefix("workspace:") {
-                                    Image(systemName: "folder.fill")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(.secondary)
                                 } else {
-                                    BrandIconView(appKey: "skills.sh", size: 16)
-                                        .foregroundStyle(.white)
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -234,12 +242,9 @@ struct QuickLauncherView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(skill.name)
                                 .font(.headline)
-                            Text(
-                                (versionSummary?.isUpstreamTracked == true ? versionSummary?.provenance.sourceRef : nil)
-                                ?? skill.store.label
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            Text(model.displayOriginLabel(for: skill))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
 
                         Spacer()
@@ -259,6 +264,11 @@ struct QuickLauncherView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
 
+                let isProjectScoped = ShelfHierarchyAnalyzer.skillRepoInfo(
+                    for: skill,
+                    apps: model.scanResult.apps,
+                    home: model.store.userHome
+                ) != nil
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     ForEach(model.primaryHarnesses.prefix(8)) { app in
                         let enabled = model.isSkillEnabled(skill, in: app.key)
@@ -280,7 +290,7 @@ struct QuickLauncherView: View {
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.mini)
-                            .disabled(!model.canMutateLibrary)
+                            .disabled(!model.canMutateLibrary || isProjectScoped)
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 6)

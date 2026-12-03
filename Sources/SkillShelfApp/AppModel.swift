@@ -6,25 +6,51 @@ import SkillShelfCore
 
 public enum SidebarSelection: Hashable {
     case all
+    case vaultCloud
+    case unsavedLocal
+    case community
+    case builtInAndPlugins
     case attention
     case discover
     case set(String)
+    case vaultPack(String)
     case app(String, subStoreKey: String? = nil)
     case repo(String, harnessKey: String? = nil)
     case store(String)
 }
 
+public enum SkillOriginTier: Equatable {
+    case skillVault(VaultSkillCloudStatus)
+    case trackedExternal(
+        iconKey: String,
+        sourceRef: String?,
+        isCloudProfile: Bool,
+        updateAvailable: Bool,
+        externalEntryId: String?,
+        externalVaultId: String?
+    )
+    case unsavedLocal
+
+    public var isManaged: Bool {
+        switch self {
+        case .skillVault, .trackedExternal: return true
+        case .unsavedLocal: return false
+        }
+    }
+}
+
 enum SidebarSection: String, CaseIterable, Identifiable {
-    case library, skillSets, harnesses, locations
+    case library, sources, skillSets, harnesses, locations
 
     var id: Self { self }
 
     var title: String {
         switch self {
         case .library: "Library"
+        case .sources: "Sources"
         case .skillSets: "Skill Sets"
         case .harnesses: "Harnesses"
-        case .locations: "Locations"
+        case .locations: "Folders"
         }
     }
 }
@@ -194,6 +220,7 @@ struct SkillSearchFields: Sendable {
 @Observable
 public final class AppModel {
     public let store: ShelfStore
+    public let vault: VaultAppState
     public let scanner: SkillScanner
     public let triage: SkillTriage
     public let syncEngine: ShelfSyncEngine
@@ -239,7 +266,25 @@ public final class AppModel {
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var pendingScanReason: ScanReason?
     @ObservationIgnored private var stateRevision = 0
+    @ObservationIgnored private var scanRevision = 0
     @ObservationIgnored private var syncProgressID: UUID?
+
+    private struct OriginTierCache {
+        var scanRevision: Int = -1
+        var versionRevision: Int = -1
+        var vaultRevision: Int = -1
+        var tiersBySkillId: [String: SkillOriginTier] = [:]
+        var counts: (vault: Int, tracked: Int, unsavedLocal: Int, builtIn: Int) = (0, 0, 0, 0)
+    }
+
+    private struct ToolbarVaultSummaryCache {
+        var scanRevision: Int = -1
+        var vaultRevision: Int = -1
+        var summary: (total: Int, updates: Int, pushes: Int) = (0, 0, 0)
+    }
+
+    @ObservationIgnored private var originTierCache = OriginTierCache()
+    @ObservationIgnored private var toolbarVaultSummaryCache = ToolbarVaultSummaryCache()
     public var lastScanDurationMs: Int = 0
     public var statusBanner: String?
     public var lastSyncSummary: String?
@@ -391,6 +436,7 @@ public final class AppModel {
             }
         }
     }
+    public var launcherFocusToken: Int = 0
     public var launcherSelectedIndex: Int = 0
     public private(set) var menuFilteredSkills: [Skill] = []
     public private(set) var launcherFilteredSkills: [(skill: Skill, locationCount: Int)] = []
@@ -424,8 +470,13 @@ public final class AppModel {
 
     private var watcher: FSEventsWatcher?
 
-    public init(store: ShelfStore = ShelfStore(), sidebarDefaults: UserDefaults = .standard) {
+    public init(
+        store: ShelfStore = ShelfStore(),
+        sidebarDefaults: UserDefaults = .standard,
+        vaultClient: VaultClient? = nil
+    ) {
         self.store = store
+        self.vault = VaultAppState(store: store, client: vaultClient)
         self.scanner = SkillScanner(store: store)
         self.triage = SkillTriage(store: store)
         self.syncEngine = ShelfSyncEngine(store: store)
@@ -434,8 +485,12 @@ public final class AppModel {
         self.gitHubMatcher = GitHubSkillMatcher(store: store)
         self.sidebarDefaults = sidebarDefaults
 
-        let savedOrder = (sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.sectionOrder) ?? [])
+        var savedOrder = (sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.sectionOrder) ?? [])
             .compactMap(SidebarSection.init(rawValue:))
+        // When upgrading an existing saved order that predates `.sources`, place `.sources` right after `.library`.
+        if !savedOrder.isEmpty, !savedOrder.contains(.sources), let libIdx = savedOrder.firstIndex(of: .library) {
+            savedOrder.insert(.sources, at: libIdx + 1)
+        }
         var orderedSections = Set<SidebarSection>()
         self.sidebarSectionOrder = (savedOrder + SidebarSection.allCases).filter { orderedSections.insert($0).inserted }
         self.collapsedSidebarSections = Set((sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.collapsedSections) ?? [])
@@ -443,6 +498,34 @@ public final class AppModel {
         self.hiddenSidebarHarnessKeys = Set(sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.hiddenHarnesses) ?? [])
 
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        self.vault.onSkillsChanged = { [weak self] in
+            await self?.refreshScan(reason: .mutation)
+        }
+        self.vault.onVaultStateChanged = { [weak self] in
+            guard let self else { return }
+            switch self.sidebarSelection {
+            case .vaultCloud:
+                if !self.vault.isSignedIn && self.originTierCounts.vault == 0 {
+                    self.sidebarSelection = .all
+                }
+            case .vaultPack(let packId):
+                if !self.vault.subscribedPacks.contains(where: { $0.vaultId == packId }) {
+                    self.sidebarSelection = .all
+                }
+            default:
+                break
+            }
+            self.rebuildFilteredContent()
+        }
+        self.vault.onSkillMigrated = { [weak self] oldId, newId in
+            guard let self else { return }
+            if self.selectedSkillId == oldId {
+                self.selectedSkillId = newId
+            }
+        }
+        self.vault.onToast = { [weak self] payload in
+            self?.onToast?(payload)
+        }
     }
 
     func isSidebarSectionExpanded(_ section: SidebarSection) -> Bool {
@@ -561,6 +644,7 @@ public final class AppModel {
     }
 
     private func handleFileSystemEvents(_ paths: [String]) async {
+        vault.invalidateHashCache()
         guard !isSyncing, !isWritingSkillFiles, !isScanning else { return }
         let prevIssueIds = Set(issues.map(\.id))
         let prevSlugs = Set(scanResult.skills.map { $0.slug.lowercased() })
@@ -842,6 +926,8 @@ public final class AppModel {
     }
 
     func applyScanCaches(_ caches: ScanCaches) {
+        vault.invalidateHashCache()
+        scanRevision &+= 1
         scanCaches = caches
         rebuildMenuSearch()
         launcherFilteredSkills = searchEntries(launcherQuery, limit: 40)
@@ -1169,6 +1255,40 @@ public final class AppModel {
                 list = list.filter { slugs.contains($0.slug) }
             }
 
+        case .vaultCloud:
+            let folders = vault.allProfileFolderNames
+            let extSlugs = Set(vault.externalProfileSkills.map { $0.slug.lowercased() })
+            list = list.filter { skill in
+                if vault.skillCloudStatus(for: skill) != .localUnsynced { return true }
+                let lower = skill.slug.lowercased()
+                if folders.contains(lower) || extSlugs.contains(lower) { return true }
+                if let parsed = VaultNamespaceHelper.parseFolderName(lower) {
+                    return folders.contains(VaultNamespaceHelper.folderName(namespace: parsed.namespace, slug: parsed.slug))
+                }
+                return false
+            }
+
+        case .unsavedLocal:
+            list = list.filter { isUnsavedLocalSkill($0) }
+
+        case .community:
+            list = list.filter { skill in
+                if case .trackedExternal = originTier(for: skill) { return true }
+                return false
+            }
+
+        case .builtInAndPlugins:
+            let customSlugs = Set(list.filter { isUnsavedLocalSkill($0) }.map { $0.slug.lowercased() })
+            list = list.filter { skill in
+                guard originTier(for: skill) == .unsavedLocal else { return false }
+                guard !isUnsavedLocalSkill(skill) else { return false }
+                return !customSlugs.contains(skill.slug.lowercased())
+            }
+
+        case .vaultPack(let packVaultId):
+            let folders = vault.skillFolderNames(forPack: packVaultId)
+            list = list.filter { folders.contains($0.slug) || folders.contains($0.slug.lowercased()) }
+
         case .app(let appKey, let subStoreKey):
             list = list.filter { sk in sk.apps.contains { $0.app == appKey } }
             if let sub = subStoreKey {
@@ -1255,11 +1375,39 @@ public final class AppModel {
             }
             return ("Skill Set", "")
 
+        case .vaultCloud:
+            let repoTitle = vault.localState.githubRepo ?? vault.activeDefaultNamespace
+            let localCount = flatCollapsedSkills.count
+            let totalCount = max(localCount, vault.allProfileSkills.count)
+            let subtitle = totalCount > localCount
+                ? "\(localCount) on this Mac · \(totalCount - localCount) in cloud"
+                : "\(localCount) synced via SkillVault"
+            return (repoTitle.isEmpty ? "SkillVault" : repoTitle, subtitle)
+
+        case .unsavedLocal:
+            let count = unsavedLocalSkillCount
+            return ("Custom", "\(count) local skill\(count == 1 ? "" : "s") on this Mac")
+
+        case .community:
+            let count = originTierCounts.tracked
+            return ("Community", "\(count) skill\(count == 1 ? "" : "s") from skills.sh and GitHub")
+
+        case .builtInAndPlugins:
+            let count = originTierCounts.builtIn
+            return ("Built-in & Plugins", "\(count) app, plugin, and project skill\(count == 1 ? "" : "s")")
+
+        case .vaultPack(let packVaultId):
+            if let pack = vault.subscribedPacks.first(where: { $0.vaultId == packVaultId }) {
+                let updateNote = pack.hasUpdate ? " · Update \(pack.latestRelease ?? "") available" : ""
+                return (pack.vaultId, "SkillVault Pack · \(pack.pinnedRelease)\(updateNote)")
+            }
+            return (packVaultId, "SkillVault Pack")
+
         case .app(let appKey, let subStoreKey):
             let appLabel = HarnessCatalog.appLabel(for: appKey)
             let count = flatCollapsedSkills.count
             if let sub = subStoreKey {
-                let subLabel = sub == "shared" ? "skills.sh" : (scanResult.stores.first { $0.key == sub }?.label ?? sub)
+                let subLabel = sub == "shared" ? "Shared (~/.agents)" : (scanResult.stores.first { $0.key == sub }?.label ?? sub)
                 return ("\(appLabel) — \(subLabel)", "\(count) skills")
             }
             let activeCount = scanResult.apps.first { $0.key == appKey }?.activeCount ?? count
@@ -1276,7 +1424,7 @@ public final class AppModel {
 
         case .store(let storeKey):
             if storeKey == "shared" {
-                return ("skills.sh", "~/.agents/skills")
+                return ("Shared (~/.agents)", "~/.agents/skills")
             }
             let node = hierarchicalStores.first { $0.key == storeKey }
             return (node?.label ?? storeKey, node?.path ?? "")
@@ -1305,8 +1453,239 @@ public final class AppModel {
             return ("Discover", "skills.sh · \(discoverResults.count) popular skills")
 
         case .all:
-            return ("All Skills", "\(uniqueSkillCount) skills · \(scanResult.apps.count) harnesses")
+            return ("All Skills", "\(uniqueSkillCount) skill\(uniqueSkillCount == 1 ? "" : "s")")
         }
+    }
+
+    private func computeOriginTierUncached(for skill: Skill) -> SkillOriginTier {
+        let vaultStatus = vault.skillCloudStatus(for: skill)
+        if vaultStatus != .localUnsynced {
+            return .skillVault(vaultStatus)
+        }
+
+        let lower = skill.slug.lowercased()
+        let summary = cachedVersionSummary(for: skill)
+        let extEntry = vault.fastExternalProfileEntry(matchingSlug: lower)
+        if summary?.isUpstreamTracked == true || extEntry != nil {
+            let iconKey: String = {
+                if let summary, summary.isUpstreamTracked, let key = summary.provenance.iconAppKey {
+                    return key
+                }
+                if let ext = extEntry?.external {
+                    return ext.sourceKind == "skills_sh" ? "skills.sh" : "github"
+                }
+                return "skills.sh"
+            }()
+            let sourceRef: String? = {
+                if let ref = summary?.provenance.sourceRef, !ref.isEmpty {
+                    return ref
+                }
+                return extEntry?.external?.upstreamDisplayRef
+            }()
+            return .trackedExternal(
+                iconKey: iconKey,
+                sourceRef: sourceRef,
+                isCloudProfile: extEntry != nil,
+                updateAvailable: extEntry?.external?.updateAvailable == true,
+                externalEntryId: extEntry?.external?.id,
+                externalVaultId: extEntry?.vaultId
+            )
+        }
+
+        return .unsavedLocal
+    }
+
+    private func ensureOriginTierCache() -> OriginTierCache {
+        let currentVaultRev = vault.vaultStateRevision
+        let currentVersionRev = versionRevision
+        if originTierCache.scanRevision == scanRevision,
+           originTierCache.versionRevision == currentVersionRev,
+           originTierCache.vaultRevision == currentVaultRev
+        {
+            return originTierCache
+        }
+
+        var tiersById: [String: SkillOriginTier] = [:]
+        tiersById.reserveCapacity(scanResult.skills.count)
+        for skill in scanResult.skills {
+            tiersById[skill.id] = computeOriginTierUncached(for: skill)
+        }
+
+        var vaultCount = 0
+        var trackedCount = 0
+        var unsavedCount = 0
+        var builtInCount = 0
+
+        let grouped: [String: [Skill]] = scanCaches.variantsBySlug.isEmpty
+            ? Dictionary(grouping: scanResult.skills, by: { $0.slug.lowercased() }).mapValues {
+                $0.sorted { ShelfHierarchyAnalyzer.rankSkillCopy($0) < ShelfHierarchyAnalyzer.rankSkillCopy($1) }
+            }
+            : scanCaches.variantsBySlug
+
+        for (_, ranked) in grouped {
+            guard let primary = ranked.first else { continue }
+            let tier = tiersById[primary.id] ?? computeOriginTierUncached(for: primary)
+            switch tier {
+            case .skillVault:
+                vaultCount += 1
+            case .trackedExternal:
+                trackedCount += 1
+            case .unsavedLocal:
+                if ranked.contains(where: { isUnsavedLocalSkill($0, precomputedTier: tiersById[$0.id]) }) {
+                    unsavedCount += 1
+                } else {
+                    builtInCount += 1
+                }
+            }
+        }
+
+        let next = OriginTierCache(
+            scanRevision: scanRevision,
+            versionRevision: currentVersionRev,
+            vaultRevision: currentVaultRev,
+            tiersBySkillId: tiersById,
+            counts: (vaultCount, trackedCount, unsavedCount, builtInCount)
+        )
+        originTierCache = next
+        return next
+    }
+
+    public func originTier(for skill: Skill) -> SkillOriginTier {
+        let cache = ensureOriginTierCache()
+        if let hit = cache.tiersBySkillId[skill.id] {
+            return hit
+        }
+        return computeOriginTierUncached(for: skill)
+    }
+
+    public func cachedToolbarVaultSummary(
+        compute: () -> (total: Int, updates: Int, pushes: Int)
+    ) -> (total: Int, updates: Int, pushes: Int) {
+        let currentVaultRev = vault.vaultStateRevision
+        if toolbarVaultSummaryCache.scanRevision == scanRevision,
+           toolbarVaultSummaryCache.vaultRevision == currentVaultRev
+        {
+            return toolbarVaultSummaryCache.summary
+        }
+        let fresh = compute()
+        toolbarVaultSummaryCache = ToolbarVaultSummaryCache(
+            scanRevision: scanRevision,
+            vaultRevision: currentVaultRev,
+            summary: fresh
+        )
+        return fresh
+    }
+
+    /// Human-readable origin label shown under the title for default harness built-ins and plugins
+    /// (for example `"Cursor Built-in"`, `"Antigravity Built-in"`, or `"Cloudflare Plugin"`).
+    public func builtInOrPluginSubtitle(for skill: Skill) -> String? {
+        let lowerPath = skill.realPath.lowercased()
+        let lowerKey = skill.store.key.lowercased()
+
+        if GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key) {
+            if lowerPath.contains("/skills-cursor/") || skill.store.appKey == "cursor" {
+                return "Cursor Built-in"
+            }
+            if lowerPath.contains("/antigravity/") || skill.store.appKey == "antigravity" {
+                return "Antigravity Built-in"
+            }
+            if lowerPath.contains("/.codex/") || skill.store.appKey == "codex" {
+                return "Codex Built-in"
+            }
+            if let appKey = skill.store.appKey {
+                return "\(HarnessCatalog.appLabel(for: appKey)) Built-in"
+            }
+            return "Built-in"
+        }
+
+        if skill.store.category == .plugin
+            || lowerPath.contains("/plugins/")
+            || lowerPath.contains("/superpowers/skills/")
+            || lowerKey.hasPrefix("plugin:")
+        {
+            let rawLabel = skill.store.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawLabel.isEmpty {
+                if rawLabel.localizedCaseInsensitiveContains("plugin") {
+                    return rawLabel
+                }
+                return "\(rawLabel) Plugin"
+            }
+            return "Plugin"
+        }
+
+        return nil
+    }
+
+    /// True for any valid local card not yet synced to SkillVault or tracked upstream,
+    /// so every unmanaged card exposes a one-click `+ Add to Vault` corner action.
+    public func canAddLocalSkillToVault(_ skill: Skill) -> Bool {
+        guard skill.invalid != true else { return false }
+        guard originTier(for: skill) == .unsavedLocal else { return false }
+        return true
+    }
+
+    /// True for unmanaged local skill folders that are neither SkillVault-synced, upstream-tracked,
+    /// built-in harness/plugin skills, nor project-scoped repo skills.
+    public func isUnsavedLocalSkill(_ skill: Skill) -> Bool {
+        isUnsavedLocalSkill(skill, precomputedTier: nil)
+    }
+
+    private func isUnsavedLocalSkill(_ skill: Skill, precomputedTier: SkillOriginTier?) -> Bool {
+        guard skill.invalid != true else { return false }
+        let tier = precomputedTier ?? originTier(for: skill)
+        guard tier == .unsavedLocal else { return false }
+        if GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key) {
+            return false
+        }
+        if skill.store.category == .plugin || skill.store.category == .project {
+            return false
+        }
+        let lowerPath = skill.realPath.lowercased()
+        if lowerPath.contains("/plugins/") || lowerPath.contains("/builtin/") || lowerPath.contains("/superpowers/skills/") {
+            return false
+        }
+        return true
+    }
+
+    /// Unified human-readable origin label used consistently across Cards, List, Inspector,
+    /// Menu Bar, Quick Launcher, Diff, Flagged Locations, and Delete modals.
+    public func displayOriginLabel(for skill: Skill) -> String {
+        switch originTier(for: skill) {
+        case .skillVault(let status):
+            let vaultRepo: String = {
+                switch status {
+                case .synced(let ns, _, _), .localDraft(let ns, _, _), .updateAvailable(let ns, _, _, _):
+                    return vault.displayRepoOrNamespace(for: ns)
+                case .localUnsynced:
+                    return "SkillVault"
+                }
+            }()
+            if let origin = builtInOrPluginSubtitle(for: skill) {
+                return "\(vaultRepo) · \(origin)"
+            }
+            return vaultRepo
+        case .trackedExternal(_, let sourceRef, _, _, _, _):
+            if let sourceRef, !sourceRef.isEmpty {
+                return sourceRef
+            }
+            return cachedVersionSummary(for: skill)?.provenance.displaySourceName ?? "Tracked"
+        case .unsavedLocal:
+            if let origin = builtInOrPluginSubtitle(for: skill) {
+                return origin
+            }
+            if skill.store.key == "shared" || skill.store.category == .shared {
+                return "Local folder"
+            }
+            return skill.store.label
+        }
+    }
+
+    public var originTierCounts: (vault: Int, tracked: Int, unsavedLocal: Int, builtIn: Int) {
+        ensureOriginTierCache().counts
+    }
+
+    public var unsavedLocalSkillCount: Int {
+        originTierCounts.unsavedLocal
     }
 
     public func variants(for skill: Skill) -> [Skill] {
@@ -1558,7 +1937,7 @@ public final class AppModel {
         guard canMutateLibrary else { return }
         var ops: [ConfirmationOperationRow] = [
             ConfirmationOperationRow(
-                label: skill.store.label,
+                label: displayOriginLabel(for: skill),
                 badge: "DELETE",
                 path: PathUtils.toTilde(skill.realPath, home: store.userHome)
             )
@@ -1589,10 +1968,39 @@ public final class AppModel {
             executeTogglePack(pack, enabled: false)
         case .deleteSkill(let skill):
             let current = effectiveSkill(skill)
+            if selectedSkillId == skill.id || selectedSkillId == current.id {
+                isInspectorPresented = false
+            }
+            let deletedCanonicalPath = URL(
+                fileURLWithPath: PathUtils.expandTilde(current.realPath, home: store.userHome)
+            ).standardizedFileURL.path
+            let agentsRoot = (store.userHome as NSString).appendingPathComponent(".agents/skills")
             runLibraryMutation(
                 slugs: [skill.slug],
                 message: "Deleting \(skill.name)…",
-                completion: NotchToastPayload(title: "Deleted Skill", subtitle: skill.name, symbol: "trash.fill", isWarning: true)
+                completion: NotchToastPayload(title: "Deleted Skill", subtitle: skill.name, symbol: "trash.fill", isWarning: true),
+                onSuccess: { [weak self] in
+                    guard let self else { return }
+                    // Remove only the syncedSkills entry bound to the deleted path (never unrelated duplicate copies)
+                    var vState = self.vault.client.loadLocalState()
+                    let beforeCount = vState.syncedSkills.count
+                    vState.syncedSkills = vState.syncedSkills.filter { _, entry in
+                        let entryCanonicalPath: String = {
+                            if let saved = entry.localPath, !saved.isEmpty {
+                                return URL(fileURLWithPath: PathUtils.expandTilde(saved, home: self.store.userHome))
+                                    .standardizedFileURL.path
+                            }
+                            return URL(fileURLWithPath: (agentsRoot as NSString).appendingPathComponent(entry.folderName))
+                                .standardizedFileURL.path
+                        }()
+                        return entryCanonicalPath != deletedCanonicalPath
+                    }
+                    if vState.syncedSkills.count != beforeCount {
+                        vState.updatedAt = PathUtils.isoTimestamp()
+                        try? self.vault.client.saveLocalState(vState)
+                        self.vault.localState = vState
+                    }
+                }
             ) { [triage] in
                 let result = triage.deleteSkillFromDisk(skillId: current.id, realPath: current.realPath, appPaths: current.apps.map(\.path))
                 return ToggleSkillResult(success: result.success, error: result.error)
@@ -1829,10 +2237,10 @@ public final class AppModel {
             skillName: a.name,
             slug: a.slug,
             appKeyA: a.store.appKey ?? a.store.key,
-            appLabelA: a.store.label,
+            appLabelA: displayOriginLabel(for: a),
             pathA: PathUtils.toTilde(a.realPath, home: store.userHome),
             appKeyB: b.store.appKey ?? b.store.key,
-            appLabelB: b.store.label,
+            appLabelB: displayOriginLabel(for: b),
             pathB: PathUtils.toTilde(b.realPath, home: store.userHome)
         ))
     }
@@ -2294,6 +2702,7 @@ public final class AppModel {
                         cachedVersionSummaries.merge(summaries) { _, updated in updated }
                     }
                     versionRevision += 1
+                    rebuildFilteredContent()
                 }
             }
             versionTask = nil
@@ -2396,6 +2805,9 @@ public final class AppModel {
         let results = report.results
         if report.persistenceError == nil, !results.isEmpty {
             scheduleVersionSummaries(changedSlugs: Set(results.map { $0.slug.lowercased() }))
+        }
+        if slug == nil && vault.isSignedIn && !vault.externalProfileSkills.isEmpty {
+            _ = await vault.checkExternalUpdates(applyPinned: false, silent: true)
         }
 
         guard !silent else { return }
@@ -2653,6 +3065,7 @@ public final class AppModel {
             }
 
             versionRevision += 1
+            rebuildFilteredContent()
             let title = linkedSlugs.count > 1
                 ? "Linked \(linkedSlugs.count) Skills to GitHub"
                 : "Linked to \(candidate.repo)"
@@ -2675,7 +3088,13 @@ public final class AppModel {
     }
 
     public func linkSkillToManualGitHub(_ skill: Skill, repoInput: String) async throws {
-        guard canEditSkillVersions else { return }
+        guard canEditSkillVersions else {
+            throw NSError(
+                domain: "SkillShelf",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Library is currently updating. Please try again in a moment."]
+            )
+        }
         let key = skill.slug.lowercased()
         let otherUnlinkedSlugs = eligibleUnlinkedSiblingSlugs(excluding: key)
         let candidate = try await gitHubMatcher.resolveManualRepo(
@@ -2706,6 +3125,7 @@ public final class AppModel {
             checkedGitHubMatchSlugs.insert(key)
             gitHubSuggestions.removeValue(forKey: key)
             versionRevision += 1
+            rebuildFilteredContent()
             onToast?(NotchToastPayload(
                 title: "Unlinked from GitHub",
                 subtitle: "\(skill.name) is now tracked locally",
@@ -2752,6 +3172,7 @@ public final class AppModel {
 
         if linkedCount > 0 {
             versionRevision += 1
+            rebuildFilteredContent()
             ensureValidSelection()
             onToast?(NotchToastPayload(
                 title: linkedCount > 1 ? "Linked \(linkedCount) Skills to GitHub" : "Linked to \(bundle.repo)",
@@ -2806,6 +3227,8 @@ public final class AppModel {
             guard !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key) else {
                 continue
             }
+            // Skip SkillVault-managed skills (their GitHub repo is owned by SkillVault)
+            if vault.skillCloudStatus(for: skill) != .localUnsynced { continue }
             // Skip project-scoped workspace skills (they belong to their own local project repo)
             if ShelfHierarchyAnalyzer.skillRepoInfo(for: skill, apps: apps, home: home) != nil { continue }
             let summary = cachedVersionSummaries[key]

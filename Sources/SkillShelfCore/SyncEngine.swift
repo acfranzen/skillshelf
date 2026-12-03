@@ -369,9 +369,15 @@ public struct ShelfSyncEngine: Sendable {
                         backedUpPaths.append(PathUtils.toTilde(backup, home: home))
                     }
                 }
-                try? fm.removeItem(atPath: dirPath)
-                try? fm.createSymbolicLink(atPath: dirPath, withDestinationPath: vaultSkillDir)
-                linkedEntries.append(SyncEntryRef(slug: slug, harness: meta.label, path: PathUtils.toTilde(dirPath, home: home)))
+                do {
+                    if ShelfStore.isSymbolicLink(atPath: dirPath) || fm.fileExists(atPath: dirPath) {
+                        try fm.removeItem(atPath: dirPath)
+                    }
+                    try fm.createSymbolicLink(atPath: dirPath, withDestinationPath: vaultSkillDir)
+                    linkedEntries.append(SyncEntryRef(slug: slug, harness: meta.label, path: PathUtils.toTilde(dirPath, home: home)))
+                } catch {
+                    warnings.append("Failed to link '\(slug)' in \(meta.label): \(error.localizedDescription)")
+                }
             }
         }
 
@@ -382,7 +388,9 @@ public struct ShelfSyncEngine: Sendable {
         for hKey in harnessDesiredSlugs.keys.sorted() {
             let desiredSet = harnessDesiredSlugs[hKey] ?? []
             let mode = harnessModes[hKey] ?? .additive
+            let customHarness = (state.customHarnesses ?? []).first(where: { $0.key == hKey })
             let isCloud = HarnessCatalog.cloudExportHarnessKeys.contains(hKey)
+                || customHarness?.deliveryKind == .cloudExport
 
             if isCloud {
                 let prevSlugs = cloudTargetSkills[hKey] ?? []
@@ -406,9 +414,12 @@ public struct ShelfSyncEngine: Sendable {
                 }
 
                 reportProgress(.buildingExports)
+                let cloudLabel = (customHarness?.label.isEmpty == false)
+                    ? customHarness!.label
+                    : HarnessCatalog.appLabel(for: hKey)
                 let artifact = try buildExportBundle(
                     id: hKey,
-                    label: HarnessCatalog.appLabel(for: hKey),
+                    label: cloudLabel,
                     kind: "harness",
                     slugs: finalSlugs,
                     vaultRoot: vaultRoot,
@@ -450,14 +461,17 @@ public struct ShelfSyncEngine: Sendable {
                     for sk in initialScan.skills {
                         let inDesktop = sk.apps.contains { $0.app == "claude-desktop" && $0.enabled }
                         if inDesktop && !desiredSet.contains(sk.slug) {
-                            _ = store.syncSkillToClaudeDesktop(skill: sk, enable: false)
-                            disabledEntries.append(
-                                SyncEntryRef(
-                                    slug: sk.slug,
-                                    harness: hKey,
-                                    path: "~/Library/Application Support/Claude/.../skills/\(sk.slug)"
+                            if store.syncSkillToClaudeDesktop(skill: sk, enable: false) {
+                                disabledEntries.append(
+                                    SyncEntryRef(
+                                        slug: sk.slug,
+                                        harness: hKey,
+                                        path: "~/Library/Application Support/Claude/.../skills/\(sk.slug)"
+                                    )
                                 )
-                            )
+                            } else {
+                                warnings.append("Failed to disable '\(sk.slug)' in Claude Desktop.")
+                            }
                         }
                     }
                 }
@@ -503,40 +517,50 @@ public struct ShelfSyncEngine: Sendable {
                     let resolvedSkillId = PathUtils.sha1Prefix(resolvedReal)
                     if ShelfStore.isSymbolicLink(atPath: entryFull) {
                         let rawTarget = (try? fm.destinationOfSymbolicLink(atPath: entryFull)) ?? resolvedReal
-                        try? fm.removeItem(atPath: entryFull)
-                        state.disabledSkills.removeAll { $0.app == hKey && $0.slug == entryName }
-                        state.disabledSkills.append(
-                            DisabledSkillRecord(
-                                skillId: resolvedSkillId,
-                                app: hKey,
-                                slug: entryName,
-                                originalPath: PathUtils.toTilde(entryFull, home: home),
-                                quarantinePath: "",
-                                isSymlink: true,
-                                symlinkTarget: rawTarget,
-                                disabledAt: syncedAt
+                        do {
+                            try fm.removeItem(atPath: entryFull)
+                            state.disabledSkills.removeAll { $0.app == hKey && $0.slug == entryName }
+                            state.disabledSkills.append(
+                                DisabledSkillRecord(
+                                    skillId: resolvedSkillId,
+                                    app: hKey,
+                                    slug: entryName,
+                                    originalPath: PathUtils.toTilde(entryFull, home: home),
+                                    quarantinePath: "",
+                                    isSymlink: true,
+                                    symlinkTarget: rawTarget,
+                                    disabledAt: syncedAt
+                                )
                             )
-                        )
-                        disabledEntries.append(SyncEntryRef(slug: entryName, harness: hKey, path: PathUtils.toTilde(entryFull, home: home)))
+                            disabledEntries.append(SyncEntryRef(slug: entryName, harness: hKey, path: PathUtils.toTilde(entryFull, home: home)))
+                        } catch {
+                            warnings.append("Failed to unlink '\(entryName)' in \(hKey): \(error.localizedDescription)")
+                        }
                     } else if fm.fileExists(atPath: "\(entryFull)/SKILL.md") {
                         let qDir = store.quarantineDir(for: hKey)
-                        try? fm.createDirectory(atPath: qDir, withIntermediateDirectories: true)
                         let qPath = (qDir as NSString).appendingPathComponent(entryName)
-                        if fm.fileExists(atPath: qPath) { try? fm.removeItem(atPath: qPath) }
-                        try? fm.moveItem(atPath: entryFull, toPath: qPath)
-                        state.disabledSkills.removeAll { $0.app == hKey && $0.slug == entryName }
-                        state.disabledSkills.append(
-                            DisabledSkillRecord(
-                                skillId: resolvedSkillId,
-                                app: hKey,
-                                slug: entryName,
-                                originalPath: PathUtils.toTilde(entryFull, home: home),
-                                quarantinePath: PathUtils.toTilde(qPath, home: home),
-                                isSymlink: false,
-                                disabledAt: syncedAt
+                        do {
+                            try fm.createDirectory(atPath: qDir, withIntermediateDirectories: true)
+                            if fm.fileExists(atPath: qPath) || ShelfStore.isSymbolicLink(atPath: qPath) {
+                                try fm.removeItem(atPath: qPath)
+                            }
+                            try fm.moveItem(atPath: entryFull, toPath: qPath)
+                            state.disabledSkills.removeAll { $0.app == hKey && $0.slug == entryName }
+                            state.disabledSkills.append(
+                                DisabledSkillRecord(
+                                    skillId: resolvedSkillId,
+                                    app: hKey,
+                                    slug: entryName,
+                                    originalPath: PathUtils.toTilde(entryFull, home: home),
+                                    quarantinePath: PathUtils.toTilde(qPath, home: home),
+                                    isSymlink: false,
+                                    disabledAt: syncedAt
+                                )
                             )
-                        )
-                        disabledEntries.append(SyncEntryRef(slug: entryName, harness: hKey, path: PathUtils.toTilde(entryFull, home: home)))
+                            disabledEntries.append(SyncEntryRef(slug: entryName, harness: hKey, path: PathUtils.toTilde(entryFull, home: home)))
+                        } catch {
+                            warnings.append("Failed to quarantine '\(entryName)' in \(hKey): \(error.localizedDescription)")
+                        }
                     }
                 }
             }

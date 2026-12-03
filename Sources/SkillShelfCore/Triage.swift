@@ -107,7 +107,11 @@ public struct SkillTriage: Sendable {
         )
         let keepVault = vaultIsDirectory && (matchingCopies || selectedIsVault)
         let linkPaths = Set((duplicatePaths + [sourcePath]).map(fileEntryPath)).filter { path in
-            guard !path.isEmpty, path != vaultPath, !path.contains("/builtin/skills/"), !path.contains("/plugins/") else {
+            guard !path.isEmpty,
+                  path != vaultPath,
+                  !path.contains("/builtin/skills/"),
+                  !path.contains("/plugins/"),
+                  !VaultClient.isProtectedNonOverwritePath(path, home: store.userHome) else {
                 return false
             }
             // Links through the vault already follow its contents, even if the vault entry will be replaced.
@@ -155,18 +159,23 @@ public struct SkillTriage: Sendable {
                 }
             }
 
+            var linkedCount = 0
             for pathToReplace in plan.linkPaths {
+                if VaultClient.isProtectedNonOverwritePath(pathToReplace, home: home) {
+                    continue
+                }
                 if pathExists(pathToReplace) {
                     try fm.removeItem(atPath: pathToReplace)
                 }
                 let parent = (pathToReplace as NSString).deletingLastPathComponent
                 try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
                 try fm.createSymbolicLink(atPath: pathToReplace, withDestinationPath: plan.vaultPath)
+                linkedCount += 1
             }
 
             return TriageActionResult(
                 success: true,
-                message: "Consolidated \(plan.slug) into \(PathUtils.toTilde(plan.vaultPath, home: home)) and linked \(plan.linkPaths.count) path(s)."
+                message: "Consolidated \(plan.slug) into \(PathUtils.toTilde(plan.vaultPath, home: home)) and linked \(linkedCount) path(s)."
             )
         } catch {
             return TriageActionResult(success: false, error: error.localizedDescription)
@@ -237,24 +246,31 @@ public struct SkillTriage: Sendable {
         let home = store.userHome
         let state = store.loadState()
         let vaultRoot = PathUtils.expandTilde(state.syncSettings?.canonicalVaultPath ?? "~/.agents/skills", home: home)
-        let canonicalShared = (vaultRoot as NSString).appendingPathComponent(slug)
-        let resolvedLocal = PathUtils.expandTilde(localPath, home: home)
+        let canonicalShared = fileEntryPath((vaultRoot as NSString).appendingPathComponent(slug))
+        let resolvedLocal = fileEntryPath(localPath)
 
         do {
             if !fm.fileExists(atPath: canonicalShared) {
-                guard fm.fileExists(atPath: resolvedLocal) else {
+                guard !resolvedLocal.isEmpty, fm.fileExists(atPath: resolvedLocal) else {
                     return TriageActionResult(success: false, error: "Neither canonical nor local skill directory exists: \(localPath)")
                 }
                 try fm.createDirectory(atPath: vaultRoot, withIntermediateDirectories: true)
                 try ShelfStore.copyDirectoryDereferencingSymlinks(from: resolvedLocal, to: canonicalShared)
             }
 
-            var allTargets = [resolvedLocal] + duplicatePaths.map { PathUtils.expandTilde($0, home: home) }
-            allTargets = Array(Set(allTargets))
+            let realCanonicalShared = ShelfStore.resolveRealPath(canonicalShared)
+            let allTargets = Array(Set(([localPath] + duplicatePaths).map(fileEntryPath))).sorted()
 
             var linkedCount = 0
-            for target in allTargets where target != canonicalShared {
-                if target.contains("/builtin/skills/") || target.contains("/plugins/") {
+            for target in allTargets where !target.isEmpty && target != canonicalShared {
+                // Never delete the backing directory when canonicalShared already resolves to target (prevents symlink cycle self-destruction).
+                if ShelfStore.resolveRealPath(target) == realCanonicalShared {
+                    continue
+                }
+                if target.contains("/builtin/skills/")
+                    || target.contains("/plugins/")
+                    || VaultClient.isProtectedNonOverwritePath(target, home: home)
+                {
                     continue
                 }
                 if ShelfStore.isSymbolicLink(atPath: target) || fm.fileExists(atPath: target) {
@@ -471,8 +487,11 @@ public struct SkillTriage: Sendable {
         for skill in scanResult.skills {
             let brokenApps = skill.apps.filter { $0.kind == .broken }
             if skill.invalid == true || skill.error != nil || !brokenApps.isEmpty {
-                let issueId = "broken-\(skill.slug)"
-                guard !dismissed.contains(issueId), !dismissed.contains(skill.slug), !dismissed.contains(skill.id) else {
+                let issueId = "broken-\(skill.slug)-\(skill.id)"
+                guard !dismissed.contains(issueId),
+                      !dismissed.contains("broken-\(skill.slug)"),
+                      !dismissed.contains(skill.slug),
+                      !dismissed.contains(skill.id) else {
                     continue
                 }
                 let appLabels = brokenApps.map { HarnessCatalog.appLabel(for: $0.app) }

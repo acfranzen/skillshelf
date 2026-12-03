@@ -127,7 +127,8 @@ struct SkillDetailPane: View {
         .task(id: skill.id) {
             guard skill.invalid != true,
                   repoInfo == nil,
-                  !versionSummary.isUpstreamTracked
+                  !versionSummary.isUpstreamTracked,
+                  model.vault.skillCloudStatus(for: skill) == .localUnsynced
             else { return }
             await model.detectGitHubMatch(for: skill)
         }
@@ -161,9 +162,13 @@ struct SkillDetailPane: View {
     }
 
     private var headerTrailingControls: some View {
-        HStack(spacing: 8) {
-            gitHubMatchHeaderPill
-            versionHeaderControls
+        let isVaultManaged = model.vault.skillCloudStatus(for: skill) != .localUnsynced
+        return HStack(spacing: 8) {
+            VaultSkillInspectorControls(vault: model.vault, skill: skill, versionSummary: versionSummary)
+            if !isVaultManaged {
+                gitHubMatchHeaderPill
+                versionHeaderControls
+            }
         }
     }
 
@@ -195,6 +200,22 @@ struct SkillDetailPane: View {
                     }
                     if let repo = repoInfo {
                         repoScopePill(repo)
+                    } else if case .skillVault(let status) = model.originTier(for: skill) {
+                        let vaultRepo: String = {
+                            switch status {
+                            case .synced(let ns, _, _), .localDraft(let ns, _, _), .updateAvailable(let ns, _, _, _):
+                                return model.vault.displayRepoOrNamespace(for: ns)
+                            case .localUnsynced:
+                                return "SkillVault"
+                            }
+                        }()
+                        let fullLabel = model.builtInOrPluginSubtitle(for: skill).map { "\(vaultRepo) · \($0)" } ?? vaultRepo
+                        HStack(spacing: 4.5) {
+                            FlightNodeGlyph(size: 11.5, color: colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
+                            Text(fullLabel)
+                                .fontWeight(.medium)
+                        }
+                        .foregroundStyle(colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
                     } else if versionSummary.isForkedFromSkillsSh {
                         let sourceName = versionSummary.provenance.displaySourceName
                         HStack(spacing: 4) {
@@ -217,8 +238,22 @@ struct SkillDetailPane: View {
                                 .fontWeight(.medium)
                         }
                         .foregroundStyle(colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
+                    } else if case .trackedExternal(let iconKey, let sourceRef, _, _, _, _) = model.originTier(for: skill) {
+                        HStack(spacing: 4) {
+                            if iconKey == "github" {
+                                BrandIconView(appKey: "github", size: 11.5)
+                            } else {
+                                Image(systemName: "shippingbox.fill")
+                                    .font(.system(size: 10.5))
+                            }
+                            Text(sourceRef?.isEmpty == false ? sourceRef! : (iconKey == "github" ? "GitHub" : "skills.sh"))
+                                .fontWeight(.medium)
+                        }
+                        .foregroundStyle(colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
                     } else if variants.count <= 1 {
-                        Text(skill.store.label)
+                        let fallbackLabel = model.builtInOrPluginSubtitle(for: skill)
+                            ?? (skill.store.key == "shared" ? "Local folder" : skill.store.label)
+                        Text(fallbackLabel)
                             .fontWeight(.medium)
                     }
                     Text("·")
@@ -462,7 +497,7 @@ struct SkillDetailPane: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
-                        .disabled(isUpdatingThis)
+                        .disabled(isUpdatingThis || !model.canEditSkillVersions)
                     }
                 }
                 .padding(12)
@@ -505,7 +540,7 @@ struct SkillDetailPane: View {
                     .buttonStyle(.borderedProminent)
                     .tint(Color.blue)
                     .controlSize(.regular)
-                    .disabled(isUpdatingThis)
+                    .disabled(isUpdatingThis || !model.canEditSkillVersions)
                 }
                 .padding(12)
                 .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -607,7 +642,7 @@ struct SkillDetailPane: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isUpdatingThis)
+                        .disabled(isUpdatingThis || !model.canEditSkillVersions)
                     } else {
                         Button(model.isCheckingSkillsShUpdates ? "Checking…" : "Check Updates") {
                             Task {
@@ -718,6 +753,7 @@ struct SkillDetailPane: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color.blue)
+                .disabled(!model.canEditSkillVersions)
             }
             .padding(18)
             .background(.bar)
@@ -811,8 +847,17 @@ struct SkillDetailPane: View {
 
     private var inspectorIconTooltip: String {
         let summary = versionSummary
+        if case .skillVault(let status) = model.originTier(for: skill) {
+            let label = model.displayOriginLabel(for: skill)
+            switch status {
+            case .synced(_, _, let ver): return "Synced via SkillVault (\(label) · \(ver))."
+            case .localDraft: return "Local edits ready to push to SkillVault (\(label))."
+            case .updateAvailable(_, _, _, let remote): return "SkillVault update \(remote) available from \(label)."
+            case .localUnsynced: break
+            }
+        }
         guard summary.isUpstreamTracked else {
-            return skill.store.label
+            return model.displayOriginLabel(for: skill)
         }
         let sourceName = summary.provenance.displaySourceName
         let repo = summary.provenance.sourceRef ?? sourceName
@@ -832,13 +877,15 @@ struct SkillDetailPane: View {
 
     private var skillIconBadge: some View {
         let summary = versionSummary
+        let originTier = model.originTier(for: skill)
         let isUpstream = summary.isUpstreamTracked
-        let upstreamIconKey = summary.provenance.iconAppKey ?? "skills.sh"
         let barCutoutColor = colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color(nsColor: .controlBackgroundColor)
 
         return ZStack(alignment: .bottomTrailing) {
             ZStack {
-                if isUpstream {
+                if case .skillVault = originTier {
+                    FlightNodeAppIconView(size: 44)
+                } else if case .trackedExternal(let trackedIconKey, _, _, _, _, _) = originTier {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(
                             LinearGradient(
@@ -852,28 +899,28 @@ struct SkillDetailPane: View {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                         )
-                    BrandIconView(appKey: upstreamIconKey, size: summary.isGitHubTracked ? 20 : 18)
+                    BrandIconView(appKey: trackedIconKey, size: trackedIconKey == "github" ? 20 : 18)
                         .foregroundStyle(.white)
                 } else {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.accentColor.gradient)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.065 : 0.055))
                         .frame(width: 44, height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.06), lineWidth: 1)
+                        )
                     if let appKey = skill.store.appKey {
-                        BrandIconView(appKey: appKey, size: 20)
-                            .foregroundStyle(.white)
-                    } else if repoInfo != nil || skill.store.key.hasPrefix("workspace:") {
-                        Image(systemName: "folder.fill")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(.white)
+                        BrandIconView(appKey: appKey, size: 19)
+                            .foregroundStyle(.secondary)
                     } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(.white)
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            if isUpstream {
+            if case .trackedExternal = originTier, isUpstream {
                 Group {
                     if summary.isForkedFromSkillsSh {
                         ZStack {
@@ -918,7 +965,7 @@ struct SkillDetailPane: View {
         )) {
             ForEach(variants) { variant in
                 let repo = ShelfHierarchyAnalyzer.skillRepoInfo(for: variant, apps: model.scanResult.apps, home: model.store.userHome)
-                Text(repo.map { "\($0.name) (\($0.scopeDir))" } ?? variant.store.label)
+                Text(repo.map { "\($0.name) (\($0.scopeDir))" } ?? model.displayOriginLabel(for: variant))
                     .tag(variant.id)
             }
         }
@@ -1162,7 +1209,11 @@ struct SkillDetailPane: View {
                     submitManualGitHubLink()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isLinkingManualGitHub || manualGitHubInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(
+                    isLinkingManualGitHub
+                        || !model.canEditSkillVersions
+                        || manualGitHubInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -1424,7 +1475,20 @@ struct SkillDetailPane: View {
 
                 Spacer()
 
-                let activeCount = model.skillAppEntries(for: skill).count { $0.enabled && $0.kind != .broken }
+                let projectActiveKeys: Set<String> = {
+                    guard let repo = repoInfo else { return [] }
+                    var keys = Set(repo.harnesses.map(\.harnessKey))
+                    if keys.contains("skills.sh") {
+                        keys.formUnion(HarnessCatalog.nativeSharedAgentsApps)
+                    }
+                    return keys
+                }()
+                let activeCount: Int = {
+                    if repoInfo != nil {
+                        return model.primaryHarnesses.count { projectActiveKeys.contains($0.key) }
+                    }
+                    return model.skillAppEntries(for: skill).count { $0.enabled && $0.kind != .broken }
+                }()
                 Text("\(activeCount) active")
                     .font(.system(size: 13.5))
                     .foregroundStyle(.secondary)
@@ -1504,7 +1568,13 @@ struct SkillDetailPane: View {
                     }
                 }
             } else if let repo = repoInfo {
-                let activeKeys = Set(repo.harnesses.map(\.harnessKey))
+                let activeKeys: Set<String> = {
+                    var keys = Set(repo.harnesses.map(\.harnessKey))
+                    if keys.contains("skills.sh") {
+                        keys.formUnion(HarnessCatalog.nativeSharedAgentsApps)
+                    }
+                    return keys
+                }()
                 Text("Controlled by \(repo.scopeDir)/ inside \(repo.path).")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
@@ -1741,7 +1811,12 @@ struct SkillDetailPane: View {
                     }
                     .disabled(!model.canEditSkillVersions)
                     Divider()
-                } else if !versionSummary.isUpstreamTracked && repoInfo == nil && skill.invalid != true {
+                } else if !versionSummary.isUpstreamTracked
+                    && model.vault.skillCloudStatus(for: skill) == .localUnsynced
+                    && repoInfo == nil
+                    && skill.invalid != true
+                    && !GitHubSkillMatcher.isBuiltInHarnessSkill(realPath: skill.realPath, storeKey: skill.store.key)
+                {
                     Button("Link to GitHub Repo…") {
                         manualGitHubInput = ""
                         manualGitHubError = nil
@@ -1791,12 +1866,21 @@ struct SkillDetailPane: View {
             .controlSize(.large)
 
             if let onClose {
-                Button("Done") {
-                    onClose()
+                let shouldCaptureCancel = model.pendingConfirmation == nil && !model.showingCommandK
+                if shouldCaptureCancel {
+                    Button("Done") {
+                        onClose()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Done") {
+                        onClose()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .keyboardShortcut(.cancelAction)
             }
         }
     }

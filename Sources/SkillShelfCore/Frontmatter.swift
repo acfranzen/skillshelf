@@ -85,26 +85,53 @@ public struct ParsedFrontmatter: Sendable {
 }
 
 public enum FrontmatterParser {
+    internal static func isFenceLine(_ line: String) -> Bool {
+        line.hasPrefix("---") && line.dropFirst(3).allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    internal static func splitFrontmatter(_ normalized: String) -> (yamlLines: [String], bodyLines: [String])? {
+        let allLines = normalized.components(separatedBy: "\n")
+        guard allLines.count >= 2, isFenceLine(allLines[0]) else {
+            return nil
+        }
+        guard let closeIdx = (1..<allLines.count).first(where: { isFenceLine(allLines[$0]) }) else {
+            return nil
+        }
+        let yamlLines = Array(allLines[1..<closeIdx])
+        let bodyLines = closeIdx + 1 < allLines.count ? Array(allLines[(closeIdx + 1)...]) : []
+        return (yamlLines, bodyLines)
+    }
+
+    internal static func isInlineEmptyMappingLine(_ line: String, key: String) -> Bool {
+        guard !line.hasPrefix(" "), !line.hasPrefix("\t") else { return false }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("\(key):") else { return false }
+        let rest = String(trimmed.dropFirst(key.count + 1)).trimmingCharacters(in: .whitespaces)
+        let compact = rest.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
+        return compact.isEmpty || compact == "{}" || compact == "null" || compact == "~"
+    }
+
+    public static func escapeYamlDoubleQuoted(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+    }
+
     public static func parse(_ content: String) -> ParsedFrontmatter {
         let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
-        guard normalized.hasPrefix("---\n") else {
+        guard let split = splitFrontmatter(normalized) else {
             return ParsedFrontmatter(data: [:], body: content)
         }
 
-        let afterOpening = normalized.dropFirst(4)
-        let closingRange = afterOpening.range(of: "\n---\n") ?? afterOpening.range(of: "\n---")
-        guard let range = closingRange else {
-            return ParsedFrontmatter(data: [:], body: content)
-        }
-
-        let rawYaml = String(afterOpening[..<range.lowerBound])
-        var body = String(afterOpening[range.upperBound...])
+        let lines = split.yamlLines
+        var body = split.bodyLines.joined(separator: "\n")
         if body.hasPrefix("\n") {
             body.removeFirst()
         }
 
         var data: [String: JSONValue] = [:]
-        let lines = rawYaml.components(separatedBy: "\n")
 
         enum BlockMode {
             case list
@@ -121,7 +148,12 @@ public enum FrontmatterParser {
         var mapBuffer: [String: JSONValue] = [:]
 
         func parseScalar(_ rawVal: String) -> JSONValue {
-            if (rawVal.hasPrefix("\"") && rawVal.hasSuffix("\"")) || (rawVal.hasPrefix("'") && rawVal.hasSuffix("'")) {
+            let compact = rawVal.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
+            if compact == "{}" {
+                return .object([:])
+            } else if compact == "[]" {
+                return .array([])
+            } else if (rawVal.hasPrefix("\"") && rawVal.hasSuffix("\"")) || (rawVal.hasPrefix("'") && rawVal.hasSuffix("'")) {
                 return .string(unquote(rawVal))
             } else if rawVal.lowercased() == "true" {
                 return .bool(true)
@@ -260,30 +292,23 @@ public enum FrontmatterParser {
         let usesCRLF = content.contains("\r\n")
         let newline = usesCRLF ? "\r\n" : "\n"
         let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
-        let escapedVersion = version.replacingOccurrences(of: "\"", with: "\\\"")
+        let escapedVersion = escapeYamlDoubleQuoted(version)
 
-        guard normalized.hasPrefix("---\n") else {
+        guard let split = splitFrontmatter(normalized) else {
             let block = "---\nmetadata:\n  version: \"\(escapedVersion)\"\n---\n\n"
             let combined = block + normalized
             return usesCRLF ? combined.replacingOccurrences(of: "\n", with: newline) : combined
         }
 
-        let afterOpening = normalized.dropFirst(4)
-        let closingRange = afterOpening.range(of: "\n---\n") ?? afterOpening.range(of: "\n---")
-        guard let range = closingRange else {
-            let block = "---\nmetadata:\n  version: \"\(escapedVersion)\"\n---\n\n"
-            let combined = block + normalized
-            return usesCRLF ? combined.replacingOccurrences(of: "\n", with: newline) : combined
-        }
-
-        let rawYaml = String(afterOpening[..<range.lowerBound])
-        let closingAndBody = String(afterOpening[range.lowerBound...])
-        var lines = rawYaml.components(separatedBy: "\n")
+        var lines = split.yamlLines
 
         if let metaIdx = lines.firstIndex(where: { line in
             !line.hasPrefix(" ") && !line.hasPrefix("\t") &&
             line.trimmingCharacters(in: .whitespaces).hasPrefix("metadata:")
         }) {
+            if isInlineEmptyMappingLine(lines[metaIdx], key: "metadata") {
+                lines[metaIdx] = "metadata:"
+            }
             var blockEnd = metaIdx + 1
             var foundVersionIdx: Int?
             var detectedIndent = "  "
@@ -321,7 +346,8 @@ public enum FrontmatterParser {
             lines.append("  version: \"\(escapedVersion)\"")
         }
 
-        let rebuilt = "---\n" + lines.joined(separator: "\n") + closingAndBody
+        let bodySuffix = split.bodyLines.isEmpty ? "" : "\n" + split.bodyLines.joined(separator: "\n")
+        let rebuilt = "---\n" + lines.joined(separator: "\n") + "\n---" + bodySuffix
         return usesCRLF ? rebuilt.replacingOccurrences(of: "\n", with: newline) : rebuilt
     }
 
@@ -342,8 +368,35 @@ public enum FrontmatterParser {
 
     private static func unquote(_ value: String) -> String {
         guard value.count >= 2 else { return value }
-        if (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
-            return String(value.dropFirst().dropLast())
+        if value.hasPrefix("\"") && value.hasSuffix("\"") {
+            let inner = String(value.dropFirst().dropLast())
+            var result = ""
+            result.reserveCapacity(inner.count)
+            var idx = inner.startIndex
+            while idx < inner.endIndex {
+                let ch = inner[idx]
+                if ch == "\\", inner.index(after: idx) < inner.endIndex {
+                    let nextIdx = inner.index(after: idx)
+                    switch inner[nextIdx] {
+                    case "\"": result.append("\"")
+                    case "\\": result.append("\\")
+                    case "n": result.append("\n")
+                    case "r": result.append("\r")
+                    case "t": result.append("\t")
+                    default:
+                        result.append(ch)
+                        result.append(inner[nextIdx])
+                    }
+                    idx = inner.index(after: nextIdx)
+                } else {
+                    result.append(ch)
+                    idx = inner.index(after: idx)
+                }
+            }
+            return result
+        }
+        if value.hasPrefix("'") && value.hasSuffix("'") {
+            return String(value.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
         }
         return value
     }

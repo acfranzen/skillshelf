@@ -2,31 +2,64 @@ import Foundation
 import CoreServices
 
 public final class FSEventsWatcher: @unchecked Sendable {
+    private final class CallbackContext: @unchecked Sendable {
+        weak var watcher: FSEventsWatcher?
+        init(_ watcher: FSEventsWatcher) {
+            self.watcher = watcher
+        }
+    }
+
+    private final class StreamState: @unchecked Sendable {
+        var streamRef: FSEventStreamRef?
+        var watchedPaths: [String] = []
+        var debounceWorkItem: DispatchWorkItem?
+        var suppressUntil: Date = .distantPast
+
+        func teardown() {
+            debounceWorkItem?.cancel()
+            debounceWorkItem = nil
+            if let stream = streamRef {
+                FSEventStreamStop(stream)
+                FSEventStreamInvalidate(stream)
+                FSEventStreamRelease(stream)
+                streamRef = nil
+            }
+            watchedPaths = []
+        }
+    }
+
+    private static let queueSpecificKey = DispatchSpecificKey<UInt8>()
     private let queue = DispatchQueue(label: "com.skillemetry.skillshelf.fsevents", qos: .utility)
-    private var streamRef: FSEventStreamRef?
-    private var watchedPaths: [String] = []
-    private var debounceWorkItem: DispatchWorkItem?
-    private var suppressUntil: Date = .distantPast
+    private let state = StreamState()
     private let onChanged: @Sendable ([String]) -> Void
 
     public init(onChanged: @escaping @Sendable ([String]) -> Void) {
         self.onChanged = onChanged
+        self.queue.setSpecific(key: Self.queueSpecificKey, value: 1)
     }
 
     deinit {
-        stopSync()
+        let stateToStop = state
+        if DispatchQueue.getSpecific(key: Self.queueSpecificKey) != nil {
+            stateToStop.teardown()
+        } else {
+            queue.sync {
+                stateToStop.teardown()
+            }
+        }
     }
 
     public func suppressNextEvents(for seconds: TimeInterval = 1.6) {
-        queue.async { [weak self] in
-            self?.suppressUntil = Date().addingTimeInterval(seconds)
+        let stateRef = state
+        queue.async {
+            stateRef.suppressUntil = Date().addingTimeInterval(seconds)
         }
     }
 
     private static let ignoredEventDirs: Set<String> = [
         "brain", ".system_generated", "logs", "tasks", "transcripts",
         "conversations", "history", "chat-history", "sessions",
-        "projects", "node_modules", ".git", ".next", ".cache", "cache",
+        "node_modules", ".git", ".next", ".cache", "cache",
         "caches", "cacheddata", "code cache", "gpucache", "dawncache",
         "blob_storage", ".tempmediastorage", ".user_uploaded",
         ".claude-worktrees", "worktrees", ".skillemetry"
@@ -38,8 +71,16 @@ public final class FSEventsWatcher: @unchecked Sendable {
     ]
 
     public static func isMeaningfulEventPath(_ path: String) -> Bool {
+        isMeaningfulEventPath(path, relativeTo: [])
+    }
+
+    public static func isMeaningfulEventPath(_ path: String, relativeTo watchedRoots: [String]) -> Bool {
         guard !path.isEmpty else { return false }
-        if path.contains("/.skillemetry/") || path.hasSuffix("/.skillemetry") || path.contains(".tmp.") {
+        let lowerPath = path.lowercased()
+        if lowerPath.contains("/.skillemetry/") || lowerPath.hasSuffix("/.skillemetry") || lowerPath.contains(".tmp.") {
+            return false
+        }
+        if lowerPath.contains("/.claude/projects/") || lowerPath.hasSuffix("/.claude/projects") {
             return false
         }
 
@@ -53,7 +94,35 @@ public final class FSEventsWatcher: @unchecked Sendable {
             return false
         }
 
-        for component in nsPath.pathComponents where component != "/" && component != "." {
+        let pathToInspect: String = {
+            guard !watchedRoots.isEmpty else { return path }
+            let normalizedEvent = URL(fileURLWithPath: path).standardizedFileURL.path
+            var bestMatchLength = 0
+            var relativeRemainder: String?
+            for root in watchedRoots {
+                let candidates = [
+                    URL(fileURLWithPath: root).standardizedFileURL.path,
+                    ShelfStore.resolveRealPath(root)
+                ]
+                for candidate in candidates {
+                    if normalizedEvent == candidate {
+                        return ""
+                    }
+                    let prefix = candidate.hasSuffix("/") ? candidate : candidate + "/"
+                    if normalizedEvent.hasPrefix(prefix), prefix.count > bestMatchLength {
+                        bestMatchLength = prefix.count
+                        relativeRemainder = String(normalizedEvent.dropFirst(prefix.count))
+                    }
+                }
+            }
+            return relativeRemainder ?? path
+        }()
+
+        if pathToInspect.isEmpty {
+            return true
+        }
+
+        for component in (pathToInspect as NSString).pathComponents where component != "/" && component != "." {
             if ignoredEventDirs.contains(component.lowercased()) {
                 return false
             }
@@ -77,24 +146,32 @@ public final class FSEventsWatcher: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self else { return }
-            if validPaths == self.watchedPaths, self.streamRef != nil {
+            if validPaths == self.state.watchedPaths, self.state.streamRef != nil {
                 return
             }
-            self.teardownStreamOnQueue()
+            self.state.teardown()
             guard !validPaths.isEmpty else { return }
-            self.watchedPaths = validPaths
+            self.state.watchedPaths = validPaths
 
+            let callbackBox = CallbackContext(self)
             var context = FSEventStreamContext(
                 version: 0,
-                info: Unmanaged.passUnretained(self).toOpaque(),
-                retain: nil,
-                release: nil,
+                info: Unmanaged.passUnretained(callbackBox).toOpaque(),
+                retain: { info in
+                    guard let info else { return nil }
+                    return UnsafeRawPointer(Unmanaged<CallbackContext>.fromOpaque(info).retain().toOpaque())
+                },
+                release: { info in
+                    guard let info else { return }
+                    Unmanaged<CallbackContext>.fromOpaque(info).release()
+                },
                 copyDescription: nil
             )
 
             let callback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPathsPtr, _, _ in
                 guard let info = clientCallBackInfo else { return }
-                let watcher = Unmanaged<FSEventsWatcher>.fromOpaque(info).takeUnretainedValue()
+                let box = Unmanaged<CallbackContext>.fromOpaque(info).takeUnretainedValue()
+                guard let watcher = box.watcher else { return }
                 let cfArray = Unmanaged<CFArray>.fromOpaque(eventPathsPtr).takeUnretainedValue()
                 let paths = (cfArray as? [String]) ?? []
                 watcher.handleRawEvents(paths.prefix(numEvents).map { $0 })
@@ -115,48 +192,35 @@ public final class FSEventsWatcher: @unchecked Sendable {
                 0.35,
                 flags
             ) else {
+                self.state.watchedPaths = []
                 return
             }
 
-            self.streamRef = stream
+            self.state.streamRef = stream
             FSEventStreamSetDispatchQueue(stream, self.queue)
             FSEventStreamStart(stream)
         }
     }
 
     public func stop() {
-        queue.async { [weak self] in
-            self?.teardownStreamOnQueue()
+        let stateRef = state
+        queue.async {
+            stateRef.teardown()
         }
-    }
-
-    private func stopSync() {
-        if let stream = streamRef {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-            streamRef = nil
-        }
-    }
-
-    private func teardownStreamOnQueue() {
-        debounceWorkItem?.cancel()
-        debounceWorkItem = nil
-        stopSync()
-        watchedPaths = []
     }
 
     private func handleRawEvents(_ rawPaths: [String]) {
-        guard Date() >= suppressUntil else { return }
-        let meaningful = rawPaths.filter { Self.isMeaningfulEventPath($0) }
+        guard Date() >= state.suppressUntil else { return }
+        let roots = state.watchedPaths
+        let meaningful = rawPaths.filter { Self.isMeaningfulEventPath($0, relativeTo: roots) }
         guard !meaningful.isEmpty else { return }
 
-        debounceWorkItem?.cancel()
+        state.debounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, Date() >= self.suppressUntil else { return }
+            guard let self, Date() >= self.state.suppressUntil else { return }
             self.onChanged(meaningful)
         }
-        debounceWorkItem = work
+        state.debounceWorkItem = work
         queue.asyncAfter(deadline: .now() + 0.75, execute: work)
     }
 }

@@ -218,7 +218,7 @@ struct MenuBarPopoverView: View {
     }
 
     private func openSkillInFullWindow(_ skill: Skill) {
-        if model.sidebarSelection == .attention {
+        if model.sidebarSelection == .attention || model.sidebarSelection == .discover {
             model.sidebarSelection = .all
         }
         model.selectedSkillId = skill.id
@@ -370,7 +370,7 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
-                Text(skill.store.label)
+                Text(model.displayOriginLabel(for: skill))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -571,7 +571,7 @@ struct MenuBarPopoverView: View {
                     Text(skill.name)
                         .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
-                    Text("\(skill.store.label) · \(lineCount) line\(lineCount == 1 ? "" : "s")")
+                    Text("\(model.displayOriginLabel(for: skill)) · \(lineCount) line\(lineCount == 1 ? "" : "s")")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

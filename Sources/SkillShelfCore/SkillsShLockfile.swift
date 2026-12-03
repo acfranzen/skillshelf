@@ -352,9 +352,9 @@ public struct SkillsShClient: Sendable {
             proc.standardOutput = pipe
             proc.standardError = FileHandle.nullDevice
             guard (try? proc.run()) != nil else { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             let trimmed = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return (trimmed?.isEmpty == false) ? trimmed : nil
         }
@@ -405,11 +405,13 @@ public struct SkillsShClient: Sendable {
         var lockEntry: SkillsShLockEntry?
 
         var skillFolderPath: String {
-            guard let skillPath else { return "" }
+            guard let skillPath, !skillPath.isEmpty else { return "" }
             let trimmed = skillPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if trimmed == "SKILL.md" || trimmed.isEmpty { return "" }
-            let dir = (trimmed as NSString).deletingLastPathComponent
-            return dir == "." ? "" : dir
+            if trimmed.isEmpty || trimmed.caseInsensitiveCompare("SKILL.md") == .orderedSame { return "" }
+            if trimmed.lowercased().hasSuffix("/skill.md") {
+                return String(trimmed.dropLast("/SKILL.md".count))
+            }
+            return trimmed
         }
     }
 
@@ -596,7 +598,8 @@ public struct SkillsShClient: Sendable {
                     return currentLock.skills[result.slug] == target.lockEntry
                 case .github:
                     return currentIndex.skills[lower]?.provenance.kind == .github
-                        && currentIndex.skills[lower]?.provenance.sourceRef == target.source
+                        && currentIndex.skills[lower]?.provenance.sourceRef
+                            .flatMap(Self.normalizeGitHubRepoSlug) == target.source
                 default:
                     return false
                 }
@@ -690,7 +693,16 @@ public struct SkillsShClient: Sendable {
             throw SkillsShError.notManagedBySkillsSh(slug)
         }
         let repo = target.repo
-        let remotePath = target.skillPath?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? "SKILL.md"
+        let rawSkillPath = target.skillPath?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        let remotePath: String
+        if rawSkillPath.isEmpty {
+            remotePath = "SKILL.md"
+        } else if rawSkillPath.caseInsensitiveCompare("SKILL.md") == .orderedSame
+            || rawSkillPath.lowercased().hasSuffix("/skill.md") {
+            remotePath = rawSkillPath
+        } else {
+            remotePath = "\(rawSkillPath)/SKILL.md"
+        }
         guard let encodedPath = remotePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let rawUrl = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/\(encodedPath)")
         else {
@@ -758,13 +770,21 @@ public struct SkillsShClient: Sendable {
         let preHash = SkillScanner.computeDirectoryFingerprint(at: resolvedDir).contentHash
         var updatedViaNpx = false
 
-        if target.kind == .skillsSh, !resetFork, let npxPath = findNpxExecutable() {
+        let agentsSkillsRoot = ShelfStore.resolveRealPath(
+            (store.userHome as NSString).appendingPathComponent(".agents/skills")
+        )
+        let skillDirParent = ShelfStore.resolveRealPath((resolvedDir as NSString).deletingLastPathComponent)
+        let isInsideAgentsSkills = skillDirParent == agentsSkillsRoot
+            || skillDirParent.hasPrefix(agentsSkillsRoot + "/")
+
+        if target.kind == .skillsSh, !resetFork, isInsideAgentsSkills, let npxPath = findNpxExecutable() {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: npxPath)
             proc.arguments = ["-y", "skills", "update", slug]
             var env = ProcessInfo.processInfo.environment
             let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
             env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
+            env["HOME"] = store.userHome
             proc.environment = env
             proc.standardError = FileHandle.nullDevice
             proc.standardOutput = FileHandle.nullDevice
@@ -816,19 +836,8 @@ public struct SkillsShClient: Sendable {
                 try ZipArchiveWriter.writeDataAtomically(data, to: stagedPath)
             }
 
-            // Replace directory contents in place so symlinks pointing to `resolvedDir` remain valid.
-            try fm.createDirectory(atPath: resolvedDir, withIntermediateDirectories: true)
-            let existingItems = try fm.contentsOfDirectory(atPath: resolvedDir)
-            for item in existingItems {
-                let itemPath = (resolvedDir as NSString).appendingPathComponent(item)
-                try fm.removeItem(atPath: itemPath)
-            }
-            let stagedItems = try fm.contentsOfDirectory(atPath: tempStage)
-            for item in stagedItems {
-                let src = (tempStage as NSString).appendingPathComponent(item)
-                let dst = (resolvedDir as NSString).appendingPathComponent(item)
-                try fm.copyItem(atPath: src, toPath: dst)
-            }
+            // Replace directory contents in place (preserving `.git` and symlinks pointing to `resolvedDir`)
+            try ShelfStore.replaceDirectoryContentsAtomically(at: resolvedDir, withStagedDirectory: tempStage)
 
             if let newSha = folder.isEmpty ? snapshot.treeHashes["__ROOT__"] : snapshot.treeHashes[folder] {
                 resolvedUpstreamSha = newSha
@@ -1415,18 +1424,7 @@ public struct SkillsShClient: Sendable {
             throw SkillsShError.networkFailed("Well-known skill bundle from \(domain) is missing SKILL.md.")
         }
 
-        try fm.createDirectory(atPath: destinationDir, withIntermediateDirectories: true)
-        let existingItems = try fm.contentsOfDirectory(atPath: destinationDir)
-        for item in existingItems {
-            try fm.removeItem(atPath: (destinationDir as NSString).appendingPathComponent(item))
-        }
-        let stagedItems = try fm.contentsOfDirectory(atPath: tempStage)
-        for item in stagedItems {
-            try fm.copyItem(
-                atPath: (tempStage as NSString).appendingPathComponent(item),
-                toPath: (destinationDir as NSString).appendingPathComponent(item)
-            )
-        }
+        try ShelfStore.replaceDirectoryContentsAtomically(at: destinationDir, withStagedDirectory: tempStage)
         return ".well-known/skills/\(entry.name)/SKILL.md"
     }
 
@@ -1498,19 +1496,8 @@ public struct SkillsShClient: Sendable {
             try ZipArchiveWriter.writeDataAtomically(data, to: stagedPath)
         }
 
-        // Replace directory contents in place so any existing symlinks to `destinationDir` remain valid.
-        try fm.createDirectory(atPath: destinationDir, withIntermediateDirectories: true)
-        let existingItems = try fm.contentsOfDirectory(atPath: destinationDir)
-        for item in existingItems {
-            let itemPath = (destinationDir as NSString).appendingPathComponent(item)
-            try fm.removeItem(atPath: itemPath)
-        }
-        let stagedItems = try fm.contentsOfDirectory(atPath: tempStage)
-        for item in stagedItems {
-            let src = (tempStage as NSString).appendingPathComponent(item)
-            let dst = (destinationDir as NSString).appendingPathComponent(item)
-            try fm.copyItem(atPath: src, toPath: dst)
-        }
+        // Replace directory contents in place (preserving `.git`, removing broken symlinks, and rolling back on error)
+        try ShelfStore.replaceDirectoryContentsAtomically(at: destinationDir, withStagedDirectory: tempStage)
     }
 
     private func installViaNpx(source: String, skillId: String) async -> Bool {
@@ -1521,6 +1508,7 @@ public struct SkillsShClient: Sendable {
         var env = ProcessInfo.processInfo.environment
         let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         env["PATH"] = env["PATH"].map { "\($0):\(extraPath)" } ?? extraPath
+        env["HOME"] = store.userHome
         proc.environment = env
         proc.standardError = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
@@ -1588,7 +1576,7 @@ public struct SkillsShClient: Sendable {
         return linked
     }
 
-    private func upsertLockfileEntry(
+    func upsertLockfileEntry(
         slug: String,
         source: String,
         sourceType: String,
@@ -1651,8 +1639,12 @@ public struct SkillsShClient: Sendable {
             }
             var sha: String
             var tree: [TreeItem]
+            var truncated: Bool?
         }
         let decoded = try JSONDecoder().decode(TreeResponse.self, from: data)
+        if decoded.truncated == true {
+            throw SkillsShError.networkFailed("GitHub repository tree for \(repo) was truncated.")
+        }
         var map: [String: String] = ["__ROOT__": decoded.sha]
         var blobs: [String] = []
         var blobHashes: [String: String] = [:]

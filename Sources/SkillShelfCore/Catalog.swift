@@ -110,6 +110,15 @@ public enum HarnessCatalog {
         "trash", ".trash", ".claude-worktrees", "worktrees"
     ]
 
+    public static func isAlwaysIgnoredEntry(_ name: String) -> Bool {
+        name == ".DS_Store" || name == "__MACOSX" || name == ".git"
+    }
+
+    public static func isIgnoredEntry(_ name: String, isDirectory: Bool) -> Bool {
+        if isAlwaysIgnoredEntry(name) { return true }
+        return isDirectory && isIgnoredDir(name)
+    }
+
     public static func isIgnoredDir(_ dirName: String) -> Bool {
         let lower = dirName.lowercased()
         if ignoredDirNames.contains(lower) { return true }
@@ -152,7 +161,7 @@ public enum HarnessCatalog {
             return SkillStore(key: "kiro-home", label: "Kiro folder", path: "~/.kiro/skills", category: .app, appKey: "kiro")
         }
         if parent == "\(h)/.cursor/skills" || parent == "\(h)/.cursor/skills-cursor" ||
-            parent.contains("/.cursor/skills") || parent.contains("/.cursor/skills-cursor") {
+            parent.hasPrefix("\(h)/.cursor/skills/") || parent.hasPrefix("\(h)/.cursor/skills-cursor/") {
             return SkillStore(key: "cursor-home", label: "Cursor folder", path: "~/.cursor/skills", category: .app, appKey: "cursor")
         }
         if parent == "\(h)/.gemini/skills" || parent == "\(h)/.gemini/config/skills" ||

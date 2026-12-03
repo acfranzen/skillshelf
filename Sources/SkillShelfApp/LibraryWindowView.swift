@@ -15,6 +15,7 @@ struct LibraryWindowView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var cardsScroll = BrowserScrollOffset()
     @State private var listScroll = BrowserScrollOffset()
+    @State private var showingCloudPopover: Bool = false
 
     private var isInspectorOverlayPresented: Bool {
         model.isInspectorPresented && model.selectedSkill != nil
@@ -42,6 +43,9 @@ struct LibraryWindowView: View {
             .navigationTitle(model.navigationHeadline.title)
             .navigationSubtitle(model.navigationHeadline.subtitle)
             .toolbar { windowToolbarContent }
+            .task {
+                await model.vault.refreshStatus(onlyIfMissingProfile: true)
+            }
         }
         // In-window GPU-composited modal overlays (replaces macOS AppKit `.sheet()` slow linear fade/scale)
         .overlay {
@@ -56,6 +60,7 @@ struct LibraryWindowView: View {
                         SkillDetailPane(model: model, skill: skill) {
                             model.isInspectorPresented = false
                         }
+                        .id(skill.id)
                     }
                 }
             }
@@ -65,13 +70,19 @@ struct LibraryWindowView: View {
                 isPresented: model.showingSkillSetSheet,
                 maxWidth: 580,
                 maxHeight: 620,
-                onDismiss: { model.showingSkillSetSheet = false }
+                onDismiss: {
+                    model.showingSkillSetSheet = false
+                    model.initialSlugsForNewSet = []
+                }
             ) {
                 SkillSetModalSheet(
                     model: model,
                     existing: model.editingSkillSet,
                     initialSlugs: model.initialSlugsForNewSet,
-                    onDismiss: { model.showingSkillSetSheet = false }
+                    onDismiss: {
+                        model.showingSkillSetSheet = false
+                        model.initialSlugsForNewSet = []
+                    }
                 )
             }
         }
@@ -152,6 +163,14 @@ struct LibraryWindowView: View {
                 )
             }
         }
+        .sheet(
+            item: Binding(
+                get: { model.vault.activeConflict },
+                set: { model.vault.activeConflict = $0 }
+            )
+        ) { conflict in
+            VaultConflictResolutionSheet(vault: model.vault, conflict: conflict)
+        }
     }
 
     var sidebarList: some View {
@@ -224,6 +243,10 @@ struct LibraryWindowView: View {
                 Label("Add", systemImage: "plus")
             }
             .help("Add a Skill Set, Harness, or Watch Folder")
+        }
+
+        ToolbarItem(placement: .automatic) {
+            VaultToolbarStatusButton(model: model, isPresented: $showingCloudPopover)
         }
     }
 }
@@ -453,6 +476,19 @@ private struct LibraryBrowserPane: View {
 
     @ViewBuilder
     private var statusBannersBar: some View {
+        if case .app(let appKey, _) = model.sidebarSelection,
+           HarnessCatalog.cloudExportHarnessKeys.contains(appKey) {
+            CloudHarnessConnectCard(
+                vault: model.vault,
+                harnessKey: appKey,
+                harnessLabel: HarnessCatalog.appLabel(for: appKey)
+            )
+            Divider()
+        } else if model.sidebarSelection == .all && !model.vault.isSignedIn && !model.vault.setupBannerDismissed {
+            VaultSetupBanner(vault: model.vault)
+            Divider()
+        }
+
         if let progress = model.syncProgress ?? model.pendingMutation ?? (model.revealingSkillZipID == nil ? model.exportProgress : nil) {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -727,11 +763,10 @@ private struct LibraryBrowserPane: View {
         let isSelectedForBatch = model.selectedSkillSlugs.contains(skill.slug)
         let versionSummary = model.cachedVersionSummary(for: skill)
         let isUpstreamOrigin = versionSummary?.isUpstreamTracked == true
-        let upstreamIconKey = versionSummary?.provenance.iconAppKey ?? "skills.sh"
+        let rowOriginTier = model.originTier(for: skill)
         let subtitleBase: String = {
             if let repo = repoInfo { return repo.path }
-            if isUpstreamOrigin, let src = versionSummary?.provenance.sourceRef, !src.isEmpty { return src }
-            return skill.store.label
+            return model.displayOriginLabel(for: skill)
         }()
         let subtitle = locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase
         let rowCutoutColor = isSelected ? Color.accentColor : Color(nsColor: .controlBackgroundColor)
@@ -757,7 +792,10 @@ private struct LibraryBrowserPane: View {
                 HStack(spacing: 12) {
                     ZStack(alignment: .bottomTrailing) {
                         ZStack {
-                            if isUpstreamOrigin {
+                            if case .skillVault = rowOriginTier {
+                                FlightNodeAppIconView(size: 32)
+                                    .opacity(isOn ? 1.0 : 0.55)
+                            } else if case .trackedExternal(let trackedIconKey, _, _, _, _, _) = rowOriginTier {
                                 RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                                     .fill(
                                         isOn
@@ -767,7 +805,9 @@ private struct LibraryBrowserPane: View {
                                                 endPoint: .bottom
                                             )
                                             : LinearGradient(
-                                                colors: [Color.secondary.opacity(0.14), Color.secondary.opacity(0.12)],
+                                                colors: isSelected
+                                                    ? [Color.white.opacity(0.22), Color.white.opacity(0.16)]
+                                                    : [Color.secondary.opacity(0.14), Color.secondary.opacity(0.12)],
                                                 startPoint: .top,
                                                 endPoint: .bottom
                                             )
@@ -775,27 +815,27 @@ private struct LibraryBrowserPane: View {
                                     .frame(width: 32, height: 32)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                                            .strokeBorder(Color.white.opacity(isOn ? 0.14 : 0.06), lineWidth: 1)
+                                            .strokeBorder(Color.white.opacity(isOn || isSelected ? 0.18 : 0.06), lineWidth: 1)
                                     )
-                                BrandIconView(appKey: upstreamIconKey, size: versionSummary?.isGitHubTracked == true ? 16 : 14)
-                                    .foregroundStyle(isOn ? .white : .secondary)
+                                BrandIconView(appKey: trackedIconKey, size: trackedIconKey == "github" ? 16 : 14)
+                                    .foregroundStyle(isOn || isSelected ? .white : .secondary)
                             } else {
                                 RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                                    .fill(isOn ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10))
+                                    .fill(isSelected ? Color.white.opacity(0.20) : Color.primary.opacity(0.06))
                                     .frame(width: 32, height: 32)
 
                                 if let appKey = skill.store.appKey {
                                     BrandIconView(appKey: appKey, size: 16)
-                                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+                                        .foregroundStyle(isSelected ? Color.white : Color.secondary)
                                 } else {
-                                    Image(systemName: repoInfo != nil ? "folder.fill" : "sparkles")
-                                        .font(.system(size: 14.5, weight: .medium))
-                                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(isSelected ? Color.white : Color.secondary)
                                 }
                             }
                         }
 
-                        if let summary = versionSummary, isUpstreamOrigin {
+                        if case .trackedExternal = rowOriginTier, let summary = versionSummary, isUpstreamOrigin {
                             Group {
                                 if summary.isForkedFromSkillsSh {
                                     ZStack {
@@ -861,26 +901,28 @@ private struct LibraryBrowserPane: View {
 
             if model.isSkillMutationPending(skill) { SkillMutationProgress() }
 
-            Toggle(
-                "Enable \(skill.name)",
-                isOn: Binding(
-                    get: { hasActiveApp },
-                    set: { _ in model.requestToggleSkillMaster(skill) }
+            if repoInfo == nil {
+                Toggle(
+                    "Enable \(skill.name)",
+                    isOn: Binding(
+                        get: { hasActiveApp },
+                        set: { _ in model.requestToggleSkillMaster(skill) }
+                    )
                 )
-            )
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(!model.canMutateLibrary)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!model.canMutateLibrary)
+            }
         }
         .padding(.vertical, 4)
         .contextMenu {
-            skillContextMenu(skill)
+            skillContextMenu(skill, isProjectScoped: repoInfo != nil)
         }
     }
 
     @ViewBuilder
-    fileprivate func skillContextMenu(_ skill: Skill) -> some View {
+    fileprivate func skillContextMenu(_ skill: Skill, isProjectScoped: Bool = false) -> some View {
         Button("Inspect Skill") {
             model.selectedSkillId = skill.id
             model.isInspectorPresented = true
@@ -890,13 +932,15 @@ private struct LibraryBrowserPane: View {
         Button("Open SKILL.md") { model.store.openInDefaultEditor(skill.realPath) }
         Button("Copy Prompt") { model.copyToPasteboard(skill.prompt, label: "Prompt") }
         Button("Copy Path") { model.copyToPasteboard(PathUtils.toTilde(skill.realPath, home: model.store.userHome), label: "Path") }
-        Divider()
-        ForEach(model.primaryHarnesses.prefix(8)) { app in
-            let enabled = model.isSkillEnabled(skill, in: app.key)
-            Button("\(enabled ? "Disable" : "Enable") in \(app.label)") {
-                model.requestToggleSkillApp(skill, appKey: app.key)
+        if !isProjectScoped {
+            Divider()
+            ForEach(model.primaryHarnesses.prefix(8)) { app in
+                let enabled = model.isSkillEnabled(skill, in: app.key)
+                Button("\(enabled ? "Disable" : "Enable") in \(app.label)") {
+                    model.requestToggleSkillApp(skill, appKey: app.key)
+                }
+                .disabled(!model.canMutateLibrary)
             }
-            .disabled(!model.canMutateLibrary)
         }
         Divider()
         Button("Delete Skill…", role: .destructive) {
@@ -1136,6 +1180,17 @@ private struct NativePackCard: View {
 
 // MARK: - Native Apple Shortcuts-Style Skill Card (Spacious 3-Column Web-Matched Card)
 
+private struct CardSurfacePressButtonStyle: ButtonStyle {
+    @Binding var isPressed: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed) { _, pressed in
+                isPressed = pressed
+            }
+    }
+}
+
 private struct NativeSkillCard: View {
     @Bindable var model: AppModel
     let skill: Skill
@@ -1146,7 +1201,23 @@ private struct NativeSkillCard: View {
     let repoInfo: SkillRepoInfo?
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
+    @State private var isCardPressed: Bool = false
+    @State private var isAddHovering: Bool = false
+    @State private var isAddingToVault: Bool = false
+
+    private var footerPillTransition: AnyTransition {
+        reduceMotion
+            ? .opacity
+            : .opacity.combined(with: .scale(scale: 0.95, anchor: .trailing))
+    }
+
+    private var footerPillAnimation: Animation {
+        reduceMotion
+            ? .easeOut(duration: SkillemetryMotion.reducedMotionFadeDuration)
+            : SkillemetryMotion.easeOut(duration: 0.16)
+    }
 
     private var hasActiveApp: Bool {
         model.isSkillMasterEnabled(skill)
@@ -1168,13 +1239,65 @@ private struct NativeSkillCard: View {
         model.cachedVersionSummary(for: skill)
     }
 
+    private var originTier: SkillOriginTier {
+        model.originTier(for: skill)
+    }
+
+    private var isVaultSkill: Bool {
+        if case .skillVault = originTier { return true }
+        return false
+    }
+
+    private var isManagedCard: Bool {
+        originTier.isManaged
+    }
+
     private var isUpstreamOrigin: Bool {
         versionSummary?.isUpstreamTracked == true
     }
 
+    private var canAddToVaultFromCard: Bool {
+        if case .unsavedLocal = originTier {
+            return model.canAddLocalSkillToVault(skill)
+        }
+        return false
+    }
+
+    private var hasInteractiveFooterAction: Bool {
+        switch originTier {
+        case .skillVault(.updateAvailable), .skillVault(.localDraft):
+            return true
+        case .trackedExternal(_, _, let isCloud, let hasUpdate, let entryId, _):
+            return isCloud && hasUpdate && entryId != nil
+        case .unsavedLocal:
+            return model.canAddLocalSkillToVault(skill)
+        default:
+            return false
+        }
+    }
+
+    private var hasFooterOriginPill: Bool {
+        originTier.isManaged || model.canAddLocalSkillToVault(skill)
+    }
+
     private var iconTileTooltip: String {
+        if case .skillVault(let status) = originTier {
+            switch status {
+            case .synced(let ns, _, let label):
+                let repo = model.vault.displayRepoOrNamespace(for: ns)
+                return "Synced via SkillVault (\(repo) · \(label))."
+            case .localDraft(let ns, _, _):
+                let repo = model.vault.displayRepoOrNamespace(for: ns)
+                return "Local edit ready to push to SkillVault (\(repo))."
+            case .updateAvailable(let ns, _, _, let remote):
+                let repo = model.vault.displayRepoOrNamespace(for: ns)
+                return "SkillVault update \(remote) available from \(repo)."
+            case .localUnsynced:
+                break
+            }
+        }
         guard let summary = versionSummary, summary.isUpstreamTracked else {
-            return skill.store.label
+            return model.isUnsavedLocalSkill(skill) ? "Unsaved local folder" : skill.store.label
         }
         let sourceName = summary.provenance.displaySourceName
         let repo = summary.provenance.sourceRef ?? sourceName
@@ -1194,10 +1317,12 @@ private struct NativeSkillCard: View {
 
     @ViewBuilder
     private var iconTileView: some View {
-        let upstreamIconKey = versionSummary?.provenance.iconAppKey ?? "skills.sh"
         ZStack(alignment: .bottomTrailing) {
             ZStack {
-                if isUpstreamOrigin {
+                if isVaultSkill {
+                    FlightNodeAppIconView(size: 44)
+                        .opacity(isOn ? 1.0 : 0.55)
+                } else if case .trackedExternal(let trackedIconKey, _, _, _, _, _) = originTier {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(
                             isOn
@@ -1218,25 +1343,29 @@ private struct NativeSkillCard: View {
                                 .strokeBorder(Color.white.opacity(isOn ? 0.14 : 0.06), lineWidth: 1)
                         )
 
-                    BrandIconView(appKey: upstreamIconKey, size: versionSummary?.isGitHubTracked == true ? 20 : 18)
+                    BrandIconView(appKey: trackedIconKey, size: trackedIconKey == "github" ? 20 : 18)
                         .foregroundStyle(isOn ? .white : .secondary)
                 } else {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(isOn ? Color.accentColor.gradient : Color.secondary.opacity(0.18).gradient)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.065 : 0.055))
                         .frame(width: 44, height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.06), lineWidth: 1)
+                        )
 
                     if let appKey = skill.store.appKey {
                         BrandIconView(appKey: appKey, size: 19)
-                            .foregroundStyle(isOn ? .white : .secondary)
+                            .foregroundStyle(.secondary)
                     } else {
-                        Image(systemName: repoInfo != nil ? "folder.fill" : "sparkles")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(isOn ? .white : .secondary)
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            if let summary = versionSummary, summary.isUpstreamTracked {
+            if !isVaultSkill, let summary = versionSummary, summary.isUpstreamTracked {
                 skillsShMiniBadge(summary: summary)
                     .offset(x: 4, y: 4)
             }
@@ -1280,7 +1409,7 @@ private struct NativeSkillCard: View {
     }
 
     private var githubMatchCandidate: GitHubRepoCandidate? {
-        guard !isUpstreamOrigin, repoInfo == nil, skill.invalid != true else { return nil }
+        guard !isVaultSkill, !isUpstreamOrigin, repoInfo == nil, skill.invalid != true else { return nil }
         return model.gitHubSuggestion(for: skill)
     }
 
@@ -1353,13 +1482,23 @@ private struct NativeSkillCard: View {
                     .padding(24)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(TactilePressButtonStyle(pressedScale: 1))
+            .buttonStyle(CardSurfacePressButtonStyle(isPressed: $isCardPressed))
             .accessibilityLabel("Inspect \(skill.name)")
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .overlay(alignment: .topTrailing) {
                 cardControls
                     .frame(height: 44)
                     .padding(24)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                ZStack(alignment: .bottomTrailing) {
+                    if hasInteractiveFooterAction {
+                        footerActionButton
+                            .padding(24)
+                            .transition(footerPillTransition)
+                    }
+                }
+                .animation(footerPillAnimation, value: hasInteractiveFooterAction)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -1370,12 +1509,19 @@ private struct NativeSkillCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(
-                    isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.18 : 0.08),
+                    cardBorderColor,
                     lineWidth: isSelected ? 2 : 1
                 )
         )
-        .shadow(color: colorScheme == .light ? .black.opacity(0.04) : .clear, radius: 7, y: 2)
+        .shadow(
+            color: colorScheme == .light ? .black.opacity(isManagedCard ? 0.055 : 0.025) : .clear,
+            radius: isManagedCard ? 8 : 4,
+            y: 2
+        )
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .scaleEffect(isCardPressed && !reduceMotion ? 0.985 : 1.0)
+        .opacity(isCardPressed ? 0.94 : 1.0)
+        .animation(isCardPressed ? nil : SkillemetryMotion.press, value: isCardPressed)
         .onHover { hovering in
             withAnimation(SkillemetryMotion.hover) {
                 isHovered = hovering
@@ -1417,7 +1563,7 @@ private struct NativeSkillCard: View {
                 )
                 .labelsHidden()
                 .fixedSize()
-            } else {
+            } else if repoInfo == nil {
                 if isMutationPending { SkillMutationProgress() }
                 Toggle(
                     "Enable \(skill.name)",
@@ -1477,8 +1623,21 @@ private struct NativeSkillCard: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(hasDrift ? Color.orange : Color.secondary)
                         }
-                    } else if let sourceRef = versionSummary?.provenance.sourceRef,
-                              versionSummary?.isUpstreamTracked == true,
+                    } else if case .skillVault(let status) = originTier {
+                        let vaultLabel: String = {
+                            switch status {
+                            case .synced(let ns, _, _), .localDraft(let ns, _, _), .updateAvailable(let ns, _, _, _):
+                                return model.vault.displayRepoOrNamespace(for: ns)
+                            case .localUnsynced:
+                                return "SkillVault"
+                            }
+                        }()
+                        let fullLabel = model.builtInOrPluginSubtitle(for: skill).map { "\(vaultLabel) · \($0)" } ?? vaultLabel
+                        Text(fullLabel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if case .trackedExternal(_, let sourceRef?, _, _, _, _) = originTier,
                               !sourceRef.isEmpty {
                         Text(sourceRef)
                             .font(.system(size: 12.5, weight: .medium))
@@ -1487,6 +1646,16 @@ private struct NativeSkillCard: View {
                                     ? (colorScheme == .dark ? Color(red: 0.84, green: 0.56, blue: 1.0) : Color.purple)
                                     : (colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
                             )
+                            .lineLimit(1)
+                    } else if let originSubtitle = model.builtInOrPluginSubtitle(for: skill) {
+                        Text(originSubtitle)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if model.isUnsavedLocalSkill(skill) {
+                        Text("Local folder")
+                            .font(.system(size: 12.5, weight: .regular))
+                            .foregroundStyle(.tertiary)
                             .lineLimit(1)
                     }
                 }
@@ -1506,14 +1675,23 @@ private struct NativeSkillCard: View {
                 .lineLimit(3)
                 .frame(maxWidth: .infinity, minHeight: 62, alignment: .topLeading)
 
-            // Clean Footer: Active Harness Badges Only (matching Web card layout, zero pill truncation)
+            // Footer: Active Harness Badges + Origin Status Pill (Variant 5: Icon + Pill)
             HStack(spacing: 7) {
                 if activeHarnesses.isEmpty {
                     Text("Inactive")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(.tertiary)
                 } else {
-                    let visibleCount = activeHarnesses.count > 3 ? 3 : activeHarnesses.count
+                    let isWideCopyPill = canAddToVaultFromCard && model.builtInOrPluginSubtitle(for: skill) != nil
+                    let twoHarnessCharCount = activeHarnesses.prefix(2).reduce(0) { $0 + $1.label.count }
+                    let maxPills: Int = {
+                        if !hasFooterOriginPill { return 3 }
+                        if (canAddToVaultFromCard && twoHarnessCharCount > 17) || (isWideCopyPill && activeHarnesses.count > 1) {
+                            return 1
+                        }
+                        return 2
+                    }()
+                    let visibleCount = min(activeHarnesses.count, maxPills)
                     ForEach(Array(activeHarnesses.prefix(visibleCount))) { h in
                         HStack(spacing: 5.5) {
                             BrandIconView(appKey: h.harnessKey, size: 12.5)
@@ -1544,16 +1722,261 @@ private struct NativeSkillCard: View {
                     }
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
+
+                Group {
+                    if hasInteractiveFooterAction {
+                        // Reserve space for the sibling interactive action pill overlay so harness badges never collide.
+                        let reservedWidth: CGFloat = {
+                            if canAddToVaultFromCard {
+                                return model.builtInOrPluginSubtitle(for: skill) != nil ? 116 : 108
+                            }
+                            return 78
+                        }()
+                        Color.clear.frame(width: reservedWidth, height: 24)
+                    } else if hasFooterOriginPill {
+                        footerStaticPill
+                            .transition(footerPillTransition)
+                    }
+                }
+                .animation(footerPillAnimation, value: hasFooterOriginPill)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var footerStaticPill: some View {
+        let skyTint = colorScheme == .dark
+            ? Color(red: 0.44, green: 0.78, blue: 1.0)
+            : Color(red: 0.04, green: 0.44, blue: 0.88)
+
+        switch originTier {
+        case .skillVault(.synced(_, _, let label)):
+            HStack(spacing: 4.5) {
+                FlightNodeGlyph(size: 11, color: skyTint)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(skyTint)
+            }
+            .fixedSize()
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color(red: 0.04, green: 0.52, blue: 1.0).opacity(colorScheme == .dark ? 0.16 : 0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color(red: 0.04, green: 0.52, blue: 1.0).opacity(colorScheme == .dark ? 0.28 : 0.22), lineWidth: 1)
+            )
+
+        case .trackedExternal(let trackedIconKey, _, let isCloudProfile, _, _, _):
+            HStack(spacing: 4.5) {
+                BrandIconView(appKey: trackedIconKey, size: 10.5)
+                    .foregroundStyle(isCloudProfile ? skyTint : Color.primary.opacity(0.75))
+                Text(isCloudProfile ? "Synced" : "Tracked")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isCloudProfile ? skyTint : Color.primary.opacity(0.78))
+            }
+            .fixedSize()
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isCloudProfile
+                            ? Color(red: 0.04, green: 0.52, blue: 1.0).opacity(colorScheme == .dark ? 0.16 : 0.10)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.075 : 0.055)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        isCloudProfile
+                            ? Color(red: 0.04, green: 0.52, blue: 1.0).opacity(colorScheme == .dark ? 0.28 : 0.22)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.10),
+                        lineWidth: 1
+                    )
+            )
+
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var footerActionButton: some View {
+        switch originTier {
+        case .skillVault(.updateAvailable(let ns, let slug, _, let remote)):
+            Button {
+                Task { _ = await model.vault.pullSkill(namespace: ns, slug: slug, version: remote) }
+            } label: {
+                Text("↓ \(remote)")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.accentColor)
+                    )
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+            .disabled(model.vault.isBusy)
+            .help("Pull \(remote) from SkillVault")
+
+        case .skillVault(.localDraft(let ns, _, _)):
+            Button {
+                Task {
+                    _ = await model.vault.publishSkill(
+                        skill,
+                        targetNamespace: ns,
+                        note: "Updated from SkillShelf",
+                        force: false,
+                        migrateIfLegacy: false
+                    )
+                }
+            } label: {
+                Text("↑ Push")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.14), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+            .disabled(model.vault.isBusy)
+            .help("Push local edits to SkillVault")
+
+        case .trackedExternal(_, _, true, true, let extId?, let vaultId):
+            Button {
+                Task { _ = await model.vault.applyExternalSkillUpdate(id: extId, vaultId: vaultId ?? skill.name) }
+            } label: {
+                Text("↓ Update")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.accentColor)
+                    )
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+            .disabled(model.vault.isBusy)
+            .help("Update \(vaultId ?? skill.name) in SkillVault Cloud Profile")
+
+        case .unsavedLocal where model.canAddLocalSkillToVault(skill):
+            addToVaultCornerButton(emphasized: isHovered || isAddHovering)
+
+        default:
+            EmptyView()
+        }
+    }
+
+    private func addToVaultCornerButton(emphasized: Bool) -> some View {
+        let isVendorCopy = model.builtInOrPluginSubtitle(for: skill) != nil
+        let idleTitle = isVendorCopy ? "Copy to Vault" : "Add to Vault"
+        let busyTitle = isVendorCopy ? "Copying…" : "Adding…"
+        let skyTint = colorScheme == .dark
+            ? Color(red: 0.44, green: 0.78, blue: 1.0)
+            : Color(red: 0.04, green: 0.44, blue: 0.88)
+
+        return Button {
+            triggerAddToVault()
+        } label: {
+            HStack(spacing: 4.5) {
+                if isAddingToVault {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                } else {
+                    Image(systemName: "plus")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(emphasized ? skyTint : Color.secondary)
+                }
+                Text(isAddingToVault ? busyTitle : idleTitle)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(emphasized ? skyTint : Color.secondary)
+            }
+            .fixedSize()
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        emphasized
+                            ? Color(red: 0.04, green: 0.52, blue: 1.0).opacity(colorScheme == .dark ? 0.16 : 0.10)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.045 : 0.035)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        emphasized
+                            ? Color(red: 0.04, green: 0.52, blue: 1.0).opacity(colorScheme == .dark ? 0.34 : 0.28)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.08),
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+        .disabled(model.vault.isBusy || isAddingToVault)
+        .onHover { hovering in
+            withAnimation(SkillemetryMotion.hover) {
+                isAddHovering = hovering
+            }
+        }
+        .help(
+            model.vault.isSignedIn
+                ? (isVendorCopy
+                    ? "Copy \(skill.name) to SkillVault (keeps the original built-in untouched and flags future updates)"
+                    : "Add \(skill.name) to SkillVault")
+                : "Sign in to SkillVault to sync \(skill.name)"
+        )
+    }
+
+    private func triggerAddToVault() {
+        guard model.vault.isSignedIn else {
+            model.vault.showingSetupSheet = true
+            return
+        }
+        guard !isAddingToVault else { return }
+        isAddingToVault = true
+        Task {
+            defer { isAddingToVault = false }
+            if case .unsavedLocal = originTier {
+                _ = await model.vault.publishSkill(skill, note: "Added from SkillShelf")
             }
         }
     }
 
     private var cardFill: Color {
         if colorScheme == .dark {
-            if isSelected { return Color(white: 0.22) }
-            return Color(white: isHovered ? 0.19 : 0.165)
+            if isSelected { return Color(white: 0.225) }
+            if isManagedCard {
+                return Color(white: isHovered ? 0.205 : 0.174)
+            }
+            return Color(white: isHovered ? 0.162 : 0.132)
         }
-        return Color.white
+        if isManagedCard {
+            return Color.white
+        }
+        return Color(white: isHovered ? 0.985 : 0.968)
+    }
+
+    private var cardBorderColor: Color {
+        if isSelected { return Color.accentColor }
+        if isManagedCard {
+            return Color.primary.opacity(isHovered ? 0.22 : (colorScheme == .dark ? 0.12 : 0.11))
+        }
+        return Color.primary.opacity(isHovered ? 0.11 : 0.045)
     }
 }

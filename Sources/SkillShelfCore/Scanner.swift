@@ -86,13 +86,14 @@ public struct SkillScanner: Sendable {
             if depth > 8 { return }
             guard let names = try? fm.contentsOfDirectory(atPath: current) else { return }
             for name in names {
-                if name == ".DS_Store" || HarnessCatalog.isIgnoredDir(name) { continue }
+                if HarnessCatalog.isAlwaysIgnoredEntry(name) { continue }
                 let full = (current as NSString).appendingPathComponent(name)
                 let rel = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
                 let resolved = ShelfStore.resolveRealPath(full)
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: resolved, isDirectory: &isDir) else { continue }
                 if isDir.boolValue {
+                    if HarnessCatalog.isIgnoredDir(name) { continue }
                     guard !visitedDirs.contains(resolved) else { continue }
                     visitedDirs.insert(resolved)
                     walk(resolved, relPrefix: rel, depth: depth + 1)
@@ -365,7 +366,7 @@ public struct SkillScanner: Sendable {
                     )
                 )
             }
-            if !HarnessCatalog.cloudExportHarnessKeys.contains(ch.key) {
+            if !HarnessCatalog.cloudExportHarnessKeys.contains(ch.key) && ch.deliveryKind != .cloudExport {
                 if !searchRoots.contains(resolvedPath) { searchRoots.append(resolvedPath) }
                 if !watchRoots.contains(resolvedPath) { watchRoots.append(resolvedPath) }
             }
@@ -571,7 +572,7 @@ public struct SkillScanner: Sendable {
                         SkillAppEntry(
                             app: appKey,
                             path: PathUtils.toTilde(member.foundPath, home: home),
-                            kind: member.isBroken ? .broken : .link,
+                            kind: member.isBroken ? .broken : (member.isSymlink ? .link : .copy),
                             enabled: true,
                             targetPath: member.symlinkTarget.map { PathUtils.toTilde($0, home: home) }
                         )
@@ -646,7 +647,15 @@ public struct SkillScanner: Sendable {
             let primaryDis = disabledEntries[0]
             let originalFull = PathUtils.expandTilde(primaryDis.originalPath, home: home)
             let quarantineFull = primaryDis.quarantinePath.isEmpty ? "" : PathUtils.expandTilde(primaryDis.quarantinePath, home: home)
-            let symlinkFull = (primaryDis.symlinkTarget?.isEmpty == false) ? PathUtils.expandTilde(primaryDis.symlinkTarget!, home: home) : ""
+            let symlinkFull: String = {
+                guard let rawTarget = primaryDis.symlinkTarget, !rawTarget.isEmpty else { return "" }
+                let expanded = PathUtils.expandTilde(rawTarget, home: home)
+                if expanded.hasPrefix("/") {
+                    return URL(fileURLWithPath: expanded).standardizedFileURL.path
+                }
+                let origParent = (originalFull as NSString).deletingLastPathComponent
+                return URL(fileURLWithPath: origParent).appendingPathComponent(expanded).standardizedFileURL.path
+            }()
 
             var candidatePath = ""
             if !quarantineFull.isEmpty && fm.fileExists(atPath: quarantineFull) {
@@ -711,20 +720,19 @@ public struct SkillScanner: Sendable {
             )
         }
 
-        // Detect independent copies & code drift across distinct realPaths sharing a skill name
-        var indicesByName: [String: [Int]] = [:]
-        for idx in skillList.indices {
-            indicesByName[skillList[idx].name.lowercased(), default: []].append(idx)
+        // Detect independent copies & code drift across distinct realPaths sharing a skill slug
+        var indicesBySlug: [String: [Int]] = [:]
+        for idx in skillList.indices where skillList[idx].invalid != true {
+            indicesBySlug[skillList[idx].slug.lowercased(), default: []].append(idx)
         }
 
-        for (_, indices) in indicesByName where indices.count > 1 {
+        for (_, indices) in indicesBySlug where indices.count > 1 {
             let hashes = Set(indices.map { realPathToHash[skillList[$0].realPath] ?? "unknown" })
             let hasDrift = hashes.count > 1
-            for idx in indices {
-                for appIdx in skillList[idx].apps.indices {
-                    if skillList[idx].apps[appIdx].kind != .broken {
-                        skillList[idx].apps[appIdx].kind = .copy
-                        if hasDrift {
+            if hasDrift {
+                for idx in indices {
+                    for appIdx in skillList[idx].apps.indices {
+                        if skillList[idx].apps[appIdx].kind != .broken {
                             skillList[idx].apps[appIdx].drifted = true
                         }
                     }

@@ -117,6 +117,75 @@ struct FlightNodeAppIconView: View {
     }
 }
 
+/// Monochrome Skillemetry Flight Node vector glyph for compact pills, sidebar Locations, and toolbar triggers.
+struct FlightNodeGlyph: View {
+    var size: CGFloat = 13
+    var color: Color = .accentColor
+
+    var body: some View {
+        Canvas { context, canvasSize in
+            let w = canvasSize.width
+            let h = canvasSize.height
+            let pad = w * 0.04
+            let inner = CGRect(x: pad, y: pad, width: w - pad * 2, height: h - pad * 2)
+
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                let nx = (x - 2.0) / 86.0
+                let ny = (y - 2.0) / 84.0
+                return CGPoint(x: inner.minX + nx * inner.width, y: inner.minY + ny * inner.height)
+            }
+
+            var outerTop = Path()
+            outerTop.move(to: pt(2, 14.5))
+            outerTop.addLine(to: pt(16, 14.5))
+            outerTop.addCurve(to: pt(29, 25), control1: pt(22.5, 14.5), control2: pt(22.5, 25))
+            outerTop.addLine(to: pt(38, 25))
+            outerTop.addCurve(to: pt(61, 44.5), control1: pt(47, 25), control2: pt(50.5, 44.5))
+
+            var innerTop = Path()
+            innerTop.move(to: pt(2, 29.5))
+            innerTop.addLine(to: pt(16, 29.5))
+            innerTop.addCurve(to: pt(27, 36), control1: pt(21.5, 29.5), control2: pt(21.5, 36))
+            innerTop.addLine(to: pt(43, 36))
+            innerTop.addCurve(to: pt(61, 44.5), control1: pt(50, 36), control2: pt(53, 44.5))
+
+            var centerTrunk = Path()
+            centerTrunk.move(to: pt(2, 44.5))
+            centerTrunk.addLine(to: pt(76, 44.5))
+
+            var innerBottom = Path()
+            innerBottom.move(to: pt(2, 59.5))
+            innerBottom.addLine(to: pt(16, 59.5))
+            innerBottom.addCurve(to: pt(27, 53), control1: pt(21.5, 59.5), control2: pt(21.5, 53))
+            innerBottom.addLine(to: pt(43, 53))
+            innerBottom.addCurve(to: pt(61, 44.5), control1: pt(50, 53), control2: pt(53, 44.5))
+
+            var outerBottom = Path()
+            outerBottom.move(to: pt(2, 74.5))
+            outerBottom.addLine(to: pt(16, 74.5))
+            outerBottom.addCurve(to: pt(29, 64), control1: pt(22.5, 74.5), control2: pt(22.5, 64))
+            outerBottom.addLine(to: pt(38, 64))
+            outerBottom.addCurve(to: pt(61, 44.5), control1: pt(47, 64), control2: pt(50.5, 44.5))
+
+            let strokeW = max(1.0, w * 0.088)
+            let style = StrokeStyle(lineWidth: strokeW, lineCap: .round, lineJoin: .round)
+
+            context.stroke(outerTop, with: .color(color.opacity(0.62)), style: style)
+            context.stroke(outerBottom, with: .color(color.opacity(0.62)), style: style)
+            context.stroke(innerTop, with: .color(color.opacity(0.82)), style: style)
+            context.stroke(innerBottom, with: .color(color.opacity(0.82)), style: style)
+            context.stroke(centerTrunk, with: .color(color), style: style)
+
+            let nodeCenter = pt(79, 44.5)
+            let coreR = max(1.6, w * 0.11)
+            let coreRect = CGRect(x: nodeCenter.x - coreR, y: nodeCenter.y - coreR, width: coreR * 2, height: coreR * 2)
+            context.fill(Path(ellipseIn: coreRect), with: .color(color))
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 enum FlightNodeMenuBarIcon {
     static func makeTemplateImage(pointSize: CGFloat = 16) -> NSImage {
         let size = NSSize(width: pointSize, height: pointSize)

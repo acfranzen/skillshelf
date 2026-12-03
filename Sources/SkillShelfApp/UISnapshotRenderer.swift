@@ -213,6 +213,596 @@ enum UISnapshotRenderer {
         model.isInspectorPresented = false
     }
 
+    static func renderVaultShowcase(outputDir: String) async {
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("skillshelf-vault-showcase-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let agentsDir = tempHome.appendingPathComponent(".agents/skills")
+        let blogDir = agentsDir.appendingPathComponent("realie--blog-writer")
+        try? fm.createDirectory(at: blogDir, withIntermediateDirectories: true)
+        let blogMd = """
+        ---
+        name: Blog Writer
+        description: Drafts Realie launch posts, product updates, and SEO explainers with consistent voice and CTA rules.
+        metadata:
+          version: "v2"
+          vault_id: "realie/blog-writer"
+        ---
+        # Realie Blog Writer
+
+        1. Lead with one concrete reader takeaway in the first 2 sentences.
+        2. Keep paragraphs under 4 lines and pair claims with real numbers.
+        3. End with a single clear call to action.
+        """
+        try? blogMd.write(to: blogDir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+
+        let store = ShelfStore(userHome: tempHome.path)
+        let signedOutModel = AppModel(store: store)
+        signedOutModel.vault.localState = VaultLocalState(
+            baseUrl: VaultLocalState.defaultServiceBaseUrl
+        )
+        await signedOutModel.refreshScan()
+
+        // 1. Settings -> SkillVault (Signed Out / Setup)
+        await captureFloatingPanelSnapshot(
+            SettingsWindowView(
+                model: signedOutModel,
+                initialTab: .vault,
+                onOpenLibrary: {},
+                onOpenFlaggedTriage: {}
+            ),
+            panelSize: CGSize(width: 480, height: 420),
+            cornerRadius: 14,
+            appearance: .aqua,
+            to: "\(outputDir)/vault-01-settings-setup.png"
+        )
+
+        // 2. Settings -> SkillVault (Connected + Linked Private Repo + Cloud Harnesses)
+        let connectedModel = AppModel(store: store)
+        let memTokens = InMemoryVaultTokenStore(initialToken: "sv_showcase_demo_token")
+        let connectedVault = VaultAppState(
+            store: store,
+            client: VaultClient(store: store, tokenStore: memTokens)
+        )
+        let meJson = """
+        {
+          "user": { "id": "01JUSER", "handle": "acfranzen", "email": "adam@realie.ai" },
+          "githubConnected": true,
+          "personalNamespace": {
+            "id": "01JNS",
+            "slug": "acfranzen",
+            "kind": "user",
+            "storageMode": "github",
+            "githubOwner": "acfranzen",
+            "githubRepo": "skillvault",
+            "githubBranch": "main",
+            "githubVisibility": "private"
+          },
+          "organizations": [
+            { "orgId": "01JORG", "slug": "realie", "name": "Realie", "role": "owner", "teamId": null }
+          ],
+          "token": { "id": "01JTOK", "name": "SkillShelf.app", "prefix": "sv_showca", "scopes": ["*"] }
+        }
+        """
+        connectedVault.me = try? JSONDecoder().decode(VaultMeResponse.self, from: Data(meJson.utf8))
+        connectedVault.localState = VaultLocalState(
+            baseUrl: VaultLocalState.defaultServiceBaseUrl,
+            accountHandle: "acfranzen",
+            defaultNamespace: "realie",
+            activeProfile: "default",
+            lockRevision: 4,
+            repoLinked: true,
+            githubRepo: "acfranzen/skillvault",
+            subscribedPacks: [
+                VaultSubscribedPackState(
+                    vaultId: "realie/marketing",
+                    pinnedRelease: "v2",
+                    latestRelease: "v3",
+                    updateAvailable: true
+                ),
+                VaultSubscribedPackState(
+                    vaultId: "acfranzen/core",
+                    pinnedRelease: "v1",
+                    latestRelease: "v1",
+                    updateAvailable: false
+                )
+            ],
+            syncedSkills: [
+                "realie--blog-writer": VaultSyncedSkillState(
+                    vaultId: "realie/blog-writer",
+                    folderName: "realie--blog-writer",
+                    versionNumber: 2,
+                    label: "v2",
+                    contentHash: String(repeating: "a", count: 64),
+                    sourcePack: "realie/marketing"
+                )
+            ]
+        )
+
+        let lockJson = """
+        {
+          "profile": "default",
+          "profileId": "01JPROF",
+          "lockRevision": 4,
+          "updatedAt": "2026-12-01T18:00:00.000Z",
+          "packs": [
+            {
+              "packId": "01JPACK1",
+              "vaultId": "realie/marketing",
+              "pinnedReleaseId": "01JREL2",
+              "pinnedRelease": "v2",
+              "pinnedReleaseNumber": 2,
+              "trackChannel": "default",
+              "latestRelease": "v3",
+              "latestReleaseNumber": 3,
+              "updateAvailable": true,
+              "subscribedAt": "2026-12-01T17:00:00.000Z"
+            },
+            {
+              "packId": "01JPACK2",
+              "vaultId": "acfranzen/core",
+              "pinnedReleaseId": "01JREL1",
+              "pinnedRelease": "v1",
+              "pinnedReleaseNumber": 1,
+              "trackChannel": "default",
+              "latestRelease": "v1",
+              "latestReleaseNumber": 1,
+              "updateAvailable": false,
+              "subscribedAt": "2026-12-01T16:00:00.000Z"
+            }
+          ],
+          "skills": [
+            {
+              "vaultId": "realie/blog-writer",
+              "namespace": "realie",
+              "slug": "blog-writer",
+              "folderName": "realie--blog-writer",
+              "skillId": "01JSK1",
+              "versionId": "01JVER3",
+              "versionNumber": 3,
+              "label": "v3",
+              "contentHash": "\(String(repeating: "b", count: 64))",
+              "gitCommitSha": "\(String(repeating: "c", count: 40))",
+              "fileCount": 1,
+              "sizeBytes": 310,
+              "sourcePack": "realie/marketing",
+              "downloadUrl": "https://vault.skillemetry.ai/v1/skills/realie/blog-writer/versions/v3/archive"
+            }
+          ]
+        }
+        """
+        connectedVault.profileLock = try? JSONDecoder().decode(VaultProfileLockResponse.self, from: Data(lockJson.utf8))
+
+        // Copy connected vault state onto connectedModel.vault
+        connectedModel.vault.me = connectedVault.me
+        connectedModel.vault.localState = connectedVault.localState
+        connectedModel.vault.profileLock = connectedVault.profileLock
+        try? connectedModel.vault.client.saveLocalState(connectedVault.localState)
+        if let credData = try? JSONEncoder().encode(
+            VaultCredentialsFile(
+                baseUrl: connectedVault.localState.baseUrl,
+                token: "sv_showcase_demo_token",
+                handle: "acfranzen",
+                namespace: "acfranzen"
+            )
+        ) {
+            try? ZipArchiveWriter.writeDataAtomically(credData, to: store.vaultCredentialsPath)
+        }
+        await connectedModel.refreshScan()
+
+        await captureFloatingPanelSnapshot(
+            SettingsWindowView(
+                model: connectedModel,
+                initialTab: .vault,
+                onOpenLibrary: {},
+                onOpenFlaggedTriage: {}
+            ),
+            panelSize: CGSize(width: 480, height: 470),
+            cornerRadius: 14,
+            appearance: .aqua,
+            to: "\(outputDir)/vault-02-settings-connected.png"
+        )
+
+        // 3. Sidebar -> Packs (with live Update badge & + button)
+        await captureDirectSheetSnapshot(
+            LibrarySidebarView(model: connectedModel),
+            size: CGSize(width: 280, height: 560),
+            appearance: .aqua,
+            to: "\(outputDir)/vault-03-sidebar-packs.png"
+        )
+
+        // 4. Add SkillVault Pack Sheet
+        await captureDirectSheetSnapshot(
+            AddVaultPackSheet(vault: connectedModel.vault, onDismiss: {}),
+            size: CGSize(width: 440, height: 235),
+            appearance: .aqua,
+            to: "\(outputDir)/vault-04-add-pack-sheet.png"
+        )
+
+        // 5. Skill Inspector with namespace badge (realie) + Pull v3 action
+        if let blogSkill = connectedModel.scanResult.skills.first(where: { $0.slug == "realie--blog-writer" }) {
+            await captureDirectSheetSnapshot(
+                SkillDetailPane(model: connectedModel, skill: blogSkill, onClose: {}),
+                size: CGSize(width: 1120, height: 740),
+                appearance: .aqua,
+                to: "\(outputDir)/vault-05-inspector-vault.png"
+            )
+
+            // 6. 3-Way Version Conflict Resolution Sheet (409 Conflict)
+            let conflict = VaultPublishConflictState(
+                skill: blogSkill,
+                namespace: "realie",
+                slug: "blog-writer",
+                note: "Tighter CTA rules",
+                info: VaultConflictInfo(
+                    latestVersion: "v3",
+                    latestVersionNumber: 3,
+                    latestContentHash: String(repeating: "b", count: 64)
+                ),
+                message: "Latest version is v3"
+            )
+            await captureDirectSheetSnapshot(
+                VaultConflictResolutionSheet(vault: connectedModel.vault, conflict: conflict),
+                size: CGSize(width: 420, height: 280),
+                appearance: .aqua,
+                to: "\(outputDir)/vault-06-conflict-sheet.png"
+            )
+        }
+
+        // 7a. Guided Setup — Step 1 (Quiet Native)
+        await captureDirectSheetSnapshot(
+            VaultGuidedSetupSheet(model: signedOutModel, onDismiss: {})
+                .background(Color(nsColor: .windowBackgroundColor)),
+            size: CGSize(width: 490, height: 270),
+            appearance: .darkAqua,
+            to: "\(outputDir)/vault-07a-setup-signin.png"
+        )
+
+        // 7. Zero-Terminal Guided Setup Sheet — Step 2 (Two Cards: existing /skills vs new skillvault)
+        let repoPickerModel = AppModel(store: store)
+        repoPickerModel.vault.me = connectedVault.me
+        repoPickerModel.vault.localState = VaultLocalState(
+            baseUrl: VaultLocalState.defaultServiceBaseUrl,
+            accountHandle: "acfranzen",
+            defaultNamespace: "acfranzen",
+            repoLinked: false
+        )
+        repoPickerModel.vault.gitHubRepos = [
+            VaultGitHubRepoCandidate(
+                owner: "acfranzen",
+                repo: "skills",
+                fullName: "acfranzen/skills",
+                defaultBranch: "main",
+                visibility: "public",
+                description: "Public agent skills catalog. Install with: npx skills add acfranzen/skills",
+                htmlUrl: "https://github.com/acfranzen/skills",
+                updatedAt: "2026-12-01T18:00:00Z",
+                suggestedSkillsRepo: true
+            ),
+            VaultGitHubRepoCandidate(
+                owner: "acfranzen",
+                repo: "skillemetry",
+                fullName: "acfranzen/skillemetry",
+                defaultBranch: "main",
+                visibility: "private",
+                description: "Skill hub & SkillVault registry",
+                htmlUrl: "https://github.com/acfranzen/skillemetry",
+                updatedAt: "2026-12-01T17:20:00Z",
+                suggestedSkillsRepo: false
+            ),
+            VaultGitHubRepoCandidate(
+                owner: "acfranzen",
+                repo: "skillshelf",
+                fullName: "acfranzen/skillshelf",
+                defaultBranch: "main",
+                visibility: "public",
+                description: "Native macOS skill manager",
+                htmlUrl: "https://github.com/acfranzen/skillshelf",
+                updatedAt: "2026-11-18T09:10:00Z",
+                suggestedSkillsRepo: false
+            )
+        ]
+        await captureDirectSheetSnapshot(
+            VaultGuidedSetupSheet(model: repoPickerModel, onDismiss: {})
+                .background(Color(nsColor: .windowBackgroundColor)),
+            size: CGSize(width: 600, height: 340),
+            appearance: .darkAqua,
+            to: "\(outputDir)/vault-07-setup-repo-picker.png"
+        )
+
+        // 8. Zero-Terminal Guided Setup Sheet — Step 3 (2-Card Dry-Run Summary: Download & Upload)
+        let localDraft1 = agentsDir.appendingPathComponent("weekly-digest")
+        let localDraft2 = agentsDir.appendingPathComponent("pr-reviewer")
+        try? fm.createDirectory(at: localDraft1, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: localDraft2, withIntermediateDirectories: true)
+        try? "---\nname: Weekly Digest\ndescription: Summarizes shipped changes for stakeholders.\n---\n# Weekly Digest\n"
+            .write(to: localDraft1.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        try? "---\nname: PR Reviewer\ndescription: Reviews pull requests for regressions and edge cases.\n---\n# PR Reviewer\n"
+            .write(to: localDraft2.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+
+        let syncStepModel = AppModel(store: store)
+        syncStepModel.vault.me = connectedVault.me
+        syncStepModel.vault.localState = VaultLocalState(
+            baseUrl: VaultLocalState.defaultServiceBaseUrl,
+            accountHandle: "acfranzen",
+            defaultNamespace: "acfranzen",
+            repoLinked: true,
+            githubRepo: "acfranzen/skills",
+            syncedSkills: connectedVault.localState.syncedSkills
+        )
+        syncStepModel.vault.lastLinkedRepoVisibility = "public"
+        syncStepModel.vault.lastLinkedRepoCreated = false
+        syncStepModel.vault.lastImportedSkills = [
+            VaultImportedSkillBrief(slug: "release-notes", vaultId: "acfranzen/release-notes", version: "v1", status: "imported"),
+            VaultImportedSkillBrief(slug: "blog-writer", vaultId: "acfranzen/blog-writer", version: "v1", status: "imported")
+        ]
+        syncStepModel.vault.lastImportedSkillCount = 2
+        await syncStepModel.refreshScan()
+
+        await captureDirectSheetSnapshot(
+            VaultGuidedSetupSheet(model: syncStepModel, onDismiss: {})
+                .background(Color(nsColor: .windowBackgroundColor)),
+            size: CGSize(width: 580, height: 380),
+            appearance: .darkAqua,
+            to: "\(outputDir)/vault-08-setup-sync-skills.png"
+        )
+
+        // 8b. Stress-test render with 100 authored local skills (shows progressive filter + Clear/Select all bar)
+        let manyHome = fm.temporaryDirectory.appendingPathComponent("skillshelf-vault-100-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: manyHome) }
+        let manyAgentsDir = manyHome.appendingPathComponent(".agents/skills")
+        let sampleNames = [
+            "API Auditor", "Changelog Writer", "Cold Email", "Copy Editor", "CSS Polish",
+            "DB Migrator", "Diff Summarizer", "Docs Linter", "Error Triage", "Incident Postmortem"
+        ]
+        for idx in 1...100 {
+            let base = sampleNames[(idx - 1) % sampleNames.count]
+            let slug = String(format: "%03d-%@", idx, base.lowercased().replacingOccurrences(of: " ", with: "-"))
+            let dir = manyAgentsDir.appendingPathComponent(slug)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? "---\nname: \(base) \(idx)\ndescription: Focused workflow rules and output checks for \(base.lowercased()) tasks.\n---\n# \(base)\n"
+                .write(to: dir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        }
+        let manyStore = ShelfStore(userHome: manyHome.path)
+        if let credData = try? JSONEncoder().encode(
+            VaultCredentialsFile(
+                baseUrl: VaultLocalState.defaultServiceBaseUrl,
+                token: "sv_showcase_demo_token",
+                handle: "acfranzen",
+                namespace: "acfranzen"
+            )
+        ) {
+            try? ZipArchiveWriter.writeDataAtomically(credData, to: manyStore.vaultCredentialsPath)
+        }
+        let manyModel = AppModel(store: manyStore)
+        manyModel.vault.me = connectedVault.me
+        manyModel.vault.localState = VaultLocalState(
+            baseUrl: VaultLocalState.defaultServiceBaseUrl,
+            accountHandle: "acfranzen",
+            defaultNamespace: "acfranzen",
+            repoLinked: true,
+            githubRepo: "acfranzen/skills"
+        )
+        manyModel.vault.lastLinkedRepoVisibility = "private"
+        manyModel.vault.lastLinkedRepoCreated = true
+        await manyModel.refreshScan()
+
+        await captureDirectSheetSnapshot(
+            VaultGuidedSetupSheet(model: manyModel, onDismiss: {})
+                .background(Color(nsColor: .windowBackgroundColor)),
+            size: CGSize(width: 580, height: 520),
+            appearance: .darkAqua,
+            to: "\(outputDir)/vault-08-setup-100-skills.png"
+        )
+
+        // 9. In-Place Cloud Harness Connect Card (Grok Bot)
+        await captureDirectSheetSnapshot(
+            CloudHarnessConnectCard(vault: connectedModel.vault, harnessKey: "grok-bot", harnessLabel: "Grok Bot")
+                .frame(width: 680),
+            size: CGSize(width: 680, height: 118),
+            appearance: .aqua,
+            to: "\(outputDir)/vault-09-cloud-harness-card.png"
+        )
+
+        // 10. Cloud vs Local Visibility — Full Dark Window (Variant 5: Icon + Pill + Sidebar Locations + Toolbar Pill)
+        let visHome = fm.temporaryDirectory.appendingPathComponent("skillshelf-vis-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: visHome) }
+        let visAgents = visHome.appendingPathComponent(".agents/skills")
+        let visClaude = visHome.appendingPathComponent(".claude/skills")
+        let visCodex = visHome.appendingPathComponent(".codex/skills")
+        let visCursorBuiltins = visHome.appendingPathComponent(".cursor/skills-cursor")
+        try? fm.createDirectory(at: visAgents, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: visClaude, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: visCodex, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: visCursorBuiltins, withIntermediateDirectories: true)
+
+        let autopilotDir = visCursorBuiltins.appendingPathComponent("autopilot")
+        try? fm.createDirectory(at: autopilotDir, withIntermediateDirectories: true)
+        try? "---\nname: Autopilot\ndescription: Keep a PR merge-ready by triaging comments, resolving clear conflicts, and fixing CI in a loop.\n---\n# Autopilot\n"
+            .write(to: autopilotDir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+
+        func seedSkill(_ folder: String, name: String, desc: String, linkToHarnesses: Bool = true) -> URL {
+            let dir = visAgents.appendingPathComponent(folder)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let body = "---\nname: \(name)\ndescription: \(desc)\n---\n# \(name)\n"
+            try? body.write(to: dir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            if linkToHarnesses {
+                try? fm.createSymbolicLink(atPath: visClaude.appendingPathComponent(folder).path, withDestinationPath: dir.path)
+                try? fm.createSymbolicLink(atPath: visCodex.appendingPathComponent(folder).path, withDestinationPath: dir.path)
+            }
+            return dir
+        }
+
+        let dirBlog = seedSkill("acfranzen--blog-writer", name: "Blog Writer", desc: "Drafts Realie launch posts, product updates, and SEO explainers.")
+        let dirRelease = seedSkill("acfranzen--release-notes", name: "Release Notes", desc: "Turns merged git commits into customer-ready changelogs.")
+        let dirWeekly = seedSkill("acfranzen--weekly-digest", name: "Weekly Digest", desc: "Summarizes shipped PRs and metrics into a 5-bullet Friday note.")
+        _ = seedSkill("anatomy", name: "Anatomy", desc: "Interactive isometric SVG technical diagrams with four-tone shading.")
+        _ = seedSkill("cloudflare-workers", name: "Cloudflare Workers", desc: "Best practices for Hono, D1, R2, and production Workers.")
+        _ = seedSkill("chrome-devtools", name: "Chrome DevTools", desc: "Inspect DOM, console, and network traces via MCP.", linkToHarnesses: false)
+        _ = seedSkill("sqlite-debugger", name: "SQLite Debugger", desc: "Quick local schema checks and query plans for scratch projects.")
+        _ = seedSkill("meeting-prep", name: "Meeting Prep", desc: "Drafts a 3-point brief before customer calls.")
+
+        let (blogHash, _) = VaultClient.computeCanonicalContentHash(at: dirBlog.path)
+        let (releaseHash, _) = VaultClient.computeCanonicalContentHash(at: dirRelease.path)
+        let visStore = ShelfStore(userHome: visHome.path)
+        if let credData = try? JSONEncoder().encode(
+            VaultCredentialsFile(
+                baseUrl: VaultLocalState.defaultServiceBaseUrl,
+                token: "sv_vis_demo_token",
+                handle: "acfranzen",
+                namespace: "acfranzen"
+            )
+        ) {
+            try? ZipArchiveWriter.writeDataAtomically(credData, to: visStore.vaultCredentialsPath)
+        }
+
+        // Seed provenance for skills.sh (Anatomy) and GitHub (Cloudflare Workers, Chrome DevTools)
+        let verStore = SkillVersionStore(store: visStore)
+        var verIdx = verStore.loadIndex()
+        verIdx.skills["anatomy"] = SkillVersionHistory(
+            slug: "anatomy",
+            provenance: SkillProvenance(kind: .skillsSh, sourceRef: "vercel-labs/skills", skillPath: "skills/anatomy/SKILL.md", installedHash: "a1b2c3d", upstreamHash: "a1b2c3d")
+        )
+        verIdx.skills["cloudflare-workers"] = SkillVersionHistory(
+            slug: "cloudflare-workers",
+            provenance: SkillProvenance(kind: .github, sourceRef: "cloudflare/skills", skillPath: "skills/workers/SKILL.md", installedHash: "b2c3d4e", upstreamHash: "b2c3d4e")
+        )
+        verIdx.skills["chrome-devtools"] = SkillVersionHistory(
+            slug: "chrome-devtools",
+            provenance: SkillProvenance(kind: .github, sourceRef: "ChromeDevTools/mcp", skillPath: "skills/devtools/SKILL.md", installedHash: "c3d4e5f", upstreamHash: "c3d4e5f")
+        )
+        try? verStore.saveIndex(verIdx)
+
+        let visLockJSON = """
+        {
+          "profile": "default",
+          "profileId": "prof_vis",
+          "lockRevision": 3,
+          "updatedAt": "2026-12-02T18:00:00Z",
+          "packs": [],
+          "skills": [
+            {
+              "vaultId": "acfranzen/blog-writer",
+              "namespace": "acfranzen",
+              "slug": "blog-writer",
+              "folderName": "acfranzen--blog-writer",
+              "skillId": "sk_1",
+              "versionId": "v_2",
+              "versionNumber": 2,
+              "label": "v2",
+              "contentHash": "\(blogHash)",
+              "fileCount": 1,
+              "sizeBytes": 120,
+              "downloadUrl": "https://skillvault.example.com/1"
+            },
+            {
+              "vaultId": "acfranzen/release-notes",
+              "namespace": "acfranzen",
+              "slug": "release-notes",
+              "folderName": "acfranzen--release-notes",
+              "skillId": "sk_2",
+              "versionId": "v_2",
+              "versionNumber": 2,
+              "label": "v2",
+              "contentHash": "remote-newer-hash",
+              "fileCount": 1,
+              "sizeBytes": 120,
+              "downloadUrl": "https://skillvault.example.com/2"
+            },
+            {
+              "vaultId": "acfranzen/weekly-digest",
+              "namespace": "acfranzen",
+              "slug": "weekly-digest",
+              "folderName": "acfranzen--weekly-digest",
+              "skillId": "sk_3",
+              "versionId": "v_1",
+              "versionNumber": 1,
+              "label": "v1",
+              "contentHash": "older-base-hash",
+              "fileCount": 1,
+              "sizeBytes": 120,
+              "downloadUrl": "https://skillvault.example.com/3"
+            },
+            {
+              "origin": "external",
+              "vaultId": "vercel-labs/skills/anatomy",
+              "namespace": "vercel-labs",
+              "slug": "anatomy",
+              "folderName": "anatomy",
+              "skillId": "ext_1",
+              "versionId": "ev_1",
+              "versionNumber": 1,
+              "label": "v1",
+              "contentHash": "ext-hash-1",
+              "fileCount": 1,
+              "sizeBytes": 120,
+              "downloadUrl": "https://skillvault.example.com/ext1",
+              "external": {
+                "id": "ext_1",
+                "sourceKind": "skills_sh",
+                "upstreamHost": "github",
+                "owner": "vercel-labs",
+                "repo": "skills",
+                "skillPath": "skills/anatomy",
+                "trackMode": "auto",
+                "commitSha": "a1b2c3d",
+                "latestCommitSha": "a1b2c3d",
+                "updateAvailable": false
+              }
+            }
+          ]
+        }
+        """
+
+        let visModel = AppModel(store: visStore)
+        visModel.vault.me = connectedVault.me
+        visModel.vault.profileLock = try? JSONDecoder().decode(VaultProfileLockResponse.self, from: Data(visLockJSON.utf8))
+        visModel.vault.localState = VaultLocalState(
+            baseUrl: VaultLocalState.defaultServiceBaseUrl,
+            accountHandle: "acfranzen",
+            defaultNamespace: "acfranzen",
+            repoLinked: true,
+            githubRepo: "acfranzen/skills",
+            syncedSkills: [
+                "acfranzen--blog-writer": VaultSyncedSkillState(
+                    vaultId: "acfranzen/blog-writer",
+                    folderName: "acfranzen--blog-writer",
+                    versionNumber: 2,
+                    label: "v2",
+                    contentHash: blogHash
+                ),
+                "acfranzen--release-notes": VaultSyncedSkillState(
+                    vaultId: "acfranzen/release-notes",
+                    folderName: "acfranzen--release-notes",
+                    versionNumber: 1,
+                    label: "v1",
+                    contentHash: releaseHash
+                ),
+                "acfranzen--weekly-digest": VaultSyncedSkillState(
+                    vaultId: "acfranzen/weekly-digest",
+                    folderName: "acfranzen--weekly-digest",
+                    versionNumber: 1,
+                    label: "v1",
+                    contentHash: "older-base-hash"
+                )
+            ]
+        )
+        _ = dirWeekly
+        visModel.sidebarSelection = .all
+        visModel.browserLayoutMode = .cards
+        await visModel.refreshScan()
+
+        await captureDirectSheetSnapshot(
+            HeroWindowShowcaseView(model: visModel),
+            size: CGSize(width: 1440, height: 860),
+            appearance: .darkAqua,
+            to: "\(outputDir)/vault-10-cloud-visibility-cards.png"
+        )
+    }
+
     private static func captureUnifiedWindowSnapshot<V: View>(
         _ view: V,
         title: String,
@@ -452,10 +1042,9 @@ private struct HeroWindowShowcaseView: View {
                             .font(.system(size: 13.5))
                         }
 
-                        // Inspect
                         toolbarPill {
-                            Label("Inspect", systemImage: "doc.text.magnifyingglass")
-                                .font(.system(size: 12.5, weight: .medium))
+                            VaultToolbarStatusButton(model: model, isPresented: .constant(false))
+                                .buttonStyle(.plain)
                         }
 
                         // Search icon

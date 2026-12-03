@@ -1,8 +1,8 @@
 # SkillShelf
 
-A small Mac app for finding, reading, updating, and syncing your AI agent skills (`SKILL.md`) across Claude Code, Codex, Cursor, Antigravity, Gemini, Grok, and your code folders.
+A small Mac app for finding, reading, updating, and syncing your AI agent skills (`SKILL.md`) across Claude Code, Codex, Cursor, Antigravity, Gemini, Grok, Muse, cloud harnesses (Grok Bot, Claude Duet, Dot), and your code folders.
 
-It lives in your top menu bar, stays out of your way, keeps one shared copy of your skills in `~/.agents/skills/` so you don't end up with different versions scattered across every AI app, and keeps GitHub and `skills.sh` skills up to date with 1-click diffs and updates.
+It lives in your top menu bar, stays out of your way, keeps one shared copy of your skills in `~/.agents/skills/` so you don't end up with different versions scattered across every AI app, syncs versioned skills and team packs through **SkillVault** (`vault.skillemetry.ai`), and keeps GitHub and `skills.sh` skills up to date with 1-click diffs and updates.
 
 <p align="center">
   <img src="docs/screenshots/hero-window.png" alt="SkillShelf full library window showing harnesses, plugin packs, and GitHub-tracked skills" width="880" />
@@ -42,6 +42,14 @@ Hit `⌘⇧S` in any app to pop open a Spotlight-style search bar. Jump to a ski
 
 ### Discover & install from `skills.sh` (`⌘4`)
 Open **Discover** (`⌘4`) in the sidebar to browse popular skills or search the `skills.sh` catalog, preview full `SKILL.md` instructions and bundled files before installing, and install straight into your chosen harnesses.
+
+### SkillVault cloud sync & team packs (`vault.skillemetry.ai`)
+Keep your exact skill versions in sync across Macs and cloud harnesses without leaving the app:
+
+- **Guided 3-step setup:** Sign in with GitHub OAuth (`skillshelf://auth`), link an existing skills repository or create a private/public repo, and preview downloads and authored local uploads before syncing.
+- **Toolbar cloud popover & inspector controls:** Track synced skills, local drafts, and remote team updates at a glance, publish new versions or pull updates in one click, and resolve version conflicts with a 3-way sheet (*Keep mine*, *Pull teammate's*, or *Fork to personal*).
+- **Team Skill Packs:** Subscribe to shared packs by slug or `skillshelf://pack` invite link in the sidebar, see live update badges when a pack owner ships a new release, and sync namespaced `<namespace>--<slug>` folders with zero collisions.
+- **Cloud harness connect cards:** Selecting **Grok Bot**, **Claude Duet**, or **Dot** in the sidebar surfaces 1-click setup for Remote MCP, a zero-Node `curl`/`python3` bootstrapper, or a signed `.zip` bundle download.
 
 ### Automatic GitHub & `skills.sh` updates
 SkillShelf tracks skills installed via `skills.sh` and automatically detects upstream GitHub repositories for skills installed through plugins, git clones, or manual copies:

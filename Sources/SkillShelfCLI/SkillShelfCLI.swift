@@ -83,13 +83,37 @@ struct SkillShelfCLI {
             }
 
         case "toggle":
-            guard positionals.count >= 4 else {
-                fputs("Usage: skillshelf toggle <skill-slug-or-id> <harness-key|all> <on|off>\n", stderr)
+            let hasAllFlag = args.contains("--all")
+            let minPositionals = hasAllFlag ? 3 : 4
+            guard positionals.count >= minPositionals else {
+                fputs("Usage: skillshelf toggle <skill-slug-or-id> <harness-key|all|--all> <on|off>\n", stderr)
                 exit(1)
             }
             let targetQuery = positionals[1].lowercased()
-            let appKey = positionals[2].lowercased()
-            let turnOn = ["on", "true", "1", "enable", "enabled"].contains(positionals[3].lowercased())
+            let appKey: String
+            let stateArg: String
+            if hasAllFlag {
+                appKey = "all"
+                if positionals.count >= 4 && positionals[2].lowercased() == "all" {
+                    stateArg = positionals[3].lowercased()
+                } else {
+                    stateArg = positionals[2].lowercased()
+                }
+            } else {
+                appKey = positionals[2].lowercased()
+                stateArg = positionals[3].lowercased()
+            }
+            let onValues: Set<String> = ["on", "true", "1", "enable", "enabled"]
+            let offValues: Set<String> = ["off", "false", "0", "disable", "disabled"]
+            let turnOn: Bool
+            if onValues.contains(stateArg) {
+                turnOn = true
+            } else if offValues.contains(stateArg) {
+                turnOn = false
+            } else {
+                fputs("Invalid toggle state '\(stateArg)'. Expected on or off.\n", stderr)
+                exit(1)
+            }
             let scan = await scanner.scanMachineSkills()
             guard let matched = scan.skills.first(where: {
                 $0.id.lowercased() == targetQuery ||
@@ -100,7 +124,7 @@ struct SkillShelfCLI {
                 exit(1)
             }
             let outcome: ToggleSkillResult
-            if appKey == "all" || args.contains("--all") {
+            if appKey == "all" || hasAllFlag {
                 outcome = store.toggleSkillMaster(skill: matched, enabled: turnOn, scanResult: scan)
             } else {
                 outcome = store.toggleSkillApp(skillId: matched.id, app: appKey, enabled: turnOn, scanResult: scan)
@@ -184,40 +208,111 @@ struct SkillShelfCLI {
                     fputs("Usage: skillshelf set delete <id-or-name>\n", stderr)
                     exit(1)
                 }
-                let removed = (try? syncEngine.deleteSkillSet(idOrName: positionals[2])) ?? false
-                print(removed ? "Deleted Skill Set '\(positionals[2])'." : "Skill Set '\(positionals[2])' not found.")
+                do {
+                    let removed = try syncEngine.deleteSkillSet(idOrName: positionals[2])
+                    if !removed {
+                        fputs("Skill Set '\(positionals[2])' not found.\n", stderr)
+                        exit(1)
+                    }
+                    print("Deleted Skill Set '\(positionals[2])'.")
+                } catch {
+                    fputs("Delete failed: \(error.localizedDescription)\n", stderr)
+                    exit(1)
+                }
             default:
                 fputs("Unknown set action: \(action). Use list, save, or delete.\n", stderr)
                 exit(1)
             }
 
         case "export":
-            let query = flagValue("--set", in: args)
-                ?? flagValue("--pack", in: args)
-                ?? flagValue("--harness", in: args)
-                ?? (positionals.count > 1 ? positionals[1] : nil)
+            let setQuery = flagValue("--set", in: args)
+            let packQuery = flagValue("--pack", in: args)
+            let harnessQuery = flagValue("--harness", in: args)
+            let positionalQuery = positionals.count > 1 ? positionals[1] : nil
             let state = store.loadState()
-            let scan: ScanResult
+            var scan: ScanResult
+            var usedCachedScan = false
             if let cached = store.loadCachedScan() {
                 scan = cached
+                usedCachedScan = true
             } else {
                 scan = await scanner.scanMachineSkills()
             }
-            let grouped = HarnessCatalog.groupSkillsIntoPacks(scan.skills)
+            var grouped = HarnessCatalog.groupSkillsIntoPacks(scan.skills)
+
+            func ensureFreshScanIfNeeded() async {
+                if usedCachedScan {
+                    scan = await scanner.scanMachineSkills()
+                    grouped = HarnessCatalog.groupSkillsIntoPacks(scan.skills)
+                    usedCachedScan = false
+                }
+            }
 
             do {
                 let scriptPath: String
                 let packLabel: String
-                if let q = query, let matchedSet = (state.skillSets ?? []).first(where: { $0.id == q || $0.name.lowercased() == q.lowercased() }) {
+                if let q = setQuery {
+                    guard let matchedSet = (state.skillSets ?? []).first(where: { $0.id == q || $0.name.lowercased() == q.lowercased() }) else {
+                        fputs("Skill Set not found: \(q)\n", stderr)
+                        exit(1)
+                    }
+                    let hasMissing = matchedSet.skillSlugs.contains { slug in
+                        !scan.skills.contains { $0.slug == slug && FileManager.default.fileExists(atPath: $0.realPath) }
+                    }
+                    if hasMissing { await ensureFreshScanIfNeeded() }
                     packLabel = matchedSet.name
                     scriptPath = try syncEngine.exportSlugsPackInstaller(id: matchedSet.id, label: matchedSet.name, slugs: matchedSet.skillSlugs, state: state, scanResult: scan, bucket: "sets")
-                } else if let q = query, let matchedPack = grouped.packs.first(where: { $0.id == q || $0.label.lowercased() == q.lowercased() }) {
-                    packLabel = matchedPack.label
-                    scriptPath = try syncEngine.exportSkillsPackInstaller(id: matchedPack.id, label: matchedPack.label, skills: matchedPack.skills, bucket: "packs")
-                } else if let q = query, HarnessCatalog.cloudExportHarnessKeys.contains(q) || (state.customHarnesses ?? []).contains(where: { $0.key == q && $0.deliveryKind == .cloudExport }) {
+                } else if let q = packQuery {
+                    var matchedPack = grouped.packs.first(where: { $0.id == q || $0.label.lowercased() == q.lowercased() })
+                    if matchedPack == nil || matchedPack!.skills.contains(where: { !FileManager.default.fileExists(atPath: $0.realPath) }) {
+                        await ensureFreshScanIfNeeded()
+                        matchedPack = grouped.packs.first(where: { $0.id == q || $0.label.lowercased() == q.lowercased() })
+                    }
+                    guard let pack = matchedPack else {
+                        fputs("Plugin Pack not found: \(q)\n", stderr)
+                        exit(1)
+                    }
+                    packLabel = pack.label
+                    scriptPath = try syncEngine.exportSkillsPackInstaller(id: pack.id, label: pack.label, skills: pack.skills, bucket: "packs")
+                } else if let q = harnessQuery {
+                    let isCloud = HarnessCatalog.cloudExportHarnessKeys.contains(q)
+                        || (state.customHarnesses ?? []).contains(where: { $0.key == q && $0.deliveryKind == .cloudExport })
+                    guard isCloud else {
+                        fputs("Cloud export harness not found: \(q)\n", stderr)
+                        exit(1)
+                    }
                     let slugs = state.cloudTargetSkills?[q] ?? []
-                    packLabel = HarnessCatalog.appLabel(for: q)
+                    let hasMissing = slugs.contains { slug in
+                        !scan.skills.contains { $0.slug == slug && FileManager.default.fileExists(atPath: $0.realPath) }
+                    }
+                    if hasMissing { await ensureFreshScanIfNeeded() }
+                    packLabel = (state.customHarnesses ?? []).first(where: { $0.key == q })?.label ?? HarnessCatalog.appLabel(for: q)
                     scriptPath = try syncEngine.exportSlugsPackInstaller(id: q, label: packLabel, slugs: slugs, state: state, scanResult: scan, bucket: "targets")
+                } else if let q = positionalQuery {
+                    if let matchedSet = (state.skillSets ?? []).first(where: { $0.id == q || $0.name.lowercased() == q.lowercased() }) {
+                        let hasMissing = matchedSet.skillSlugs.contains { slug in
+                            !scan.skills.contains { $0.slug == slug && FileManager.default.fileExists(atPath: $0.realPath) }
+                        }
+                        if hasMissing { await ensureFreshScanIfNeeded() }
+                        packLabel = matchedSet.name
+                        scriptPath = try syncEngine.exportSlugsPackInstaller(id: matchedSet.id, label: matchedSet.name, slugs: matchedSet.skillSlugs, state: state, scanResult: scan, bucket: "sets")
+                    } else if let matchedPack = grouped.packs.first(where: { $0.id == q || $0.label.lowercased() == q.lowercased() }) {
+                        packLabel = matchedPack.label
+                        scriptPath = try syncEngine.exportSkillsPackInstaller(id: matchedPack.id, label: matchedPack.label, skills: matchedPack.skills, bucket: "packs")
+                    } else if HarnessCatalog.cloudExportHarnessKeys.contains(q) || (state.customHarnesses ?? []).contains(where: { $0.key == q && $0.deliveryKind == .cloudExport }) {
+                        let slugs = state.cloudTargetSkills?[q] ?? []
+                        packLabel = (state.customHarnesses ?? []).first(where: { $0.key == q })?.label ?? HarnessCatalog.appLabel(for: q)
+                        scriptPath = try syncEngine.exportSlugsPackInstaller(id: q, label: packLabel, slugs: slugs, state: state, scanResult: scan, bucket: "targets")
+                    } else {
+                        await ensureFreshScanIfNeeded()
+                        if let freshPack = grouped.packs.first(where: { $0.id == q || $0.label.lowercased() == q.lowercased() }) {
+                            packLabel = freshPack.label
+                            scriptPath = try syncEngine.exportSkillsPackInstaller(id: freshPack.id, label: freshPack.label, skills: freshPack.skills, bucket: "packs")
+                        } else {
+                            fputs("No Skill Set, Plugin Pack, or cloud harness matched '\(q)'.\n", stderr)
+                            exit(1)
+                        }
+                    }
                 } else if let firstSet = (state.skillSets ?? []).first {
                     packLabel = firstSet.name
                     scriptPath = try syncEngine.exportSlugsPackInstaller(id: firstSet.id, label: firstSet.name, slugs: firstSet.skillSlugs, state: state, scanResult: scan, bucket: "sets")
@@ -255,20 +350,24 @@ struct SkillShelfCLI {
                 if let explicitPath = flagValue("--path", in: args) {
                     return (query, PathUtils.expandTilde(explicitPath, home: store.userHome))
                 }
-                let scan: ScanResult
-                if let cached = store.loadCachedScan() {
-                    scan = cached
-                } else {
-                    scan = await scanner.scanMachineSkills()
-                }
                 let q = query.lowercased()
-                let matches = scan.skills.filter {
-                    $0.slug.lowercased() == q || $0.name.lowercased() == q || $0.id.lowercased() == q
-                }.sorted {
-                    ShelfHierarchyAnalyzer.rankSkillCopy($0) < ShelfHierarchyAnalyzer.rankSkillCopy($1)
+                func bestExistingMatch(in scan: ScanResult) -> (slug: String, dir: String)? {
+                    let matches = scan.skills.filter {
+                        $0.slug.lowercased() == q || $0.name.lowercased() == q || $0.id.lowercased() == q
+                    }.sorted {
+                        ShelfHierarchyAnalyzer.rankSkillCopy($0) < ShelfHierarchyAnalyzer.rankSkillCopy($1)
+                    }
+                    if let best = matches.first, FileManager.default.fileExists(atPath: best.realPath) {
+                        return (best.slug, best.realPath)
+                    }
+                    return nil
                 }
-                if let best = matches.first {
-                    return (best.slug, best.realPath)
+                if let cached = store.loadCachedScan(), let hit = bestExistingMatch(in: cached) {
+                    return hit
+                }
+                let freshScan = await scanner.scanMachineSkills()
+                if let hit = bestExistingMatch(in: freshScan) {
+                    return hit
                 }
                 let state = store.loadState()
                 let vaultRoot = PathUtils.expandTilde(state.syncSettings?.canonicalVaultPath ?? "~/.agents/skills", home: store.userHome)
@@ -456,20 +555,33 @@ struct SkillShelfCLI {
         case "watch-folders":
             let action = positionals.count > 1 ? positionals[1] : "list"
             if action == "add", positionals.count > 2 {
-                try? store.addWatchFolder(positionals[2])
-                _ = await scanner.scanMachineSkills()
-                print("Added watch folder: \(positionals[2])")
+                do {
+                    try store.addWatchFolder(positionals[2])
+                    _ = await scanner.scanMachineSkills()
+                    print("Added watch folder: \(positionals[2])")
+                } catch {
+                    fputs("Failed to add watch folder: \(error.localizedDescription)\n", stderr)
+                    exit(1)
+                }
             } else if action == "remove", positionals.count > 2 {
-                try? store.removeWatchFolder(positionals[2])
-                _ = await scanner.scanMachineSkills()
-                print("Removed watch folder: \(positionals[2])")
-            } else {
+                do {
+                    try store.removeWatchFolder(positionals[2])
+                    _ = await scanner.scanMachineSkills()
+                    print("Removed watch folder: \(positionals[2])")
+                } catch {
+                    fputs("Failed to remove watch folder: \(error.localizedDescription)\n", stderr)
+                    exit(1)
+                }
+            } else if action == "list" {
                 let folders = store.loadState().customWatchFolders
                 if jsonMode {
                     printJSON(folders)
                 } else {
                     for f in folders { print("• \(f)") }
                 }
+            } else {
+                fputs("Usage: skillshelf watch-folders [list|add <dir>|remove <dir>]\n", stderr)
+                exit(1)
             }
 
         default:
@@ -494,25 +606,46 @@ struct SkillShelfCLI {
     private static func filterPositionals(_ args: [String]) -> [String] {
         let flagsTakingValues: Set<String> = ["--set", "--pack", "--harness", "--skills", "--name", "--description", "--note", "-m", "--semver", "--author", "--path"]
         var out: [String] = []
-        var skipNext = false
-        for arg in args {
-            if skipNext {
-                skipNext = false
-                continue
-            }
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
             if flagsTakingValues.contains(arg) {
-                skipNext = true
+                if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
+                    i += 2
+                } else {
+                    i += 1
+                }
                 continue
             }
-            if arg.hasPrefix("--") { continue }
+            if flagsTakingValues.contains(where: { arg.hasPrefix("\($0)=") }) {
+                i += 1
+                continue
+            }
+            if arg.hasPrefix("--") || arg == "-m" {
+                i += 1
+                continue
+            }
             out.append(arg)
+            i += 1
         }
         return out
     }
 
     private static func flagValue(_ flag: String, in args: [String]) -> String? {
-        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
-        return args[idx + 1]
+        let eqPrefix = "\(flag)="
+        for (idx, arg) in args.enumerated() {
+            if arg.hasPrefix(eqPrefix) {
+                let value = String(arg.dropFirst(eqPrefix.count))
+                return value.isEmpty ? nil : value
+            }
+            if arg == flag {
+                guard idx + 1 < args.count else { return nil }
+                let next = args[idx + 1]
+                guard !next.hasPrefix("-") else { return nil }
+                return next
+            }
+        }
+        return nil
     }
 
     private static func printJSON<T: Encodable>(_ value: T) {

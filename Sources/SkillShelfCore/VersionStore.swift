@@ -838,20 +838,8 @@ public struct SkillVersionStore: Sendable {
             throw SkillVersionError.archiveExtractionFailed("Extracted snapshot does not contain SKILL.md.")
         }
 
-        // Replace directory contents in place so any symlinks pointing to `resolvedDir` remain valid.
-        try fm.createDirectory(atPath: resolvedDir, withIntermediateDirectories: true)
-        if let existingItems = try? fm.contentsOfDirectory(atPath: resolvedDir) {
-            for item in existingItems {
-                let itemPath = (resolvedDir as NSString).appendingPathComponent(item)
-                try fm.removeItem(atPath: itemPath)
-            }
-        }
-        let extractedItems = try fm.contentsOfDirectory(atPath: tempExtract)
-        for item in extractedItems {
-            let src = (tempExtract as NSString).appendingPathComponent(item)
-            let dst = (resolvedDir as NSString).appendingPathComponent(item)
-            try fm.copyItem(atPath: src, toPath: dst)
-        }
+        // Replace directory contents in place (preserving `.git` and symlinks pointing to `resolvedDir`)
+        try ShelfStore.replaceDirectoryContentsAtomically(at: resolvedDir, withStagedDirectory: tempExtract)
 
         history.currentVersion = target.versionNumber
         index.skills[key] = history
@@ -936,12 +924,24 @@ public struct SkillVersionStore: Sendable {
         process.standardOutput = outPipe
         process.standardError = errPipe
         try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "unzip failed"
-            throw SkillVersionError.archiveExtractionFailed(err.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        // Drain stdout and stderr concurrently BEFORE waitUntilExit() to prevent 64 KB pipe deadlocks.
+        final class DataBox: @unchecked Sendable { var data = Data() }
+        let errBox = DataBox()
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.leave()
         }
         let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        errGroup.wait()
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0 else {
+            let err = String(data: errBox.data, encoding: .utf8) ?? "unzip failed"
+            throw SkillVersionError.archiveExtractionFailed(err.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
         return String(data: data, encoding: .utf8) ?? ""
     }
 
@@ -961,16 +961,23 @@ public struct SkillVersionStore: Sendable {
     }
 
     private func extractZip(at archivePath: String, to destinationDir: String) throws {
+        let zipData = try Data(contentsOf: URL(fileURLWithPath: archivePath))
+        try ZipArchiveWriter.validateZipEntries(zipData)
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
         process.arguments = ["-q", "-o", archivePath, "-d", destinationDir]
         let errPipe = Pipe()
         process.standardError = errPipe
         try process.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "unzip failed"
+            let err = String(data: errData, encoding: .utf8) ?? "unzip failed"
             throw SkillVersionError.archiveExtractionFailed(err.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if ZipArchiveWriter.containsSymlink(in: destinationDir) {
+            throw SkillVersionError.archiveExtractionFailed("Snapshot archive contains disallowed symbolic links.")
         }
     }
 

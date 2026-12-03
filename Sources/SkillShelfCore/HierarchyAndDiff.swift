@@ -599,6 +599,9 @@ public enum ShelfHierarchyAnalyzer {
                     count: 0,
                     category: st.category
                 )
+                // Prefer the real non-plugin store path over a plugin subfolder path
+                existing.path = st.path
+                existing.label = st.label
                 existing.count += st.count
                 map[st.key] = existing
             }
