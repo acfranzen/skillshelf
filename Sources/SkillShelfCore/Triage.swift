@@ -36,8 +36,8 @@ public struct SkillTriage: Sendable {
             configuredVaultPath(for: slug),
             "\(home)/.agents/skills/\(slug)",
             "\(home)/.claude/skills/\(slug)",
-            "\(home)/.gemini/skills/\(slug)",
             "\(home)/.gemini/config/skills/\(slug)",
+            "\(home)/.gemini/skills/\(slug)",
             "\(home)/.codex/skills/\(slug)",
             "\(home)/.cursor/skills/\(slug)"
         ]

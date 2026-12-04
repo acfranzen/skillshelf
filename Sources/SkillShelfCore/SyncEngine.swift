@@ -177,13 +177,6 @@ public struct ShelfSyncEngine: Sendable {
         if let custom = (state.customHarnesses ?? []).first(where: { $0.key == harnessKey }), !custom.globalPath.isEmpty {
             return PathUtils.expandTilde(custom.globalPath, home: home)
         }
-        if harnessKey == "gemini" {
-            let configSkills = "\(home)/.gemini/config/skills"
-            let directSkills = "\(home)/.gemini/skills"
-            if FileManager.default.fileExists(atPath: configSkills) && !FileManager.default.fileExists(atPath: directSkills) {
-                return configSkills
-            }
-        }
         if let known = HarnessCatalog.knownApps(home: home).first(where: { $0.key == harnessKey }) {
             return known.globalPath
         }

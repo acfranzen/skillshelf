@@ -833,4 +833,52 @@ struct SkillShelfCoreTests {
         #expect(!FSEventsWatcher.isMeaningfulEventPath("/Users/test/.cursor/skills/foo/state.sqlite-wal"))
         #expect(!FSEventsWatcher.isMeaningfulEventPath("/Users/test/.agents/skills/.DS_Store"))
     }
+
+    @Test("Antigravity targets ~/.gemini/config/skills for toggles and sync even when legacy ~/.gemini/skills exists")
+    func antigravityTargetsGeminiConfigSkills() async throws {
+        let (root, store) = try makeIsolatedSandbox()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let fm = FileManager.default
+        let legacyGeminiDir = "\(root)/.gemini/skills"
+        let configGeminiDir = "\(root)/.gemini/config/skills"
+        try fm.createDirectory(atPath: legacyGeminiDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: configGeminiDir, withIntermediateDirectories: true)
+
+        let claudeSkillPath = "\(root)/.claude/skills/saas-product-demo-video"
+        try writeSkill(
+            at: claudeSkillPath,
+            name: "Saas Product Demo Video",
+            description: "Build a short product film in Remotion.",
+            body: "Cut to the beat."
+        )
+        let legacySkillPath = "\(legacyGeminiDir)/legacy-only-skill"
+        try writeSkill(
+            at: legacySkillPath,
+            name: "Legacy Only Skill",
+            description: "Existing legacy skill.",
+            body: "Still discoverable."
+        )
+
+        let scanner = SkillScanner(store: store)
+        let scan = await scanner.scanMachineSkills(includeHomeRepositories: false)
+
+        let antigravityApp = try #require(scan.apps.first { $0.key == "gemini" })
+        #expect(antigravityApp.path == "~/.gemini/config/skills")
+        #expect(scan.skills.contains { $0.slug == "legacy-only-skill" })
+
+        let syncEngine = ShelfSyncEngine(store: store)
+        #expect(syncEngine.resolveLocalHarnessSkillsDir("gemini", state: store.loadState()) == configGeminiDir)
+
+        let targetSkill = try #require(scan.skills.first { $0.slug == "saas-product-demo-video" })
+        let toggleResult = store.toggleSkillApp(skill: targetSkill, app: "gemini", enabled: true, scanResult: scan)
+        #expect(toggleResult.success)
+
+        let expectedLink = "\(configGeminiDir)/saas-product-demo-video"
+        let legacyLink = "\(legacyGeminiDir)/saas-product-demo-video"
+        #expect(ShelfStore.isSymbolicLink(atPath: expectedLink))
+        #expect(!fm.fileExists(atPath: legacyLink) && !ShelfStore.isSymbolicLink(atPath: legacyLink))
+        let dest = try fm.destinationOfSymbolicLink(atPath: expectedLink)
+        #expect(ShelfStore.resolveRealPath(dest) == ShelfStore.resolveRealPath(claudeSkillPath))
+    }
 }
