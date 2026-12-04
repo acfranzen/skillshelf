@@ -122,6 +122,101 @@ final class GlobalHotKeyCenter {
     }
 }
 
+/// Persists and resolves the SkillShelf library window's frame and native full-screen state.
+enum LibraryWindowGeometry {
+    static let frameDefaultsKey = "skillshelf.libraryWindow.frame"
+    static let fullScreenDefaultsKey = "skillshelf.libraryWindow.fullScreen"
+    static let minimumSize = NSSize(width: 960, height: 580)
+    static let fallbackSize = NSSize(width: 1280, height: 800)
+
+    static func loadFrame(from defaults: UserDefaults) -> NSRect? {
+        guard let raw = defaults.string(forKey: frameDefaultsKey), !raw.isEmpty else {
+            return nil
+        }
+        let rect = NSRectFromString(raw)
+        guard rect.width.isFinite, rect.height.isFinite, rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width > 0, rect.height > 0 else {
+            return nil
+        }
+        return rect
+    }
+
+    static func saveFrame(_ frame: NSRect, to defaults: UserDefaults) {
+        guard frame.width.isFinite, frame.height.isFinite, frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width > 0, frame.height > 0 else {
+            return
+        }
+        defaults.set(NSStringFromRect(frame), forKey: frameDefaultsKey)
+    }
+
+    static func loadFullScreen(from defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: fullScreenDefaultsKey)
+    }
+
+    static func saveFullScreen(_ isFullScreen: Bool, to defaults: UserDefaults) {
+        defaults.set(isFullScreen, forKey: fullScreenDefaultsKey)
+    }
+
+    static func defaultFrame(for visibleFrame: NSRect?) -> NSRect {
+        guard let visibleFrame, visibleFrame.width > 0, visibleFrame.height > 0 else {
+            return NSRect(origin: .zero, size: fallbackSize)
+        }
+        let width = min(visibleFrame.width, max(fallbackSize.width, floor(visibleFrame.width * 0.90)))
+        let height = min(visibleFrame.height, max(fallbackSize.height, floor(visibleFrame.height * 0.90)))
+        let x = floor(visibleFrame.minX + (visibleFrame.width - width) / 2)
+        let y = floor(visibleFrame.minY + (visibleFrame.height - height) / 2)
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    static func resolvedFrame(
+        savedFrame: NSRect?,
+        screens: [NSRect],
+        primaryScreen: NSRect?,
+        minimumSize: NSSize = minimumSize
+    ) -> NSRect {
+        let validScreens = screens.filter { $0.width > 0 && $0.height > 0 }
+        let fallbackScreen = (primaryScreen.flatMap { ($0.width > 0 && $0.height > 0) ? $0 : nil }) ?? validScreens.first
+
+        guard let savedFrame, savedFrame.width > 0, savedFrame.height > 0 else {
+            return defaultFrame(for: fallbackScreen)
+        }
+
+        let intersectingScreen = validScreens
+            .map { screen -> (NSRect, CGFloat) in
+                let overlap = screen.intersection(savedFrame)
+                let area = overlap.isNull ? 0 : overlap.width * overlap.height
+                return (screen, area)
+            }
+            .filter { $0.1 > 0 }
+            .max(by: { $0.1 < $1.1 })?
+            .0
+
+        guard let targetScreen = intersectingScreen ?? fallbackScreen else {
+            return NSRect(
+                origin: savedFrame.origin,
+                size: NSSize(
+                    width: max(minimumSize.width, savedFrame.width),
+                    height: max(minimumSize.height, savedFrame.height)
+                )
+            )
+        }
+
+        let width = min(targetScreen.width, max(minimumSize.width, savedFrame.width))
+        let height = min(targetScreen.height, max(minimumSize.height, savedFrame.height))
+
+        let x: CGFloat
+        let y: CGFloat
+        if intersectingScreen != nil {
+            x = min(max(savedFrame.minX, targetScreen.minX), targetScreen.maxX - width)
+            y = min(max(savedFrame.minY, targetScreen.minY), targetScreen.maxY - height)
+        } else {
+            x = floor(targetScreen.minX + (targetScreen.width - width) / 2)
+            y = floor(targetScreen.minY + (targetScreen.height - height) / 2)
+        }
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
+}
+
 /// Coordinates the minimal Menu Bar `NSStatusItem`, anchored Search + Quick Look `NSPanel`, Spotlight `⌘⇧S` Launcher, native macOS notifications, and on-demand `NSWindow`.
 @MainActor
 final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificationCenterDelegate {
@@ -129,6 +224,7 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     static let expandedMenuSize = NSSize(width: 900, height: 472)
 
     let model: AppModel
+    private let windowDefaults: UserDefaults
 
     let updates = AppUpdates()
     private var statusItem: NSStatusItem?
@@ -137,6 +233,10 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
     private var notchPanel: NSPanel?
     private var libraryWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    private var isTransitioningLibraryFullScreen: Bool = false
+    private var isClosingLibraryWindow: Bool = false
+    private var isTerminating: Bool = false
+    private var pendingLibraryFullScreenRestore: Bool = false
     private var toastDismissTask: Task<Void, Never>?
     private var toastState = NotchToastViewModel()
     private var toastAnimationGeneration: Int = 0
@@ -159,8 +259,9 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             && !CommandLine.arguments.contains(where: { $0.hasPrefix("--snapshot-dir=") })
     }
 
-    init(model: AppModel) {
+    init(model: AppModel, windowDefaults: UserDefaults = .standard) {
         self.model = model
+        self.windowDefaults = windowDefaults
         super.init()
 
         model.onStatusBadgeChanged = { [weak self] totalSkills, issuesCount in
@@ -719,18 +820,49 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             NSApp.setActivationPolicy(.regular)
         }
 
+        isClosingLibraryWindow = false
+        let wasVisible = libraryWindow?.isVisible ?? false
+
         if libraryWindow == nil {
             let hostingController = NSHostingController(rootView: LibraryWindowView(model: model))
+            hostingController.sizingOptions = []
             let window = NSWindow(contentViewController: hostingController)
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            window.collectionBehavior.insert(.fullScreenPrimary)
             window.toolbarStyle = .unified
             window.title = "SkillShelf"
-            window.setContentSize(NSSize(width: 1280, height: 800))
-            window.minSize = NSSize(width: 960, height: 580)
+            window.minSize = LibraryWindowGeometry.minimumSize
             window.isReleasedWhenClosed = false
             window.delegate = self
-            window.center()
+
+            let screens = NSScreen.screens.map(\.visibleFrame)
+            let primaryScreen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            let initialFrame = LibraryWindowGeometry.resolvedFrame(
+                savedFrame: LibraryWindowGeometry.loadFrame(from: windowDefaults),
+                screens: screens,
+                primaryScreen: primaryScreen
+            )
+            window.setFrame(initialFrame, display: false)
+            if screens.isEmpty {
+                window.center()
+            }
             self.libraryWindow = window
+        } else if !wasVisible, let window = libraryWindow, !window.styleMask.contains(.fullScreen) {
+            let screens = NSScreen.screens.map(\.visibleFrame)
+            let primaryScreen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            let restoredFrame = LibraryWindowGeometry.resolvedFrame(
+                savedFrame: LibraryWindowGeometry.loadFrame(from: windowDefaults) ?? window.frame,
+                screens: screens,
+                primaryScreen: primaryScreen
+            )
+            window.setFrame(restoredFrame, display: false)
+        }
+
+        if !wasVisible,
+           let window = libraryWindow,
+           LibraryWindowGeometry.loadFullScreen(from: windowDefaults),
+           !window.styleMask.contains(.fullScreen) {
+            pendingLibraryFullScreenRestore = true
         }
 
         libraryWindow?.makeKeyAndOrderFront(nil)
@@ -738,6 +870,54 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
             let activation = signposter?.beginInterval("Request Library Activation")
             NSApp.activate(ignoringOtherApps: true)
             if let activation { signposter?.endInterval("Request Library Activation", activation) }
+        }
+    }
+
+    func prepareForTermination() {
+        isTerminating = true
+        if let window = libraryWindow, window.isVisible, !isClosingLibraryWindow {
+            persistLibraryWindowState(window)
+        }
+    }
+
+    private func persistLibraryWindowState(_ window: NSWindow) {
+        let isFullScreen = window.styleMask.contains(.fullScreen)
+        LibraryWindowGeometry.saveFullScreen(isFullScreen, to: windowDefaults)
+        if !isFullScreen && !isTransitioningLibraryFullScreen {
+            LibraryWindowGeometry.saveFrame(window.frame, to: windowDefaults)
+        }
+    }
+
+    private func persistLibraryNormalFrameIfAppropriate(_ window: NSWindow) {
+        guard window === libraryWindow,
+              !isTransitioningLibraryFullScreen,
+              !isClosingLibraryWindow,
+              !isTerminating,
+              !window.styleMask.contains(.fullScreen) else {
+            return
+        }
+        LibraryWindowGeometry.saveFrame(window.frame, to: windowDefaults)
+    }
+
+    private func restorePendingLibraryFullScreenIfNeeded() {
+        guard pendingLibraryFullScreenRestore,
+              let window = libraryWindow,
+              window.isVisible,
+              !isClosingLibraryWindow,
+              !isTransitioningLibraryFullScreen,
+              !window.styleMask.contains(.fullScreen) else {
+            return
+        }
+        pendingLibraryFullScreenRestore = false
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, window === self.libraryWindow,
+                  window.isVisible,
+                  !self.isClosingLibraryWindow,
+                  !self.isTransitioningLibraryFullScreen,
+                  !window.styleMask.contains(.fullScreen) else {
+                return
+            }
+            window.toggleFullScreen(nil)
         }
     }
 
@@ -777,8 +957,81 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
         }
     }
 
+    func windowDidMove(_ notification: Notification) {
+        if let window = notification.object as? NSWindow {
+            persistLibraryNormalFrameIfAppropriate(window)
+        }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if let window = notification.object as? NSWindow {
+            persistLibraryNormalFrameIfAppropriate(window)
+        }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        if let window = notification.object as? NSWindow {
+            persistLibraryNormalFrameIfAppropriate(window)
+        }
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === libraryWindow {
+            isTransitioningLibraryFullScreen = true
+        }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === libraryWindow {
+            isTransitioningLibraryFullScreen = false
+            LibraryWindowGeometry.saveFullScreen(true, to: windowDefaults)
+        }
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        if window === libraryWindow {
+            isTransitioningLibraryFullScreen = false
+        }
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === libraryWindow {
+            isTransitioningLibraryFullScreen = true
+        }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === libraryWindow {
+            isTransitioningLibraryFullScreen = false
+            if !isClosingLibraryWindow && !isTerminating {
+                LibraryWindowGeometry.saveFullScreen(false, to: windowDefaults)
+            }
+        }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        if window === libraryWindow {
+            isTransitioningLibraryFullScreen = false
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === libraryWindow {
+            isClosingLibraryWindow = true
+            persistLibraryWindowState(sender)
+        }
+        return true
+    }
+
     func windowWillClose(_ notification: Notification) {
         let closing = notification.object as? NSWindow
+        if let closing, closing === libraryWindow {
+            pendingLibraryFullScreenRestore = false
+            if !isClosingLibraryWindow {
+                isClosingLibraryWindow = true
+                persistLibraryWindowState(closing)
+            }
+        }
         let libraryStillVisible = (libraryWindow != nil && libraryWindow !== closing && libraryWindow!.isVisible)
         let settingsStillVisible = (settingsWindow != nil && settingsWindow !== closing && settingsWindow!.isVisible)
         if !libraryStillVisible && !settingsStillVisible {
@@ -788,6 +1041,9 @@ final class DesktopShellCoordinator: NSObject, NSWindowDelegate, UNUserNotificat
 
     func windowDidBecomeKey(_ notification: Notification) {
         activeInteractionSignposter?.emitEvent("Library Became Key")
+        if let window = notification.object as? NSWindow, window === libraryWindow {
+            restorePendingLibraryFullScreenIfNeeded()
+        }
     }
 }
 

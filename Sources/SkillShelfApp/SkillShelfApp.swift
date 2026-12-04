@@ -76,6 +76,10 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        shell?.prepareForTermination()
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             if url.scheme?.lowercased() == "skillshelf" {
