@@ -264,6 +264,49 @@ struct SkillShelfCoreTests {
         #expect(try String(contentsOfFile: "\(local)/SKILL.md", encoding: .utf8).contains("Local edits"))
     }
 
+    @Test("Identical skills can be linked despite Finder and archive metadata changes")
+    func consolidationIgnoresDisposableMetadata() throws {
+        let (root, store) = try makeIsolatedSandbox()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: root) }
+        let vault = "\(root)/.agents/skills/audit-ui"
+        let local = "\(root)/.claude/skills/audit-ui"
+        for path in [vault, local] {
+            try writeSkill(at: path, name: "audit-ui", description: "Audit UI.", body: "Same copy")
+        }
+        try fm.createDirectory(atPath: "\(local)/__MACOSX", withIntermediateDirectories: false)
+        try Data("archive metadata".utf8).write(to: URL(fileURLWithPath: "\(local)/__MACOSX/._SKILL.md"))
+        try Data("old Finder metadata".utf8).write(to: URL(fileURLWithPath: "\(local)/.DS_Store"))
+
+        let triage = SkillTriage(store: store)
+        let plan = triage.consolidationPlan(slug: "audit-ui", sourcePath: local, duplicatePaths: [], matchingCopies: true)
+        try Data("new Finder metadata".utf8).write(to: URL(fileURLWithPath: "\(local)/.DS_Store"))
+
+        #expect(triage.consolidateToShared(plan).success)
+        #expect(try fm.destinationOfSymbolicLink(atPath: local) == vault)
+    }
+
+    @Test("The identical-copy shortcut does not discard excluded user backups")
+    func consolidationStillProtectsExcludedUserFiles() throws {
+        let (root, store) = try makeIsolatedSandbox()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: root) }
+        let vault = "\(root)/.agents/skills/audit-ui"
+        let local = "\(root)/.claude/skills/audit-ui"
+        for path in [vault, local] {
+            try writeSkill(at: path, name: "audit-ui", description: "Audit UI.", body: "Same copy")
+        }
+        try fm.createDirectory(atPath: "\(local)/backups", withIntermediateDirectories: false)
+        let backup = URL(fileURLWithPath: "\(local)/backups/previous.txt")
+        try Data("keep this backup".utf8).write(to: backup)
+
+        let triage = SkillTriage(store: store)
+        let plan = triage.consolidationPlan(slug: "audit-ui", sourcePath: local, duplicatePaths: [], matchingCopies: true)
+        #expect(!triage.consolidateToShared(plan).success)
+        #expect(!ShelfStore.isSymbolicLink(atPath: local))
+        #expect(try Data(contentsOf: backup) == Data("keep this backup".utf8))
+    }
+
     @Test("A failed shortcut install restores all previous entries", arguments: [false, true])
     func failedConsolidationRestoresOriginals(vaultIsShortcut: Bool) throws {
         let (root, store) = try makeIsolatedSandbox()

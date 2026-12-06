@@ -127,7 +127,7 @@ public struct SkillTriage: Sendable {
         // An "identical copies" review must never discard a newly divergent folder.
         let copiesMatch = !matchingCopies || reviewedEntries.map { entries in
             func contents(_ path: String) -> [String: String]? {
-                entries[path]?.filter { !$0.key.isEmpty && ($0.key as NSString).lastPathComponent != ".DS_Store" }
+                entries[path]?.filter { !$0.key.isEmpty }
             }
             return linkPaths.allSatisfy { contents($0) == contents(source) }
         } == true
@@ -258,6 +258,9 @@ public struct SkillTriage: Sendable {
                     if !relative.isEmpty { entries[relative] = "directory" }
                     guard !ancestors.contains(path) else { return }
                     for name in try fm.contentsOfDirectory(atPath: path) {
+                        // Other scanner exclusions can contain valuable data (e.g. .git, backups, or history).
+                        // Only disposable Finder and archive metadata is irrelevant to a destructive review.
+                        if name == ".DS_Store" || name == "__MACOSX" { continue }
                         try walk("\(path)/\(name)", relative: relative.isEmpty ? name : "\(relative)/\(name)",
                                  ancestors: ancestors.union([path]))
                     }
