@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct TriageActionResult: Sendable {
@@ -18,6 +19,7 @@ public struct SkillConsolidationPlan: Sendable {
     public let linkPaths: [String]
     public let vaultExists: Bool
     fileprivate let slug: String
+    fileprivate let reviewedEntries: [String: [String: String]]?
 }
 
 public struct SkillTriage: Sendable {
@@ -119,89 +121,166 @@ public struct SkillTriage: Sendable {
             // When keeping a vault symlink, its backing directory must stay in place to avoid a cycle.
             return !keepVault || ShelfStore.resolveRealPath(path) != realVault
         }.sorted()
+        let source = keepVault ? vaultPath : selectedPath
+        let reviewedPaths = Set(linkPaths + [source, vaultPath])
+        let reviewedEntries = try? Self.consolidationSnapshots(reviewedPaths)
+        // An "identical copies" review must never discard a newly divergent folder.
+        let copiesMatch = !matchingCopies || reviewedEntries.map { entries in
+            func contents(_ path: String) -> [String: String]? {
+                entries[path]?.filter { !$0.key.isEmpty && ($0.key as NSString).lastPathComponent != ".DS_Store" }
+            }
+            return linkPaths.allSatisfy { contents($0) == contents(source) }
+        } == true
         return SkillConsolidationPlan(
-            sourcePath: keepVault ? vaultPath : selectedPath,
+            sourcePath: source,
             vaultPath: vaultPath,
             linkPaths: linkPaths,
             vaultExists: pathExists(vaultPath),
-            slug: slug
+            slug: slug,
+            reviewedEntries: copiesMatch ? reviewedEntries : nil
         )
     }
 
     public func consolidateToShared(_ plan: SkillConsolidationPlan) -> TriageActionResult {
+        consolidateToShared(plan, moveItem: FileManager.default.moveItem(atPath:toPath:))
+    }
+
+    // Inject the move operation in tests to exercise failures after earlier swaps succeed.
+    func consolidateToShared(
+        _ plan: SkillConsolidationPlan,
+        moveItem: (String, String) throws -> Void
+    ) -> TriageActionResult {
         let fm = FileManager.default
-        let home = store.userHome
-        let vaultRoot = (plan.vaultPath as NSString).deletingLastPathComponent
         let replacingVault = plan.sourcePath != plan.vaultPath
-        let stalePlan = "The shared vault changed. Review the affected locations again."
-        guard plan.vaultPath == configuredVaultPath(for: plan.slug), plan.vaultExists == pathExists(plan.vaultPath) else {
+        let stalePlan = "The skill copies or shared vault changed or could not be read. Review the affected locations again."
+        guard plan.vaultPath == configuredVaultPath(for: plan.slug),
+              let reviewedEntries = plan.reviewedEntries,
+              isDirectory(plan.sourcePath),
+              reviewStillMatches(reviewedEntries) else {
             return TriageActionResult(success: false, error: stalePlan)
         }
-        guard !plan.sourcePath.isEmpty, isDirectory(plan.sourcePath) else {
-            return TriageActionResult(success: false, error: "Source folder does not exist: \(PathUtils.toTilde(plan.sourcePath, home: home))")
-        }
+        let destinations = (replacingVault ? [plan.vaultPath] : []) + plan.linkPaths
         let realVault = ShelfStore.resolveRealPath(plan.vaultPath)
         guard replacingVault ? ShelfStore.resolveRealPath(plan.sourcePath) != realVault
-            : !plan.linkPaths.contains(where: { ShelfStore.resolveRealPath($0) == realVault }) else {
+            : !plan.linkPaths.contains(where: { ShelfStore.resolveRealPath($0) == realVault }),
+              !destinations.contains(where: { path in
+                  destinations.contains { $0.hasPrefix(path + "/") }
+                      || VaultClient.isProtectedNonOverwritePath(path, home: store.userHome)
+              }) else {
             return TriageActionResult(success: false, error: stalePlan)
+        }
+
+        var stagingDirectories: [String] = []
+        var swaps: [(destination: String, replacement: String, backup: String)] = []
+        var moves: [(from: String, to: String)] = []
+        var preserveBackups = false
+        defer {
+            if !preserveBackups {
+                for path in stagingDirectories { try? fm.removeItem(atPath: path) }
+            }
+        }
+
+        func move(_ from: String, _ to: String) throws {
+            try moveItem(from, to)
+            moves.append((from, to))
         }
 
         do {
-            if replacingVault {
-                try fm.createDirectory(atPath: vaultRoot, withIntermediateDirectories: true)
-                let stagedCopy = (vaultRoot as NSString).appendingPathComponent(".\(UUID().uuidString)")
-                defer { try? fm.removeItem(atPath: stagedCopy) }
-                try ShelfStore.copyDirectoryDereferencingSymlinks(from: plan.sourcePath, to: stagedCopy)
-                if plan.vaultExists {
-                    try Self.replaceVaultCopy(at: plan.vaultPath, with: stagedCopy)
+            // Stage every replacement beside its destination before moving any original.
+            for destination in destinations {
+                let parent = (destination as NSString).deletingLastPathComponent
+                try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                let staging = "\(parent)/.skillshelf-consolidation-\(UUID().uuidString)"
+                try fm.createDirectory(atPath: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                stagingDirectories.append(staging)
+                let replacement = "\(staging)/replacement"
+                if destination == plan.vaultPath {
+                    try ShelfStore.copyDirectoryDereferencingSymlinks(from: plan.sourcePath, to: replacement)
                 } else {
-                    try fm.moveItem(atPath: stagedCopy, toPath: plan.vaultPath)
+                    try fm.createSymbolicLink(atPath: replacement, withDestinationPath: plan.vaultPath)
                 }
+                swaps.append((destination, replacement, "\(staging)/original"))
             }
 
-            var linkedCount = 0
-            for pathToReplace in plan.linkPaths {
-                if VaultClient.isProtectedNonOverwritePath(pathToReplace, home: home) {
-                    continue
+            guard reviewStillMatches(reviewedEntries) else {
+                return TriageActionResult(success: false, error: stalePlan)
+            }
+            for swap in swaps {
+                if pathExists(swap.destination) {
+                    try move(swap.destination, swap.backup)
                 }
-                if pathExists(pathToReplace) {
-                    try fm.removeItem(atPath: pathToReplace)
-                }
-                let parent = (pathToReplace as NSString).deletingLastPathComponent
-                try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
-                try fm.createSymbolicLink(atPath: pathToReplace, withDestinationPath: plan.vaultPath)
-                linkedCount += 1
+                try move(swap.replacement, swap.destination)
             }
 
             return TriageActionResult(
                 success: true,
-                message: "Consolidated \(plan.slug) into \(PathUtils.toTilde(plan.vaultPath, home: home)) and linked \(linkedCount) path(s)."
+                message: "Consolidated \(plan.slug) into \(PathUtils.toTilde(plan.vaultPath, home: store.userHome)) and linked \(plan.linkPaths.count) path(s)."
             )
         } catch {
-            return TriageActionResult(success: false, error: error.localizedDescription)
+            // Keep going if one restore fails; never delete original backups after a failed rollback.
+            var recoveryPaths: [String] = []
+            for entry in moves.reversed() {
+                do {
+                    try moveItem(entry.to, entry.from)
+                } catch {
+                    if swaps.contains(where: { $0.backup == entry.to }) {
+                        recoveryPaths.append(entry.to)
+                    }
+                    preserveBackups = true
+                }
+            }
+            let recovery = recoveryPaths.isEmpty ? "" : " Original copies could not be restored and are saved at: \(recoveryPaths.joined(separator: ", "))."
+            return TriageActionResult(success: false, error: error.localizedDescription + recovery)
         }
     }
 
-    static func replaceVaultCopy(at vaultPath: String, with stagedCopy: String) throws {
+    private func reviewStillMatches(_ entries: [String: [String: String]]) -> Bool {
+        entries.keys.allSatisfy { fileEntryPath($0) == $0 }
+            && (try? Self.consolidationSnapshots(Set(entries.keys))) == entries
+    }
+
+    private static func consolidationSnapshots(_ paths: Set<String>) throws -> [String: [String: String]] {
         let fm = FileManager.default
-        let backupPath = "\(stagedCopy).backup"
-        try fm.moveItem(atPath: vaultPath, toPath: backupPath)
-
-        do {
-            try fm.moveItem(atPath: stagedCopy, toPath: vaultPath)
-        } catch let installError {
-            do {
-                try fm.moveItem(atPath: backupPath, toPath: vaultPath)
-            } catch {
-                throw CocoaError(.fileWriteUnknown, userInfo: [
-                    NSLocalizedDescriptionKey: "\(installError.localizedDescription) The original vault copy could not be restored and is at \(backupPath).",
-                    NSUnderlyingErrorKey: error
-                ])
+        var snapshots: [String: [String: String]] = [:]
+        for root in paths {
+            var entries: [String: String] = [:]
+            func walk(_ path: String, relative: String, ancestors: Set<String>) throws {
+                let attributes = try fm.attributesOfItem(atPath: path)
+                switch attributes[.type] as? FileAttributeType {
+                case .typeSymbolicLink:
+                    entries[relative] = "link:" + (try fm.destinationOfSymbolicLink(atPath: path))
+                    let resolved = ShelfStore.resolveRealPath(path)
+                    // Track the link itself and the files reached through it, without recursing into cycles.
+                    if resolved != path, fm.fileExists(atPath: resolved), !ancestors.contains(resolved) {
+                        try walk(resolved, relative: relative.isEmpty ? "" : relative + "/", ancestors: ancestors)
+                    }
+                case .typeDirectory:
+                    if !relative.isEmpty { entries[relative] = "directory" }
+                    guard !ancestors.contains(path) else { return }
+                    for name in try fm.contentsOfDirectory(atPath: path) {
+                        try walk("\(path)/\(name)", relative: relative.isEmpty ? name : "\(relative)/\(name)",
+                                 ancestors: ancestors.union([path]))
+                    }
+                case .typeRegular:
+                    let data = try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+                    let digest = SHA256.hash(data: data).map { String(format: "%02x", Int($0)) }.joined()
+                    entries[relative] = "file:\(attributes[.posixPermissions] ?? 0):\(digest)"
+                default:
+                    throw CocoaError(.fileReadUnsupportedScheme)
+                }
             }
-            throw installError
-        }
 
-        try? fm.removeItem(atPath: backupPath)
+            // Track missing entries too, so a newly created folder is never silently replaced.
+            do {
+                _ = try fm.attributesOfItem(atPath: root)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                snapshots[root] = ["": "missing"]
+                continue
+            }
+            try walk(root, relative: "", ancestors: [])
+            snapshots[root] = entries
+        }
+        return snapshots
     }
 
     private func configuredVaultPath(for slug: String) -> String {
