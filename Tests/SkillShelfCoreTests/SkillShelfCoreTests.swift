@@ -307,6 +307,36 @@ struct SkillShelfCoreTests {
         #expect(try Data(contentsOf: backup) == Data("keep this backup".utf8))
     }
 
+    @Test("Consolidation refuses to discard unreviewed folders", arguments: [false, true])
+    func consolidationProtectsUnreviewedFolders(identicalCopies: Bool) throws {
+        let (root, store) = try makeIsolatedSandbox()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: root) }
+        let vault = "\(root)/.agents/skills/audit-ui"
+        let local = "\(root)/.claude/skills/audit-ui"
+        let other = "\(root)/.codex/skills/audit-ui"
+        let paths = identicalCopies ? [local, other] : [local]
+        for path in paths {
+            try writeSkill(at: path, name: "audit-ui", description: "Audit UI.", body: "Same copy")
+            try fm.createDirectory(atPath: "\(path)/extras/backups", withIntermediateDirectories: true)
+            try Data("keep this backup".utf8).write(to: URL(fileURLWithPath: "\(path)/extras/backups/previous.txt"))
+        }
+
+        let triage = SkillTriage(store: store)
+        let plan = triage.consolidationPlan(
+            slug: "audit-ui", sourcePath: local, duplicatePaths: identicalCopies ? [other] : [], matchingCopies: identicalCopies
+        )
+        let result = triage.consolidateToShared(plan)
+        #expect(!result.success)
+        #expect(result.error?.contains("\(local)/extras/backups") == true)
+        #expect(!ShelfStore.isSymbolicLink(atPath: local))
+        for path in paths {
+            let backup = URL(fileURLWithPath: "\(path)/extras/backups/previous.txt")
+            #expect(try Data(contentsOf: backup) == Data("keep this backup".utf8))
+        }
+        #expect(!fm.fileExists(atPath: vault))
+    }
+
     @Test("A failed shortcut install restores all previous entries", arguments: [false, true])
     func failedConsolidationRestoresOriginals(vaultIsShortcut: Bool) throws {
         let (root, store) = try makeIsolatedSandbox()

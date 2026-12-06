@@ -170,6 +170,22 @@ public struct SkillTriage: Sendable {
             return TriageActionResult(success: false, error: stalePlan)
         }
 
+        // Review Card does not show scanner-excluded data. Never remove a physical
+        // copy containing it, even if both copies match or this is the chosen keeper.
+        for path in destinations {
+            guard let entries = reviewedEntries[path], entries[""] == nil else { continue }
+            if let excluded = entries.keys.sorted().first(where: { relative in
+                let name = (relative as NSString).lastPathComponent
+                let isDirectory = entries[relative] == "directory" || entries[relative + "/"] == "directory"
+                return HarnessCatalog.isIgnoredEntry(name, isDirectory: isDirectory)
+            }) {
+                return TriageActionResult(
+                    success: false,
+                    error: "Nothing was moved. Review Card does not show \(path)/\(excluded). Move it somewhere safe before consolidating."
+                )
+            }
+        }
+
         var stagingDirectories: [String] = []
         var swaps: [(destination: String, replacement: String, backup: String)] = []
         var moves: [(from: String, to: String)] = []
