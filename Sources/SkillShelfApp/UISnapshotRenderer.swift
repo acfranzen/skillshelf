@@ -5,6 +5,65 @@ import SkillShelfCore
 /// Renders pixel-accurate snapshots of real macOS 26 `NSWindow` + `NSHostingController` / `NSHostingView` hierarchies.
 @MainActor
 enum UISnapshotRenderer {
+    static func renderUsageShowcase(model: AppModel, outputDir: String) async {
+        try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        model.usageTimeRange = .allTime
+        // Wait briefly for the startup incremental usage pass (~500ms) so status & counts are settled
+        for _ in 0..<25 where model.isIndexingUsage {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        model.reloadUsageSummaries()
+
+        let broSkill = model.scanResult.skills.first(where: { $0.slug.lowercased() == "bro" })
+            ?? model.scanResult.skills.max(by: { model.usageCount(for: $0) < model.usageCount(for: $1) })
+
+        if let broSkill {
+            model.selectedSkillId = broSkill.id
+            await captureDirectSheetSnapshot(
+                SkillDetailPane(model: model, skill: broSkill),
+                size: CGSize(width: 1100, height: 760),
+                appearance: .darkAqua,
+                to: "\(outputDir)/01-bro-inspector-dark.png"
+            )
+            await captureDirectSheetSnapshot(
+                SkillDetailPane(model: model, skill: broSkill),
+                size: CGSize(width: 1100, height: 760),
+                appearance: .aqua,
+                to: "\(outputDir)/02-bro-inspector-light.png"
+            )
+            await captureDirectSheetSnapshot(
+                SkillDetailPane(model: model, skill: broSkill, initialUsageChartExpanded: true),
+                size: CGSize(width: 1100, height: 760),
+                appearance: .darkAqua,
+                to: "\(outputDir)/03-bro-usage-modal-dark.png"
+            )
+        }
+
+        model.sidebarSelection = .all
+        model.browserLayoutMode = .cards
+        model.isInspectorPresented = false
+        model.sortOrder = .mostUsed
+        await captureDirectSheetSnapshot(
+            HeroWindowShowcaseView(model: model),
+            size: CGSize(width: 1440, height: 860),
+            appearance: .darkAqua,
+            to: "\(outputDir)/03-library-most-used-dark.png"
+        )
+
+        await captureFloatingPanelSnapshot(
+            SettingsWindowView(
+                model: model,
+                initialTab: .sync,
+                onOpenLibrary: {},
+                onOpenFlaggedTriage: {}
+            ),
+            panelSize: CGSize(width: 460, height: 396),
+            cornerRadius: 14,
+            appearance: .darkAqua,
+            to: "\(outputDir)/04-settings-sync-usage-dark.png"
+        )
+    }
+
     static func renderAll(model: AppModel, outputDir: String) async {
         try? FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
 

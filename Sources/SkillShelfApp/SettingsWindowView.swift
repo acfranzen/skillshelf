@@ -221,6 +221,29 @@ struct SettingsWindowView: View {
 
             settingsGroup {
                 settingsRow(
+                    title: "Local Usage Index",
+                    subtitle: usageIndexSubtitle
+                ) {
+                    HStack(spacing: 6) {
+                        Button("Refresh") {
+                            model.refreshUsageIndex(reindex: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.isIndexingUsage)
+
+                        Button("Rebuild") {
+                            model.refreshUsageIndex(reindex: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.isIndexingUsage)
+                    }
+                }
+            }
+
+            settingsGroup {
+                settingsRow(
                     title: "Rescan Folders",
                     subtitle: "Refresh the list from disk without changing any files."
                 ) {
@@ -318,6 +341,20 @@ struct SettingsWindowView: View {
         guard let short else { return skillsText }
         let versionPart = build.map { "v\(short) (\($0))" } ?? "v\(short)"
         return "\(versionPart) · \(skillsText)"
+    }
+
+    private var usageIndexSubtitle: String {
+        if model.isIndexingUsage {
+            if let p = model.usageIndexProgress, p.totalFiles > 0 {
+                return "Indexing transcripts (\(p.scannedFiles)/\(p.totalFiles))…"
+            }
+            return "Indexing local harness transcripts…"
+        }
+        let status = model.usageIndexStatus
+        if status.totalInvocations == 0 && status.indexedFiles == 0 {
+            return "Counts skill runs across local harnesses in ~/.skillemetry/usage.sqlite."
+        }
+        return "\(status.totalInvocations) runs across \(status.uniqueSkills) skills · \(status.indexedFiles) transcripts indexed."
     }
 
     private func updatesSubtitle(for updates: AppUpdates) -> String {

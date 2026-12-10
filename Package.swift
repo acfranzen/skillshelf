@@ -37,6 +37,7 @@ let package = Package(
             name: "SkillShelfCore",
             linkerSettings: [
                 .linkedLibrary("z"),
+                .linkedLibrary("sqlite3"),
                 .linkedFramework("CoreServices"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("Security")

@@ -64,6 +64,10 @@ public struct ShelfStore: Sendable {
         (skillemetryBase as NSString).appendingPathComponent("vault-credentials.json")
     }
 
+    public var usageDatabasePath: String {
+        (skillemetryBase as NSString).appendingPathComponent("usage.sqlite")
+    }
+
     public func versionsDir(for slug: String) -> String {
         ((shelfHome as NSString).appendingPathComponent("versions") as NSString).appendingPathComponent(slug)
     }

@@ -10,6 +10,7 @@ struct SkillDetailPane: View {
     @Bindable var model: AppModel
     let skill: Skill
     var onClose: (() -> Void)? = nil
+    var initialUsageChartExpanded: Bool = false
 
     @State private var showRawPrompt: Bool = false
     @State private var isSummaryExpanded: Bool = false
@@ -32,6 +33,14 @@ struct SkillDetailPane: View {
     @State private var manualGitHubInput = ""
     @State private var manualGitHubError: String?
     @State private var isLinkingManualGitHub = false
+    @State private var isUsageChartExpanded = false
+    @State private var isHoveringMiniStrip = false
+    @State private var isHoveringUniversalRow = false
+    @State private var selectedChartHarnessFilter: String? = nil
+    @State private var hoveredChartDayKey: String? = nil
+    @State private var miniStripDailyBuckets: [UsageDailyBucket] = []
+    @State private var modalDailyBuckets: [UsageDailyBucket] = []
+    @State private var modalRecentRuns: [SkillInvocationRecord] = []
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -83,6 +92,10 @@ struct SkillDetailPane: View {
         colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.09)
     }
 
+    private var usageChartRefreshKey: String {
+        "\(skill.slug.lowercased())|\(model.usageTimeRange.rawValue)|\(selectedChartHarnessFilter ?? "all")|\(model.usageIndexStatus.totalInvocations)"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             topHeaderBar
@@ -93,14 +106,15 @@ struct SkillDetailPane: View {
                 if geometry.size.width >= 740 {
                     HStack(alignment: .top, spacing: 28) {
                         ScrollView(.vertical, showsIndicators: false) {
-                            VStack(alignment: .leading, spacing: 22) {
+                            VStack(alignment: .leading, spacing: 18) {
                                 copyReviewCards
                                 descriptionSection
+                                usageMiniStrip
                                 harnessAvailabilitySection
                             }
                             .padding(.trailing, 2)
                         }
-                        .frame(width: min(365, geometry.size.width * 0.34))
+                        .frame(width: min(375, geometry.size.width * 0.35))
 
                         instructionsColumn(scrolls: true)
                     }
@@ -108,9 +122,10 @@ struct SkillDetailPane: View {
                     .padding(.vertical, 24)
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 20) {
+                        LazyVStack(alignment: .leading, spacing: 18) {
                             copyReviewCards
                             descriptionSection
+                            usageMiniStrip
                             instructionsColumn(scrolls: false)
                             harnessAvailabilitySection
                         }
@@ -124,6 +139,30 @@ struct SkillDetailPane: View {
             bottomFooterBar
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .overlay {
+            FastModalHost(
+                isPresented: isUsageChartExpanded,
+                maxWidth: 560,
+                maxHeight: 472,
+                onDismiss: { isUsageChartExpanded = false }
+            ) {
+                usageChartExpandedModalBody
+            }
+        }
+        .onAppear {
+            if initialUsageChartExpanded && !isUsageChartExpanded {
+                isUsageChartExpanded = true
+            }
+            reloadChartData()
+        }
+        .onChange(of: usageChartRefreshKey) { _, _ in
+            reloadChartData()
+        }
+        .onKeyPress(.escape) {
+            guard isUsageChartExpanded else { return .ignored }
+            isUsageChartExpanded = false
+            return .handled
+        }
         .task(id: skill.id) {
             guard skill.invalid != true,
                   repoInfo == nil,
@@ -135,6 +174,21 @@ struct SkillDetailPane: View {
         .sheet(isPresented: $showingManualGitHubSheet) {
             manualGitHubLinkSheet
         }
+    }
+
+    private func setUsageChartExpanded(_ expanded: Bool) {
+        if expanded {
+            hoveredChartDayKey = nil
+            reloadChartData()
+        }
+        isUsageChartExpanded = expanded
+    }
+
+    private func reloadChartData() {
+        miniStripDailyBuckets = model.dailyUsage(for: skill, days: 14)
+        let modalDays = model.usageTimeRange == .last7Days ? 7 : 30
+        modalDailyBuckets = model.dailyUsage(for: skill, days: modalDays, harness: selectedChartHarnessFilter)
+        modalRecentRuns = model.recentUsageInvocations(for: skill, harness: selectedChartHarnessFilter, limit: 5)
     }
 
     // MARK: - Top Header Bar
@@ -1466,8 +1520,424 @@ struct SkillDetailPane: View {
         }
     }
 
+    // MARK: - Compact Usage Mini Strip + Shared-Element Chart Modal
+
+    private var usageMiniStripContent: some View {
+        let summary = model.usageSummary(for: skill)
+        let total = summary?.totalCount ?? 0
+        let maxDay = max(1, miniStripDailyBuckets.map(\.totalCount).max() ?? 1)
+
+        return HStack(spacing: 8) {
+            Button {
+                setUsageChartExpanded(true)
+            } label: {
+                HStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 3.5) {
+                        Text("\(total)")
+                            .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(total > 0 ? .primary : .secondary)
+                        Text(total == 1 ? "use" : "uses")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
+
+                    // Compact 14-day sparkline preview
+                    HStack(alignment: .bottom, spacing: 2) {
+                        ForEach(Array(miniStripDailyBuckets.enumerated()), id: \.element.id) { idx, bucket in
+                            let isLast = idx == miniStripDailyBuckets.count - 1
+                            let fraction = bucket.totalCount == 0
+                                ? 0.14
+                                : max(0.22, Double(bucket.totalCount) / Double(maxDay))
+                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                .fill(
+                                    bucket.totalCount == 0
+                                        ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12)
+                                        : (isLast ? Color.accentColor : Color.accentColor.opacity(0.65))
+                                )
+                                .frame(width: 2.5, height: max(2, CGFloat(fraction) * 16))
+                        }
+                    }
+                    .frame(height: 16, alignment: .bottom)
+
+                    if model.isIndexingUsage {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if let lastUsed = summary?.lastUsedAt {
+                        Text(relativeUsageTime(lastUsed))
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("Unused")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 2)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePressButtonStyle(pressedScale: 0.985))
+            .help("Open interactive usage chart")
+
+            Picker("Time Range", selection: $model.usageTimeRange) {
+                ForEach(UsageTimeRange.allCases) { range in
+                    Text(range.label).tag(range)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.mini)
+            .frame(width: 112)
+        }
+        .padding(.horizontal, 11)
+        .frame(height: 36)
+    }
+
+    private var usageMiniStrip: some View {
+        usageMiniStripContent
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        isHoveringMiniStrip
+                            ? (colorScheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.05))
+                            : cardSurfaceColor
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isHoveringMiniStrip
+                            ? (colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.16))
+                            : cardBorderColor,
+                        lineWidth: 1
+                    )
+            )
+            .onHover { hovering in
+                withAnimation(SkillemetryMotion.hover) {
+                    isHoveringMiniStrip = hovering
+                }
+            }
+    }
+
+    private var usageChartExpandedModalBody: some View {
+        let summary = model.usageSummary(for: skill)
+        let totalInRange = selectedChartHarnessFilter.map { summary?.count(forHarness: $0) ?? 0 } ?? (summary?.totalCount ?? 0)
+        let sortedHarnesses = (summary?.byHarness ?? [:]).sorted { lhs, rhs in
+            lhs.value != rhs.value ? lhs.value > rhs.value : lhs.key < rhs.key
+        }
+        let maxDayCount = max(1, modalDailyBuckets.map(\.totalCount).max() ?? 1)
+        let peakBucket = modalDailyBuckets.max { $0.totalCount < $1.totalCount }
+        let hoveredBucket = hoveredChartDayKey.flatMap { key in modalDailyBuckets.first(where: { $0.dayKey == key }) }
+
+        return VStack(alignment: .leading, spacing: 16) {
+            // Modal header
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("\(totalInRange)")
+                            .font(.system(size: 24, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                        Text(totalInRange == 1 ? "use" : "uses")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        if let lastUsed = summary?.lastUsedAt {
+                            Text("· Last \(relativeUsageTime(lastUsed).lowercased())")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("\(skill.name) local activity")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                }
+
+                Spacer(minLength: 8)
+
+                Picker("Time Range", selection: $model.usageTimeRange) {
+                    ForEach(UsageTimeRange.allCases) { range in
+                        Text(range.label).tag(range)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .frame(width: 128)
+
+                Button {
+                    setUsageChartExpanded(false)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(TactilePressButtonStyle())
+                .help("Close usage chart (Esc)")
+            }
+
+            // Interactive harness filter chips
+            if !sortedHarnesses.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        chartFilterChip(
+                            label: "All",
+                            appKey: nil,
+                            count: summary?.totalCount ?? 0,
+                            isSelected: selectedChartHarnessFilter == nil
+                        ) {
+                            selectedChartHarnessFilter = nil
+                        }
+                        ForEach(sortedHarnesses, id: \.key) { item in
+                            chartFilterChip(
+                                label: HarnessCatalog.appLabel(for: item.key),
+                                appKey: item.key,
+                                count: item.value,
+                                isSelected: selectedChartHarnessFilter == item.key
+                            ) {
+                                selectedChartHarnessFilter = (selectedChartHarnessFilter == item.key) ? nil : item.key
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Interactive bar chart card
+            VStack(alignment: .leading, spacing: 10) {
+                // Live hover / summary readout line
+                HStack(spacing: 6) {
+                    if let active = hoveredBucket {
+                        Text(active.label)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text("\(active.totalCount) \(active.totalCount == 1 ? "use" : "uses")")
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.accentColor)
+                        if active.totalCount > 0 && selectedChartHarnessFilter == nil {
+                            let breakdown = active.byHarness
+                                .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+                                .prefix(3)
+                                .map { "\(HarnessCatalog.appLabel(for: $0.key)) \($0.value)" }
+                                .joined(separator: ", ")
+                            if !breakdown.isEmpty {
+                                Text("· \(breakdown)")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    } else if let peak = peakBucket, peak.totalCount > 0 {
+                        Text("Last \(modalDailyBuckets.count) days")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text("Peak \(peak.totalCount) on \(peak.label)")
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("No invocations recorded in this period.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                }
+                .frame(height: 18)
+
+                // Bars area
+                GeometryReader { chartGeo in
+                    let barHeightMax = max(24, chartGeo.size.height - 20)
+                    VStack(spacing: 6) {
+                        ZStack(alignment: .bottom) {
+                            // Subtle top and mid guide hairlines
+                            VStack {
+                                Divider().opacity(0.35)
+                                Spacer()
+                                Divider().opacity(0.22)
+                                Spacer()
+                                Divider().opacity(0.45)
+                            }
+                            .frame(height: barHeightMax)
+
+                            HStack(alignment: .bottom, spacing: modalDailyBuckets.count <= 14 ? 6 : 3) {
+                                ForEach(Array(modalDailyBuckets.enumerated()), id: \.element.id) { idx, bucket in
+                                    let isHovered = hoveredChartDayKey == bucket.dayKey
+                                    let isLatest = idx == modalDailyBuckets.count - 1
+                                    let frac: CGFloat = bucket.totalCount == 0
+                                        ? 0.04
+                                        : max(0.08, CGFloat(bucket.totalCount) / CGFloat(maxDayCount))
+
+                                    VStack(spacing: 0) {
+                                        Spacer(minLength: 0)
+                                        RoundedRectangle(cornerRadius: modalDailyBuckets.count <= 14 ? 4 : 2.5, style: .continuous)
+                                            .fill(
+                                                bucket.totalCount == 0
+                                                    ? Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08)
+                                                    : (isHovered
+                                                        ? Color.accentColor
+                                                        : (isLatest
+                                                            ? Color.accentColor.opacity(0.90)
+                                                            : Color.accentColor.opacity(0.58)))
+                                            )
+                                            .frame(height: max(3, barHeightMax * frac))
+                                            .animation(
+                                                reduceMotion ? nil : SkillemetryMotion.easeOut(duration: 0.20),
+                                                value: frac
+                                            )
+                                    }
+                                    .frame(maxWidth: .infinity, maxHeight: barHeightMax)
+                                    .contentShape(Rectangle())
+                                    .onHover { hovering in
+                                        if hovering {
+                                            hoveredChartDayKey = bucket.dayKey
+                                        } else if hoveredChartDayKey == bucket.dayKey {
+                                            hoveredChartDayKey = nil
+                                        }
+                                    }
+                                }
+                            }
+                            .frame(height: barHeightMax, alignment: .bottom)
+                        }
+
+                        // X-axis edge + mid labels
+                        HStack {
+                            Text(modalDailyBuckets.first?.label ?? "")
+                            Spacer()
+                            if modalDailyBuckets.count >= 5 {
+                                Text(modalDailyBuckets[modalDailyBuckets.count / 2].label)
+                                Spacer()
+                            }
+                            Text("Today")
+                        }
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                    }
+                }
+                .frame(height: 146)
+            }
+            .padding(14)
+            .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(cardBorderColor, lineWidth: 1)
+            )
+
+            // Recent runs footer
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Recent Runs")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                if modalRecentRuns.isEmpty {
+                    Text("No recent local runs for this filter.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                } else {
+                    VStack(spacing: 4) {
+                        ForEach(modalRecentRuns) { run in
+                            HStack(spacing: 8) {
+                                BrandIconView(appKey: run.harness, size: 13)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 16)
+                                Text(HarnessCatalog.appLabel(for: run.harness))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                if let proj = run.projectPath, !proj.isEmpty {
+                                    Text("· \((proj as NSString).lastPathComponent)")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 6)
+                                Text(relativeUsageTime(run.invokedAt))
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                colorScheme == .dark ? Color.white.opacity(0.035) : Color.black.opacity(0.025),
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .padding(20)
+    }
+
+    private func chartFilterChip(
+        label: String,
+        appKey: String?,
+        count: Int,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let appKey {
+                    BrandIconView(appKey: appKey, size: 12)
+                }
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+            }
+            .foregroundStyle(isSelected ? .primary : .secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                isSelected ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.13) : cardSurfaceColor,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isSelected ? Color.accentColor.opacity(0.45) : cardBorderColor,
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(TactilePressButtonStyle())
+    }
+
+    private func relativeUsageTime(_ iso: String) -> String {
+        guard let date = UsageDateFormat.parseISO(iso) else { return formattedDate(iso) }
+        let seconds = max(0, Date().timeIntervalSince(date))
+        if seconds < 60 { return "Just now" }
+        if seconds < 3_600 { return "\(Int(seconds / 60))m ago" }
+        if seconds < 86_400 { return "\(Int(seconds / 3_600))h ago" }
+        let days = Int(seconds / 86_400)
+        if days < 30 { return "\(days)d ago" }
+        return Self.shortDateFormatter.string(from: date)
+    }
+
+    private func rankedHarnesses(_ apps: [DetectedApp]) -> [DetectedApp] {
+        apps.sorted { lhs, rhs in
+            let cA = model.usageCount(for: skill, in: lhs.key)
+            let cB = model.usageCount(for: skill, in: rhs.key)
+            if cA != cB { return cA > cB }
+            let onA = model.isSkillEnabled(skill, in: lhs.key)
+            let onB = model.isSkillEnabled(skill, in: rhs.key)
+            if onA != onB { return onA && !onB }
+            return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
+        }
+    }
+
     private var harnessAvailabilitySection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let totalSkillUses = max(1, model.usageCount(for: skill))
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Harnesses")
                     .font(.system(size: 15, weight: .semibold))
@@ -1490,84 +1960,11 @@ struct SkillDetailPane: View {
                     return model.skillAppEntries(for: skill).count { $0.enabled && $0.kind != .broken }
                 }()
                 Text("\(activeCount) active")
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 13.5).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
 
-            if isUniversalSharedSkill {
-                let universalKeys = HarnessCatalog.nativeSharedAgentsApps
-                let universalApps = model.primaryHarnesses.filter { universalKeys.contains($0.key) }
-                let dedicatedApps = model.primaryHarnesses.filter { !universalKeys.contains($0.key) }
-                let isUniversalActive = universalApps.contains { model.isSkillEnabled(skill, in: $0.key) }
-
-                VStack(alignment: .leading, spacing: 14) {
-                    // Universal Harnesses Card
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "globe")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(isUniversalActive ? Color.accentColor : Color.secondary)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Universal Harnesses")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                Text("Shared via ~/.agents/skills")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            Spacer()
-
-                            Toggle(
-                                "Universal Harnesses",
-                                isOn: Binding(
-                                    get: { isUniversalActive },
-                                    set: { newValue in model.requestToggleUniversalHarnesses(skill, enabled: newValue) }
-                                )
-                            )
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .tint(Color.accentColor)
-                            .disabled(!model.canMutateLibrary)
-                        }
-
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 8)], alignment: .leading, spacing: 8) {
-                            ForEach(universalApps) { app in
-                                HStack(spacing: 7) {
-                                    BrandIconView(appKey: app.key, size: 14)
-                                        .foregroundStyle(isUniversalActive ? .primary : .secondary)
-                                    Text(app.label)
-                                        .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundStyle(isUniversalActive ? .primary : .secondary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(
-                                    colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.85),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
-                            }
-                        }
-                    }
-                    .padding(16)
-                    .background(
-                        isUniversalActive ? Color.accentColor.opacity(0.08) : cardSurfaceColor,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(isUniversalActive ? Color.accentColor.opacity(0.28) : cardBorderColor, lineWidth: 1)
-                    )
-
-                    // Individual Harnesses Grouped List
-                    if !dedicatedApps.isEmpty {
-                        groupedHarnessList(dedicatedApps)
-                    }
-                }
-            } else if let repo = repoInfo {
+            if let repo = repoInfo {
                 let activeKeys: Set<String> = {
                     var keys = Set(repo.harnesses.map(\.harnessKey))
                     if keys.contains("skills.sh") {
@@ -1581,55 +1978,80 @@ struct SkillDetailPane: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, -4)
 
+                let rankedRepoApps = rankedHarnesses(model.primaryHarnesses)
                 VStack(spacing: 0) {
-                    ForEach(Array(model.primaryHarnesses.enumerated()), id: \.element.id) { index, app in
+                    ForEach(Array(rankedRepoApps.enumerated()), id: \.element.id) { index, app in
                         let isActive = activeKeys.contains(app.key)
-                        HStack(spacing: 12) {
-                            BrandIconView(appKey: app.key, size: 17)
+                        let count = model.usageCount(for: skill, in: app.key)
+                        let share: CGFloat = count > 0 ? max(0.03, CGFloat(count) / CGFloat(totalSkillUses)) : 0
+                        let pct = count > 0 ? max(1, Int((Double(count) / Double(totalSkillUses) * 100.0).rounded())) : 0
+
+                        HStack(spacing: 11) {
+                            BrandIconView(appKey: app.key, size: 16)
                                 .foregroundStyle(isActive ? .primary : .secondary)
-                                .frame(width: 22)
+                                .frame(width: 20)
 
                             Text(app.label)
-                                .font(.system(size: 15, weight: .medium))
+                                .font(.system(size: 14.5, weight: .medium))
                                 .foregroundStyle(isActive ? .primary : .secondary)
+                                .lineLimit(1)
 
-                            Spacer()
+                            Spacer(minLength: 6)
+
+                            if count > 0 {
+                                Text("\(pct)%")
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                                Text("\(count)")
+                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.primary.opacity(0.07), in: Capsule())
+                            }
 
                             Text(isActive ? "Active" : "Inactive")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background {
+                            if count > 0 {
+                                proportionalShareFill(share: share, isUniversal: false)
+                            }
+                        }
 
-                        if index < model.primaryHarnesses.count - 1 {
+                        if index < rankedRepoApps.count - 1 {
                             Divider()
-                                .padding(.leading, 50)
+                                .padding(.leading, 46)
                         }
                     }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(cardBorderColor, lineWidth: 1)
                 )
             } else {
-                groupedHarnessList(model.primaryHarnesses)
+                groupedHarnessList(rankedHarnesses(model.primaryHarnesses), totalSkillUses: totalSkillUses)
             }
         }
     }
 
-    private func groupedHarnessList(_ apps: [DetectedApp]) -> some View {
+    private func groupedHarnessList(_ apps: [DetectedApp], totalSkillUses: Int) -> some View {
         VStack(spacing: 0) {
             ForEach(Array(apps.enumerated()), id: \.element.id) { index, app in
-                harnessSwitchRow(app)
+                harnessSwitchRow(app, totalSkillUses: totalSkillUses)
 
                 if index < apps.count - 1 {
                     Divider()
-                        .padding(.leading, 50)
+                        .padding(.leading, 46)
                 }
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .background(cardSurfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1637,47 +2059,139 @@ struct SkillDetailPane: View {
         )
     }
 
-    private func harnessSwitchRow(_ app: DetectedApp) -> some View {
+    private func proportionalShareFill(share: CGFloat, isUniversal: Bool) -> some View {
+        GeometryReader { barProxy in
+            LinearGradient(
+                colors: [
+                    Color.accentColor.opacity(colorScheme == .dark ? (isUniversal ? 0.22 : 0.17) : (isUniversal ? 0.14 : 0.10)),
+                    Color.accentColor.opacity(colorScheme == .dark ? (isUniversal ? 0.08 : 0.06) : (isUniversal ? 0.05 : 0.03))
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .overlay(alignment: .trailing) {
+                Rectangle()
+                    .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.24))
+                    .frame(width: 1.5)
+            }
+            .frame(width: barProxy.size.width, height: barProxy.size.height)
+            .scaleEffect(x: min(1.0, max(0.0, share)), y: 1.0, anchor: .leading)
+            .animation(reduceMotion ? nil : SkillemetryMotion.easeOut(duration: 0.24), value: share)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func harnessSwitchRow(_ app: DetectedApp, totalSkillUses: Int) -> some View {
         let entry = model.skillAppEntries(for: skill).first { $0.app == app.key }
-        let isEnabled = model.isSkillEnabled(skill, in: app.key)
+        let isUniversalRow = isUniversalSharedSkill && HarnessCatalog.nativeSharedAgentsApps.contains(app.key)
+        let isEnabled: Bool = {
+            if isUniversalRow {
+                return model.primaryHarnesses
+                    .filter { HarnessCatalog.nativeSharedAgentsApps.contains($0.key) }
+                    .contains { model.isSkillEnabled(skill, in: $0.key) }
+            }
+            return model.isSkillEnabled(skill, in: app.key)
+        }()
         let pathText = entry?.path ?? "\(app.path)/\(skill.slug)"
+        let harnessUsageCount = model.usageCount(for: skill, in: app.key)
+        let share: CGFloat = harnessUsageCount > 0
+            ? max(0.03, CGFloat(harnessUsageCount) / CGFloat(max(1, totalSkillUses)))
+            : 0
+        let pct = harnessUsageCount > 0
+            ? max(1, Int((Double(harnessUsageCount) / Double(max(1, totalSkillUses)) * 100.0).rounded()))
+            : 0
 
-        return HStack(spacing: 12) {
-            BrandIconView(appKey: app.key, size: 17)
+        return HStack(spacing: 10) {
+            BrandIconView(appKey: app.key, size: 16)
                 .foregroundStyle(isEnabled ? .primary : .secondary)
-                .frame(width: 22)
+                .frame(width: 20)
 
-            Text(app.label)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(app.label)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(isEnabled ? .primary : .secondary)
+                    .lineLimit(1)
 
-            if entry?.kind == .broken {
-                Text("Broken")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color.red.opacity(0.14), in: Capsule())
+                if isUniversalRow {
+                    Image(systemName: "globe")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 17, height: 17)
+                        .background(Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.12), in: Circle())
+                        .help("Universal harness — shared via ~/.agents/skills. Toggles together with other Universal harnesses.")
+                }
+
+                if entry?.kind == .broken {
+                    Text("Broken")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Color.red.opacity(0.14), in: Capsule())
+                }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
+
+            if harnessUsageCount > 0 {
+                HStack(spacing: 6) {
+                    Text("\(pct)%")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                    Text("\(harnessUsageCount)")
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                }
+                .help("\(harnessUsageCount) \(harnessUsageCount == 1 ? "use" : "uses") (\(pct)%) in \(app.label)")
+            } else if app.deliveryKind == .cloudExport {
+                Text("—")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .help("Local usage stats unavailable for cloud harnesses")
+            }
 
             Toggle(
                 app.label,
                 isOn: Binding(
                     get: { isEnabled },
-                    set: { _ in model.requestToggleSkillApp(skill, appKey: app.key) }
+                    set: { newValue in
+                        if isUniversalRow {
+                            model.requestToggleUniversalHarnesses(skill, enabled: newValue)
+                        } else {
+                            model.requestToggleSkillApp(skill, appKey: app.key)
+                        }
+                    }
                 )
             )
             .labelsHidden()
             .toggleStyle(.switch)
+            .controlSize(.small)
             .tint(Color.accentColor)
             .disabled(!model.canMutateLibrary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background {
+            ZStack {
+                if harnessUsageCount > 0 {
+                    proportionalShareFill(share: share, isUniversal: isUniversalRow)
+                }
+                if isUniversalRow && isHoveringUniversalRow {
+                    Color.accentColor.opacity(colorScheme == .dark ? 0.08 : 0.05)
+                }
+            }
+        }
         .contentShape(Rectangle())
+        .onHover { hovering in
+            if isUniversalRow {
+                withAnimation(SkillemetryMotion.hover) {
+                    isHoveringUniversalRow = hovering
+                }
+            }
+        }
         .help(PathUtils.toTilde(pathText, home: model.store.userHome))
         .contextMenu {
             Button("Reveal Folder in Finder") {
@@ -1866,7 +2380,7 @@ struct SkillDetailPane: View {
             .controlSize(.large)
 
             if let onClose {
-                let shouldCaptureCancel = model.pendingConfirmation == nil && !model.showingCommandK
+                let shouldCaptureCancel = model.pendingConfirmation == nil && !model.showingCommandK && !isUsageChartExpanded
                 if shouldCaptureCancel {
                     Button("Done") {
                         onClose()

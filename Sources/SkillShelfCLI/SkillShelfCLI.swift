@@ -552,6 +552,144 @@ struct SkillShelfCLI {
                 exit(1)
             }
 
+        case "stats", "usage":
+            let usageStore = UsageStore(store: store)
+            let usageScanner = UsageLogScanner(shelfStore: store, usageStore: usageStore)
+            let subAction = positionals.count > 1 ? positionals[1] : nil
+
+            if subAction == "record" {
+                guard let harnessKey = flagValue("--harness", in: args)?.lowercased(),
+                      let rawSkill = flagValue("--skill", in: args) ?? flagValue("--slug", in: args),
+                      !harnessKey.isEmpty, !rawSkill.isEmpty
+                else {
+                    fputs("Usage: skillshelf stats record --harness <key> --skill <slug> [--session <id>] [--project <path>] [--event-id <id>]\n", stderr)
+                    exit(1)
+                }
+                let scan = store.loadCachedScan()
+                let resolver = SkillNameResolver(skills: scan?.skills ?? [], userHome: store.userHome)
+                let slug = resolver.resolveRawName(rawSkill) ?? rawSkill.lowercased()
+                let sessionId = flagValue("--session", in: args)
+                let projectPath = flagValue("--project", in: args)
+                let eventId = flagValue("--event-id", in: args) ?? UUID().uuidString
+                let nowISO = UsageDateFormat.isoString(from: Date())
+                let record = SkillInvocationRecord(
+                    id: SkillInvocationRecord.deterministicId(
+                        harness: harnessKey,
+                        sessionId: sessionId,
+                        eventAnchor: "hook:\(eventId)",
+                        skillSlug: slug
+                    ),
+                    skillSlug: slug,
+                    rawSkillName: rawSkill,
+                    harness: harnessKey,
+                    invokedAt: nowISO,
+                    sessionId: sessionId,
+                    projectPath: projectPath,
+                    sourcePath: "hook://\(harnessKey)",
+                    sourceOffset: 0,
+                    signalKind: .hook,
+                    confidence: .high,
+                    sourceEventId: eventId
+                )
+                do {
+                    try usageStore.insertInvocation(record)
+                    if jsonMode {
+                        printJSON(record)
+                    } else {
+                        print("Recorded \(slug) in \(HarnessCatalog.appLabel(for: harnessKey)).")
+                    }
+                } catch {
+                    fputs("Failed to record usage: \(error.localizedDescription)\n", stderr)
+                    exit(1)
+                }
+                break
+            }
+
+            let reindex = args.contains("--reindex")
+            let skipIndex = args.contains("--no-index")
+            let harnessFilter = flagValue("--harness", in: args)?.lowercased()
+            let daysFilter = flagValue("--days", in: args).flatMap(Int.init)
+            let sinceISO: String? = daysFilter.map { days in
+                UsageDateFormat.isoString(from: Date().addingTimeInterval(-Double(max(1, days)) * 86_400))
+            }
+
+            let cachedSkills = store.loadCachedScan()?.skills ?? []
+            do {
+                var report: UsageIndexReport? = nil
+                if !skipIndex {
+                    let harnessSet = harnessFilter.map { Set([$0]) }
+                    report = try await usageScanner.indexAll(
+                        skills: cachedSkills,
+                        harnesses: harnessSet,
+                        reindex: reindex
+                    )
+                }
+
+                let status = try usageStore.indexStatus()
+                if let targetQuery = subAction, targetQuery != "index" {
+                    let resolvedSlug = targetQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let summary = try usageStore.summary(for: resolvedSlug, sinceISO: sinceISO, harness: harnessFilter)
+                    let recent = try usageStore.recentInvocations(for: resolvedSlug, harness: harnessFilter, sinceISO: sinceISO, limit: 15)
+                    if jsonMode {
+                        struct SkillStatsCLIOut: Encodable {
+                            var summary: SkillUsageSummary
+                            var recent: [SkillInvocationRecord]
+                            var indexReport: UsageIndexReport?
+                            var status: UsageIndexStatus
+                        }
+                        printJSON(SkillStatsCLIOut(summary: summary, recent: recent, indexReport: report, status: status))
+                    } else {
+                        let rangeLabel = daysFilter.map { " (last \($0)d)" } ?? ""
+                        let lastUsedText = summary.lastUsedAt.map { " · last used \(formatRelativeISO($0))" } ?? ""
+                        print("\(summary.skillSlug) — \(summary.totalCount) \(summary.totalCount == 1 ? "use" : "uses")\(rangeLabel)\(lastUsedText)")
+                        if summary.byHarness.isEmpty {
+                            print("  No recorded local invocations.")
+                        } else {
+                            let sortedHarnesses = summary.byHarness.sorted { lhs, rhs in
+                                lhs.value != rhs.value ? lhs.value > rhs.value : lhs.key < rhs.key
+                            }
+                            for (key, count) in sortedHarnesses {
+                                let label = HarnessCatalog.appLabel(for: key).padding(toLength: 16, withPad: " ", startingAt: 0)
+                                print("  \(label) \(count)")
+                            }
+                        }
+                    }
+                } else {
+                    let allSummaries = try usageStore.summaries(sinceISO: sinceISO, harness: harnessFilter)
+                    let ranked = allSummaries.values.sorted { lhs, rhs in
+                        if lhs.totalCount != rhs.totalCount { return lhs.totalCount > rhs.totalCount }
+                        return lhs.skillSlug < rhs.skillSlug
+                    }
+                    if jsonMode {
+                        struct AllStatsCLIOut: Encodable {
+                            var skills: [SkillUsageSummary]
+                            var indexReport: UsageIndexReport?
+                            var status: UsageIndexStatus
+                        }
+                        printJSON(AllStatsCLIOut(skills: ranked, indexReport: report, status: status))
+                    } else {
+                        let rangeLabel = daysFilter.map { " (last \($0)d)" } ?? ""
+                        let totalCalls = ranked.reduce(0) { $0 + $1.totalCount }
+                        print("Skill usage\(rangeLabel): \(totalCalls) total invocations across \(ranked.count) skills (\(status.indexedFiles) indexed transcripts).")
+                        if let report {
+                            print("Index pass: scanned \(report.filesScanned), skipped \(report.filesSkippedUnchanged) unchanged, +\(report.newInvocationsRecorded) new in \(report.durationMs)ms.")
+                        }
+                        for item in ranked.prefix(25) {
+                            let breakdown = item.byHarness
+                                .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+                                .map { "\(HarnessCatalog.appLabel(for: $0.key)): \($0.value)" }
+                                .joined(separator: ", ")
+                            let slugCol = item.skillSlug.padding(toLength: 28, withPad: " ", startingAt: 0)
+                            let countCol = String(item.totalCount).padding(toLength: 5, withPad: " ", startingAt: 0)
+                            print("  \(slugCol) \(countCol) [\(breakdown)]")
+                        }
+                    }
+                }
+            } catch {
+                fputs("Stats failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+
         case "watch-folders":
             let action = positionals.count > 1 ? positionals[1] : "list"
             if action == "add", positionals.count > 2 {
@@ -598,13 +736,24 @@ struct SkillShelfCLI {
               skillshelf export [id-or-name] [--set <id>] [--pack <id>] [--harness <key>] [--copy] [--json]
               skillshelf set list|save|delete [--json]
               skillshelf version list|publish|restore|diff <slug> [--note "..."] [--json]
+              skillshelf stats [slug] [--days <n>] [--harness <key>] [--reindex] [--no-index] [--json]
               skillshelf watch-folders [list|add <dir>|remove <dir>]
             """)
         }
     }
 
+    private static func formatRelativeISO(_ iso: String) -> String {
+        guard let date = UsageDateFormat.parseISO(iso) else { return iso }
+        let seconds = max(0, Date().timeIntervalSince(date))
+        if seconds < 60 { return "just now" }
+        if seconds < 3_600 { return "\(Int(seconds / 60))m ago" }
+        if seconds < 86_400 { return "\(Int(seconds / 3_600))h ago" }
+        let days = Int(seconds / 86_400)
+        return "\(days)d ago"
+    }
+
     private static func filterPositionals(_ args: [String]) -> [String] {
-        let flagsTakingValues: Set<String> = ["--set", "--pack", "--harness", "--skills", "--name", "--description", "--note", "-m", "--semver", "--author", "--path"]
+        let flagsTakingValues: Set<String> = ["--set", "--pack", "--harness", "--skills", "--skill", "--slug", "--days", "--session", "--project", "--event-id", "--name", "--description", "--note", "-m", "--semver", "--author", "--path"]
         var out: [String] = []
         var i = 0
         while i < args.count {

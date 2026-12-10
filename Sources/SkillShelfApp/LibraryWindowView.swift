@@ -768,7 +768,9 @@ private struct LibraryBrowserPane: View {
             if let repo = repoInfo { return repo.path }
             return model.displayOriginLabel(for: skill)
         }()
-        let subtitle = locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase
+        let usageCount = model.libraryUsageBadgeCount(for: skill)
+        let usageSuffix = usageCount > 0 ? " · \(usageCount) \(usageCount == 1 ? "use" : "uses")" : ""
+        let subtitle = (locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase) + usageSuffix
         let rowCutoutColor = isSelected ? Color.accentColor : Color(nsColor: .controlBackgroundColor)
 
         return HStack(spacing: 12) {
@@ -1602,61 +1604,72 @@ private struct NativeSkillCard: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    if let repo = repoInfo {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 5.5, height: 5.5)
-                            Text(repo.path)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Color.orange)
+                    HStack(spacing: 4) {
+                        if let repo = repoInfo {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(repo.path)
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Color.orange)
+                                    .lineLimit(1)
+                            }
+                        } else if locationCount > 1 || hasDrift {
+                            HStack(spacing: 5) {
+                                if hasDrift {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.orange)
+                                }
+                                Text("\(locationCount) copies\(hasDrift ? " · Drifted" : "")")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(hasDrift ? Color.orange : Color.secondary)
+                            }
+                        } else if case .skillVault(let status) = originTier {
+                            let vaultLabel: String = {
+                                switch status {
+                                case .synced(let ns, _, _), .localDraft(let ns, _, _), .updateAvailable(let ns, _, _, _):
+                                    return model.vault.displayRepoOrNamespace(for: ns)
+                                case .localUnsynced:
+                                    return "SkillVault"
+                                }
+                            }()
+                            let fullLabel = model.builtInOrPluginSubtitle(for: skill).map { "\(vaultLabel) · \($0)" } ?? vaultLabel
+                            Text(fullLabel)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if case .trackedExternal(_, let sourceRef?, _, _, _, _) = originTier,
+                                  !sourceRef.isEmpty {
+                            Text(sourceRef)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(
+                                    versionSummary?.isForkedFromSkillsSh == true
+                                        ? (colorScheme == .dark ? Color(red: 0.84, green: 0.56, blue: 1.0) : Color.purple)
+                                        : (colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
+                                )
+                                .lineLimit(1)
+                        } else if let originSubtitle = model.builtInOrPluginSubtitle(for: skill) {
+                            Text(originSubtitle)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if model.isUnsavedLocalSkill(skill) {
+                            Text("Local folder")
+                                .font(.system(size: 12.5, weight: .regular))
+                                .foregroundStyle(.tertiary)
                                 .lineLimit(1)
                         }
-                    } else if locationCount > 1 || hasDrift {
-                        HStack(spacing: 5) {
-                            if hasDrift {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.orange)
-                            }
-                            Text("\(locationCount) copies\(hasDrift ? " · Drifted" : "")")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(hasDrift ? Color.orange : Color.secondary)
+
+                        let cardUsage = model.libraryUsageBadgeCount(for: skill)
+                        if cardUsage > 0 {
+                            Text("· \(cardUsage) \(cardUsage == 1 ? "use" : "uses")")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                    } else if case .skillVault(let status) = originTier {
-                        let vaultLabel: String = {
-                            switch status {
-                            case .synced(let ns, _, _), .localDraft(let ns, _, _), .updateAvailable(let ns, _, _, _):
-                                return model.vault.displayRepoOrNamespace(for: ns)
-                            case .localUnsynced:
-                                return "SkillVault"
-                            }
-                        }()
-                        let fullLabel = model.builtInOrPluginSubtitle(for: skill).map { "\(vaultLabel) · \($0)" } ?? vaultLabel
-                        Text(fullLabel)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if case .trackedExternal(_, let sourceRef?, _, _, _, _) = originTier,
-                              !sourceRef.isEmpty {
-                        Text(sourceRef)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(
-                                versionSummary?.isForkedFromSkillsSh == true
-                                    ? (colorScheme == .dark ? Color(red: 0.84, green: 0.56, blue: 1.0) : Color.purple)
-                                    : (colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
-                            )
-                            .lineLimit(1)
-                    } else if let originSubtitle = model.builtInOrPluginSubtitle(for: skill) {
-                        Text(originSubtitle)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if model.isUnsavedLocalSkill(skill) {
-                        Text("Local folder")
-                            .font(.system(size: 12.5, weight: .regular))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
                     }
                 }
                 .layoutPriority(1)

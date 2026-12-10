@@ -28,8 +28,11 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
         let vaultSnapshotDirArg = args.first(where: { $0.hasPrefix("--vault-snapshot-dir=") }).map {
             String($0.dropFirst("--vault-snapshot-dir=".count))
         }
+        let usageSnapshotDirArg = args.first(where: { $0.hasPrefix("--usage-snapshot-dir=") }).map {
+            String($0.dropFirst("--usage-snapshot-dir=".count))
+        }
 
-        NSApp.setActivationPolicy((openWindowOnLaunch || snapshotDirArg != nil || vaultSnapshotDirArg != nil) ? .regular : .accessory)
+        NSApp.setActivationPolicy((openWindowOnLaunch || snapshotDirArg != nil || vaultSnapshotDirArg != nil || usageSnapshotDirArg != nil) ? .regular : .accessory)
 
         let appModel = AppModel()
         let coordinator = DesktopShellCoordinator(model: appModel)
@@ -48,6 +51,15 @@ final class SkillShelfAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let startup = appModel.start(launchArguments: args)
+
+        if let usageSnapshotDir = usageSnapshotDirArg {
+            Task { @MainActor in
+                await startup.value
+                await UISnapshotRenderer.renderUsageShowcase(model: appModel, outputDir: usageSnapshotDir)
+                NSApp.terminate(nil)
+            }
+            return
+        }
 
         if let snapshotDir = snapshotDirArg {
             Task { @MainActor in
