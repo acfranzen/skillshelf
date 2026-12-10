@@ -290,6 +290,7 @@ private struct LibraryBrowserPane: View {
     let split: Bool
     let cardsScroll: BrowserScrollOffset
     let listScroll: BrowserScrollOffset
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -672,14 +673,35 @@ private struct LibraryBrowserPane: View {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         if useFlatUsageList {
-                            HStack(spacing: 6) {
+                            let showUsageFill = model.sortOrder != .recentlyUsed
+                            let maxListUsage = showUsageFill
+                                ? (flatItems.map { model.libraryUsageBadgeCount(for: $0.skill) }.max() ?? 0)
+                                : 0
+
+                            HStack(spacing: 8) {
                                 Text(model.sortOrder.rawValue)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(.secondary)
-                                Spacer()
                                 if model.isIndexingUsage {
                                     ProgressView()
                                         .controlSize(.mini)
+                                }
+                                Spacer()
+                                if model.sortOrder == .mostUsed || model.sortOrder == .mostUsedAllTime {
+                                    Picker(
+                                        "Usage Window",
+                                        selection: Binding(
+                                            get: { model.sortOrder == .mostUsedAllTime ? SkillSortOrder.mostUsedAllTime : SkillSortOrder.mostUsed },
+                                            set: { model.sortOrder = $0 }
+                                        )
+                                    ) {
+                                        Text("30d").tag(SkillSortOrder.mostUsed)
+                                        Text("All").tag(SkillSortOrder.mostUsedAllTime)
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.segmented)
+                                    .controlSize(.mini)
+                                    .frame(width: 82)
                                 }
                             }
                             .padding(.horizontal, 14)
@@ -691,7 +713,10 @@ private struct LibraryBrowserPane: View {
                                     skill: item.skill,
                                     locationCount: item.variants.count,
                                     hasDrift: item.hasDrift,
-                                    repoInfo: item.repoInfo
+                                    repoInfo: item.repoInfo,
+                                    maxUsageCount: maxListUsage,
+                                    showUsageFill: showUsageFill,
+                                    showUsageColumn: true
                                 )
                             }
                         } else {
@@ -772,24 +797,62 @@ private struct LibraryBrowserPane: View {
         skill: Skill,
         locationCount: Int,
         hasDrift: Bool,
-        repoInfo: SkillRepoInfo?
+        repoInfo: SkillRepoInfo?,
+        maxUsageCount: Int = 0,
+        showUsageFill: Bool = false,
+        showUsageColumn: Bool = false
     ) -> some View {
         let isSelected = model.selectedSkillId == skill.id
+        let usageCount = model.libraryUsageBadgeCount(for: skill)
+        let fillFraction: Double = (showUsageFill && maxUsageCount > 0 && usageCount > 0)
+            ? min(1.0, Double(usageCount) / Double(maxUsageCount))
+            : 0
+
         return skillMasterRow(
             skill: skill,
             locationCount: locationCount,
             hasDrift: hasDrift,
             repoInfo: repoInfo,
-            isSelected: isSelected
+            isSelected: isSelected,
+            maxUsageCount: maxUsageCount,
+            showUsageColumn: showUsageColumn
         )
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isSelected ? Color.accentColor : Color.clear)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background {
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : Color.clear)
 
+                if fillFraction > 0 {
+                    GeometryReader { proxy in
+                        LinearGradient(
+                            colors: isSelected
+                                ? [Color.white.opacity(0.18), Color.white.opacity(0.08)]
+                                : [
+                                    Color.accentColor.opacity(colorScheme == .dark ? 0.17 : 0.11),
+                                    Color.accentColor.opacity(colorScheme == .dark ? 0.06 : 0.04)
+                                ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .overlay(alignment: .trailing) {
+                            Rectangle()
+                                .fill(
+                                    isSelected
+                                        ? Color.white.opacity(0.32)
+                                        : Color.accentColor.opacity(colorScheme == .dark ? 0.36 : 0.26)
+                                )
+                                .frame(width: 1)
+                        }
+                        .frame(width: max(2, proxy.size.width * fillFraction), height: proxy.size.height)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func skillMasterRow(
@@ -797,7 +860,9 @@ private struct LibraryBrowserPane: View {
         locationCount: Int,
         hasDrift: Bool,
         repoInfo: SkillRepoInfo?,
-        isSelected: Bool = false
+        isSelected: Bool = false,
+        maxUsageCount: Int = 0,
+        showUsageColumn: Bool = false
     ) -> some View {
         let hasActiveApp = model.isSkillMasterEnabled(skill)
         let isOn = hasActiveApp || (repoInfo?.harnesses.isEmpty == false)
@@ -944,47 +1009,60 @@ private struct LibraryBrowserPane: View {
 
             if model.isSkillMutationPending(skill) { SkillMutationProgress() }
 
-            if let lastUsedISO {
-                Text(Self.compactRelativeUsage(lastUsedISO))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.92) : Color.secondary)
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2)
-                    .background(
-                        isSelected ? Color.white.opacity(0.20) : Color.primary.opacity(0.06),
-                        in: Capsule()
-                    )
-                    .fixedSize()
-                    .help(usageCount > 0 ? "\(usageCount) \(usageCount == 1 ? "use" : "uses") in last 30d" : "Last used \(Self.compactRelativeUsage(lastUsedISO)) ago")
-            } else if usageCount > 0 {
-                Text("\(usageCount)")
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2)
-                    .background(
-                        isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07),
-                        in: Capsule()
-                    )
-                    .fixedSize()
-                    .help(
-                        "\(usageCount) \(usageCount == 1 ? "use" : "uses") \(model.sortOrder == .mostUsedAllTime ? "(all time)" : "(last 30 days)")"
-                    )
+            if showUsageColumn || lastUsedISO != nil || usageCount > 0 {
+                Group {
+                    if let lastUsedISO {
+                        Text(Self.compactRelativeUsage(lastUsedISO))
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(isSelected ? Color.white.opacity(0.92) : Color.secondary)
+                            .help(usageCount > 0 ? "\(usageCount) \(usageCount == 1 ? "use" : "uses") in last 30d" : "Last used \(Self.compactRelativeUsage(lastUsedISO)) ago")
+                    } else if usageCount > 0 {
+                        let isStrong = maxUsageCount > 0 && usageCount >= max(10, maxUsageCount / 5)
+                        Text("\(usageCount)")
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(
+                                isSelected
+                                    ? Color.white
+                                    : (isStrong ? Color.primary.opacity(0.92) : Color.secondary)
+                            )
+                            .help(
+                                "\(usageCount) \(usageCount == 1 ? "use" : "uses") \(model.sortOrder == .mostUsedAllTime ? "(all time)" : "(last 30 days)")"
+                            )
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(width: 34, alignment: .trailing)
             }
 
-            if repoInfo == nil {
-                Toggle(
-                    "Enable \(skill.name)",
-                    isOn: Binding(
-                        get: { hasActiveApp },
-                        set: { _ in model.requestToggleSkillMaster(skill) }
+            Group {
+                if let repo = repoInfo {
+                    Text("Repo")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.88) : Color.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            isSelected ? Color.white.opacity(0.20) : Color.primary.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
+                        .fixedSize()
+                        .help("Controlled by repo folder \(repo.path)")
+                } else {
+                    Toggle(
+                        "Enable \(skill.name)",
+                        isOn: Binding(
+                            get: { hasActiveApp },
+                            set: { _ in model.requestToggleSkillMaster(skill) }
+                        )
                     )
-                )
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(!model.canMutateLibrary)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(!model.canMutateLibrary)
+                }
             }
+            .frame(width: 40, alignment: .trailing)
         }
         .padding(.vertical, 4)
         .contextMenu {
