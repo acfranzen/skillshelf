@@ -51,9 +51,25 @@ public enum UsageTimeRange: String, Codable, Sendable, CaseIterable, Identifiabl
         }
     }
 
-    public func cutoffISO(now: Date = Date()) -> String? {
+    /// Returns the local start-of-day boundary for an inclusive `days`-day calendar window
+    /// ending today (so `days == 7` starts at local midnight 6 days ago and includes today).
+    public static func calendarWindowStart(
+        days: Int,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Date {
+        let clamped = max(1, days)
+        let startOfToday = calendar.startOfDay(for: now)
+        return calendar.date(byAdding: .day, value: -(clamped - 1), to: startOfToday) ?? startOfToday
+    }
+
+    public func cutoffDate(now: Date = Date(), calendar: Calendar = .current) -> Date? {
         guard let days else { return nil }
-        let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
+        return Self.calendarWindowStart(days: days, now: now, calendar: calendar)
+    }
+
+    public func cutoffISO(now: Date = Date(), calendar: Calendar = .current) -> String? {
+        guard let cutoff = cutoffDate(now: now, calendar: calendar) else { return nil }
         return UsageDateFormat.isoString(from: cutoff)
     }
 }
@@ -667,13 +683,8 @@ public final class UsageStore: @unchecked Sendable {
         let clampedDays = max(1, min(90, days))
         let normalizedSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        let startOfToday = calendar.startOfDay(for: now)
-        guard let windowStart = calendar.date(byAdding: .day, value: -(clampedDays - 1), to: startOfToday) else {
-            return []
-        }
-        // Query with 1-day UTC cushion so local-timezone boundaries never drop edge events
-        let queryCutoffDate = windowStart.addingTimeInterval(-86_400)
-        let queryCutoffISO = UsageDateFormat.isoString(from: queryCutoffDate)
+        let windowStart = UsageTimeRange.calendarWindowStart(days: clampedDays, now: now, calendar: calendar)
+        let queryCutoffISO = UsageDateFormat.isoString(from: windowStart)
 
         let keyFormatter = DateFormatter()
         keyFormatter.calendar = calendar
@@ -734,6 +745,162 @@ public final class UsageStore: @unchecked Sendable {
         }
 
         return orderedKeys.compactMap { bucketsByKey[$0] }
+    }
+
+    /// Returns chart buckets aligned to the exact same period as `range.cutoffISO(now:calendar:)`.
+    /// - For `.last7Days` and `.last30Days`, covers the exact local calendar-day window (downsampled
+    ///   evenly only if `maxBuckets` is smaller than the day count, e.g. for compact sparklines).
+    /// - For `.allTime`, covers every invocation from the skill's earliest recorded day through today,
+    ///   grouping into multi-day buckets when history exceeds `maxBuckets` days so totals always match.
+    public func usageBuckets(
+        for slug: String,
+        range: UsageTimeRange,
+        harness: String? = nil,
+        maxBuckets: Int = 35,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) throws -> [UsageDailyBucket] {
+        let bucketCap = max(1, maxBuckets)
+        if let days = range.days {
+            let daily = try dailyCounts(for: slug, days: days, harness: harness, now: now, calendar: calendar)
+            guard daily.count > bucketCap else { return daily }
+            return Self.mergeBuckets(daily, maxBuckets: bucketCap)
+        }
+
+        let normalizedSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var rows: [(date: Date, harness: String)] = []
+        var earliestSkillDate: Date? = nil
+
+        try withDatabase { db in
+            let sql = """
+            SELECT invoked_at, harness
+            FROM skill_invocations
+            WHERE skill_slug = ?1
+            ORDER BY invoked_at ASC
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw UsageStoreError.prepareFailed(Self.errorMessage(db))
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            Self.bindText(stmt, 1, normalizedSlug)
+
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let rawISO = Self.columnText(stmt, 0),
+                      let date = UsageDateFormat.parseISO(rawISO)
+                else { continue }
+                if earliestSkillDate == nil || date < earliestSkillDate! {
+                    earliestSkillDate = date
+                }
+                let hKey = Self.columnText(stmt, 1) ?? ""
+                if let harness, hKey != harness { continue }
+                rows.append((date: date, harness: hKey))
+            }
+        }
+
+        guard let earliestDate = earliestSkillDate else {
+            return try dailyCounts(for: slug, days: min(bucketCap, 30), harness: harness, now: now, calendar: calendar)
+        }
+
+        let startOfToday = calendar.startOfDay(for: now)
+        let earliestDay = min(calendar.startOfDay(for: earliestDate), startOfToday)
+        let minStart = calendar.date(byAdding: .day, value: -6, to: startOfToday) ?? startOfToday
+        let spanStart = min(earliestDay, minStart)
+        let spanDays = max(1, (calendar.dateComponents([.day], from: spanStart, to: startOfToday).day ?? 0) + 1)
+
+        let daysPerBucket = max(1, Int(ceil(Double(spanDays) / Double(bucketCap))))
+        let bucketCount = max(1, Int(ceil(Double(spanDays) / Double(daysPerBucket))))
+        let crossYear = calendar.component(.year, from: spanStart) != calendar.component(.year, from: startOfToday)
+
+        let keyFormatter = DateFormatter()
+        keyFormatter.calendar = calendar
+        keyFormatter.timeZone = calendar.timeZone
+        keyFormatter.locale = Locale(identifier: "en_US_POSIX")
+        keyFormatter.dateFormat = "yyyy-MM-dd"
+
+        let monthDayFormatter = DateFormatter()
+        monthDayFormatter.calendar = calendar
+        monthDayFormatter.timeZone = calendar.timeZone
+        monthDayFormatter.dateFormat = "MMM d"
+
+        let monthDayYearFormatter = DateFormatter()
+        monthDayYearFormatter.calendar = calendar
+        monthDayYearFormatter.timeZone = calendar.timeZone
+        monthDayYearFormatter.dateFormat = "MMM d, yyyy"
+
+        let dayOnlyFormatter = DateFormatter()
+        dayOnlyFormatter.calendar = calendar
+        dayOnlyFormatter.timeZone = calendar.timeZone
+        dayOnlyFormatter.dateFormat = "d"
+
+        var buckets: [UsageDailyBucket] = []
+        buckets.reserveCapacity(bucketCount)
+        for i in 0..<bucketCount {
+            let startOffset = i * daysPerBucket
+            let endOffset = min(spanDays - 1, startOffset + daysPerBucket - 1)
+            let bStart = calendar.date(byAdding: .day, value: startOffset, to: spanStart) ?? spanStart
+            let bEnd = calendar.date(byAdding: .day, value: endOffset, to: spanStart) ?? startOfToday
+
+            let key: String
+            let label: String
+            if startOffset == endOffset {
+                key = keyFormatter.string(from: bStart)
+                label = crossYear ? monthDayYearFormatter.string(from: bStart) : monthDayFormatter.string(from: bStart)
+            } else {
+                key = "\(keyFormatter.string(from: bStart))..\(keyFormatter.string(from: bEnd))"
+                let sameYear = calendar.component(.year, from: bStart) == calendar.component(.year, from: bEnd)
+                let sameMonth = sameYear && calendar.component(.month, from: bStart) == calendar.component(.month, from: bEnd)
+                if sameMonth {
+                    let yearSuffix = crossYear ? ", \(calendar.component(.year, from: bEnd))" : ""
+                    label = "\(monthDayFormatter.string(from: bStart))–\(dayOnlyFormatter.string(from: bEnd))\(yearSuffix)"
+                } else if sameYear {
+                    let yearSuffix = crossYear ? ", \(calendar.component(.year, from: bEnd))" : ""
+                    label = "\(monthDayFormatter.string(from: bStart))–\(monthDayFormatter.string(from: bEnd))\(yearSuffix)"
+                } else {
+                    label = "\(monthDayYearFormatter.string(from: bStart))–\(monthDayYearFormatter.string(from: bEnd))"
+                }
+            }
+
+            buckets.append(UsageDailyBucket(dayKey: key, label: label, totalCount: 0, byHarness: [:]))
+        }
+
+        for row in rows {
+            let rowDay = calendar.startOfDay(for: row.date)
+            let dayOffset = calendar.dateComponents([.day], from: spanStart, to: rowDay).day ?? 0
+            let idx = min(buckets.count - 1, max(0, dayOffset / daysPerBucket))
+            buckets[idx].totalCount += 1
+            if !row.harness.isEmpty {
+                buckets[idx].byHarness[row.harness, default: 0] += 1
+            }
+        }
+
+        return buckets
+    }
+
+    private static func mergeBuckets(_ buckets: [UsageDailyBucket], maxBuckets: Int) -> [UsageDailyBucket] {
+        guard buckets.count > maxBuckets, maxBuckets > 0 else { return buckets }
+        let groupSize = max(1, Int(ceil(Double(buckets.count) / Double(maxBuckets))))
+        var merged: [UsageDailyBucket] = []
+        var idx = 0
+        while idx < buckets.count {
+            let endIdx = min(buckets.count - 1, idx + groupSize - 1)
+            let first = buckets[idx]
+            let last = buckets[endIdx]
+            var total = 0
+            var byHarness: [String: Int] = [:]
+            for j in idx...endIdx {
+                total += buckets[j].totalCount
+                for (h, c) in buckets[j].byHarness {
+                    byHarness[h, default: 0] += c
+                }
+            }
+            let key = idx == endIdx ? first.dayKey : "\(first.dayKey)..\(last.dayKey)"
+            let label = idx == endIdx ? first.label : "\(first.label)–\(last.label)"
+            merged.append(UsageDailyBucket(dayKey: key, label: label, totalCount: total, byHarness: byHarness))
+            idx = endIdx + 1
+        }
+        return merged
     }
 
     public func indexStatus() throws -> UsageIndexStatus {

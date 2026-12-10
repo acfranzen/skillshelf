@@ -610,7 +610,7 @@ struct SkillShelfCLI {
             let harnessFilter = flagValue("--harness", in: args)?.lowercased()
             let daysFilter = flagValue("--days", in: args).flatMap(Int.init)
             let sinceISO: String? = daysFilter.map { days in
-                UsageDateFormat.isoString(from: Date().addingTimeInterval(-Double(max(1, days)) * 86_400))
+                UsageDateFormat.isoString(from: UsageTimeRange.calendarWindowStart(days: days))
             }
 
             let cachedSkills = store.loadCachedScan()?.skills ?? []

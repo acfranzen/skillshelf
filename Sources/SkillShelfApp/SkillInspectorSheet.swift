@@ -185,9 +185,24 @@ struct SkillDetailPane: View {
     }
 
     private func reloadChartData() {
-        miniStripDailyBuckets = model.dailyUsage(for: skill, days: 14)
-        let modalDays = model.usageTimeRange == .last7Days ? 7 : 30
-        modalDailyBuckets = model.dailyUsage(for: skill, days: modalDays, harness: selectedChartHarnessFilter)
+        hoveredChartDayKey = nil
+        if let activeFilter = selectedChartHarnessFilter {
+            let summary = model.usageSummary(for: skill)
+            if (summary?.count(forHarness: activeFilter) ?? 0) == 0 {
+                selectedChartHarnessFilter = nil
+            }
+        }
+        miniStripDailyBuckets = model.usageBuckets(
+            for: skill,
+            range: model.usageTimeRange,
+            maxBuckets: 15
+        )
+        modalDailyBuckets = model.usageBuckets(
+            for: skill,
+            range: model.usageTimeRange,
+            harness: selectedChartHarnessFilter,
+            maxBuckets: 35
+        )
         modalRecentRuns = model.recentUsageInvocations(for: skill, harness: selectedChartHarnessFilter, limit: 5)
     }
 
@@ -1522,6 +1537,14 @@ struct SkillDetailPane: View {
 
     // MARK: - Compact Usage Mini Strip + Shared-Element Chart Modal
 
+    private var usageRangeChartPeriodLabel: String {
+        switch model.usageTimeRange {
+        case .last7Days: return "Last 7 days"
+        case .last30Days: return "Last 30 days"
+        case .allTime: return "All time"
+        }
+    }
+
     private var usageMiniStripContent: some View {
         let summary = model.usageSummary(for: skill)
         let total = summary?.totalCount ?? 0
@@ -1542,8 +1565,9 @@ struct SkillDetailPane: View {
                     }
                     .fixedSize()
 
-                    // Compact 14-day sparkline preview
+                    // Compact range-matched sparkline preview
                     HStack(alignment: .bottom, spacing: 2) {
+                        let barWidth: CGFloat = miniStripDailyBuckets.count <= 10 ? 3.5 : 2.5
                         ForEach(Array(miniStripDailyBuckets.enumerated()), id: \.element.id) { idx, bucket in
                             let isLast = idx == miniStripDailyBuckets.count - 1
                             let fraction = bucket.totalCount == 0
@@ -1555,7 +1579,7 @@ struct SkillDetailPane: View {
                                         ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12)
                                         : (isLast ? Color.accentColor : Color.accentColor.opacity(0.65))
                                 )
-                                .frame(width: 2.5, height: max(2, CGFloat(fraction) * 16))
+                                .frame(width: barWidth, height: max(2, CGFloat(fraction) * 16))
                         }
                     }
                     .frame(height: 16, alignment: .bottom)
@@ -1645,7 +1669,7 @@ struct SkillDetailPane: View {
                         Text(totalInRange == 1 ? "use" : "uses")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.secondary)
-                        if let lastUsed = summary?.lastUsedAt {
+                        if let lastUsed = (selectedChartHarnessFilter == nil ? summary?.lastUsedAt : modalRecentRuns.first?.invokedAt) {
                             Text("· Last \(relativeUsageTime(lastUsed).lowercased())")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
@@ -1734,12 +1758,12 @@ struct SkillDetailPane: View {
                             }
                         }
                     } else if let peak = peakBucket, peak.totalCount > 0 {
-                        Text("Last \(modalDailyBuckets.count) days")
+                        Text(usageRangeChartPeriodLabel)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                         Text("·")
                             .foregroundStyle(.tertiary)
-                        Text("Peak \(peak.totalCount) on \(peak.label)")
+                        Text("Peak \(peak.totalCount) · \(peak.label)")
                             .font(.system(size: 12).monospacedDigit())
                             .foregroundStyle(.secondary)
                     } else {

@@ -643,6 +643,21 @@ public final class AppModel {
         (try? usageStore.dailyCounts(for: skill.slug, days: days, harness: harness)) ?? []
     }
 
+    public func usageBuckets(
+        for skill: Skill,
+        range: UsageTimeRange? = nil,
+        harness: String? = nil,
+        maxBuckets: Int = 35
+    ) -> [UsageDailyBucket] {
+        let effectiveRange = range ?? usageTimeRange
+        return (try? usageStore.usageBuckets(
+            for: skill.slug,
+            range: effectiveRange,
+            harness: harness,
+            maxBuckets: maxBuckets
+        )) ?? []
+    }
+
     public func recentUsageInvocations(
         for skill: Skill,
         harness: String? = nil,

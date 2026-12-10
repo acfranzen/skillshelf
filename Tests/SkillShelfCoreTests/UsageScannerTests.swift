@@ -207,4 +207,75 @@ struct UsageScannerTests {
         #expect(daily.first(where: { $0.dayKey == "2026-12-09" })?.byHarness["codex"] == 1)
         #expect(daily.first(where: { $0.dayKey == "2026-12-10" })?.totalCount == 0)
     }
+
+    @Test("Usage totals and chart buckets agree across timezones and All Time")
+    func testTotalsAndBucketsAgreeAcrossRangesAndTimezones() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skillshelf-usage-align-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let usageStore = UsageStore(databasePath: tempDir.appendingPathComponent("usage.sqlite").path)
+        try usageStore.ensureSchema()
+
+        // Fixed EST (UTC-5) calendar; now = 2026-12-10 17:00 EST (22:00Z).
+        // 7-day local window covers Dec 4 00:00 EST (05:00Z) through Dec 10 EST.
+        var estCal = Calendar(identifier: .gregorian)
+        estCal.timeZone = try #require(TimeZone(secondsFromGMT: -5 * 3600))
+        let now = try #require(UsageDateFormat.parseISO("2026-12-10T22:00:00.000Z"))
+
+        let fixtures: [(id: String, harness: String, at: String)] = [
+            // Just before 7-day local midnight (Dec 3 23:30 EST = Dec 4 04:30Z): outside 7d, inside 30d
+            ("pre-7d", "claude", "2026-12-04T04:30:00.000Z"),
+            // Exactly at 7-day local midnight (Dec 4 00:00 EST = Dec 4 05:00Z): inside 7d
+            ("on-7d-start", "claude", "2026-12-04T05:00:00.000Z"),
+            // Mid-week inside 7d
+            ("mid-7d", "codex", "2026-12-08T15:00:00.000Z"),
+            // Today
+            ("today", "codex", "2026-12-10T18:00:00.000Z"),
+            // 20 days ago: inside 30d
+            ("in-30d", "claude", "2026-11-20T16:00:00.000Z"),
+            // 120 days ago: only inside All Time (forces multi-day bucketing)
+            ("old-all-time", "claude", "2026-08-12T16:00:00.000Z"),
+        ]
+        for item in fixtures {
+            try usageStore.insertInvocation(
+                SkillInvocationRecord(
+                    id: item.id,
+                    skillSlug: "bro",
+                    rawSkillName: "bro",
+                    harness: item.harness,
+                    invokedAt: item.at,
+                    sourcePath: "/tmp/\(item.id).jsonl",
+                    sourceOffset: 0,
+                    signalKind: .skillTool,
+                    confidence: .high
+                )
+            )
+        }
+
+        for range in UsageTimeRange.allCases {
+            let cutoff = range.cutoffISO(now: now, calendar: estCal)
+            let summaryAll = try usageStore.summary(for: "bro", sinceISO: cutoff)
+            let modalBuckets = try usageStore.usageBuckets(for: "bro", range: range, maxBuckets: 35, now: now, calendar: estCal)
+            let miniBuckets = try usageStore.usageBuckets(for: "bro", range: range, maxBuckets: 15, now: now, calendar: estCal)
+
+            #expect(modalBuckets.reduce(0) { $0 + $1.totalCount } == summaryAll.totalCount)
+            #expect(miniBuckets.reduce(0) { $0 + $1.totalCount } == summaryAll.totalCount)
+            #expect(modalBuckets.count <= 35)
+            #expect(miniBuckets.count <= 15)
+
+            let summaryClaude = try usageStore.summary(for: "bro", sinceISO: cutoff, harness: "claude")
+            let claudeBuckets = try usageStore.usageBuckets(for: "bro", range: range, harness: "claude", maxBuckets: 35, now: now, calendar: estCal)
+            #expect(claudeBuckets.reduce(0) { $0 + $1.totalCount } == summaryClaude.totalCount)
+        }
+
+        // Verify exact expected counts for each range
+        let s7 = try usageStore.summary(for: "bro", sinceISO: UsageTimeRange.last7Days.cutoffISO(now: now, calendar: estCal))
+        let s30 = try usageStore.summary(for: "bro", sinceISO: UsageTimeRange.last30Days.cutoffISO(now: now, calendar: estCal))
+        let sAll = try usageStore.summary(for: "bro", sinceISO: UsageTimeRange.allTime.cutoffISO(now: now, calendar: estCal))
+        #expect(s7.totalCount == 3)   // on-7d-start, mid-7d, today (excludes pre-7d!)
+        #expect(s30.totalCount == 5)  // all except old-all-time
+        #expect(sAll.totalCount == 6) // all fixtures
+    }
 }
