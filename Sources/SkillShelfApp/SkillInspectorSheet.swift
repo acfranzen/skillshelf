@@ -195,7 +195,7 @@ struct SkillDetailPane: View {
         miniStripDailyBuckets = model.usageBuckets(
             for: skill,
             range: model.usageTimeRange,
-            maxBuckets: 15
+            maxBuckets: 12
         )
         modalDailyBuckets = model.usageBuckets(
             for: skill,
@@ -1550,12 +1550,12 @@ struct SkillDetailPane: View {
         let total = summary?.totalCount ?? 0
         let maxDay = max(1, miniStripDailyBuckets.map(\.totalCount).max() ?? 1)
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             Button {
                 setUsageChartExpanded(true)
             } label: {
-                HStack(spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 3.5) {
+                HStack(spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
                         Text("\(total)")
                             .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(total > 0 ? .primary : .secondary)
@@ -1566,8 +1566,8 @@ struct SkillDetailPane: View {
                     .fixedSize()
 
                     // Compact range-matched sparkline preview
-                    HStack(alignment: .bottom, spacing: 2) {
-                        let barWidth: CGFloat = miniStripDailyBuckets.count <= 10 ? 3.5 : 2.5
+                    HStack(alignment: .bottom, spacing: 1.5) {
+                        let barWidth: CGFloat = miniStripDailyBuckets.count <= 10 ? 3 : 2.5
                         ForEach(Array(miniStripDailyBuckets.enumerated()), id: \.element.id) { idx, bucket in
                             let isLast = idx == miniStripDailyBuckets.count - 1
                             let fraction = bucket.totalCount == 0
@@ -1583,6 +1583,7 @@ struct SkillDetailPane: View {
                         }
                     }
                     .frame(height: 16, alignment: .bottom)
+                    .fixedSize()
 
                     if model.isIndexingUsage {
                         ProgressView()
@@ -1592,11 +1593,13 @@ struct SkillDetailPane: View {
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     } else {
                         Text("Unused")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     Spacer(minLength: 2)
@@ -1615,9 +1618,9 @@ struct SkillDetailPane: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.mini)
-            .frame(width: 112)
+            .frame(width: 100)
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 9)
         .frame(height: 36)
     }
 

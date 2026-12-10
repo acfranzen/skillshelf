@@ -74,6 +74,15 @@ public enum SkillSortOrder: String, CaseIterable, Identifiable {
     case mostHarnesses = "Most Harnesses"
 
     public var id: String { rawValue }
+
+    public var isUsageSort: Bool {
+        switch self {
+        case .mostUsed, .mostUsedAllTime, .recentlyUsed:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 public enum BrowserLayoutMode: String, CaseIterable, Identifiable {
@@ -633,6 +642,10 @@ public final class AppModel {
             return usageSummariesAllTime[slug]?.totalCount ?? 0
         }
         return usageSummaries30d[slug]?.totalCount ?? 0
+    }
+
+    public func libraryUsageLastUsedAt(for skill: Skill) -> String? {
+        usageSummariesAllTime[skill.slug.lowercased()]?.lastUsedAt
     }
 
     public func dailyUsage(

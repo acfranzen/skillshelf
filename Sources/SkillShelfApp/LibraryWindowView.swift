@@ -658,63 +658,104 @@ private struct LibraryBrowserPane: View {
 
     private var skillsMasterList: some View {
         let grouped = model.groupedBrowserContent
+        let useFlatUsageList = model.sortOrder.isUsageSort
+        let flatItems = model.flatCollapsedSkills
+        let isEmpty = useFlatUsageList
+            ? flatItems.isEmpty
+            : (grouped.packs.isEmpty && grouped.standalone.isEmpty)
+
         return Group {
-            if grouped.packs.isEmpty && grouped.standalone.isEmpty {
+            if isEmpty {
                 emptySkillsContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(grouped.packs) { pack in
-                            HStack {
-                                Label(pack.label, systemImage: "shippingbox.fill")
+                        if useFlatUsageList {
+                            HStack(spacing: 6) {
+                                Text(model.sortOrder.rawValue)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Toggle(
-                                    "Enable \(pack.label)",
-                                    isOn: Binding(
-                                        get: { model.isPackMasterEnabled(pack) },
-                                        set: { _ in model.requestTogglePack(pack) }
-                                    )
-                                )
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .disabled(!model.canMutateLibrary)
-                                if pack.skills.contains(where: model.isSkillMutationPending) {
-                                    SkillMutationProgress()
+                                if model.isIndexingUsage {
+                                    ProgressView()
+                                        .controlSize(.mini)
                                 }
                             }
                             .padding(.horizontal, 14)
-                            .padding(.top, 14)
+                            .padding(.top, 10)
                             .padding(.bottom, 6)
 
-                            ForEach(pack.skills) { skill in
-                                selectableMasterRow(
-                                    skill: skill,
-                                    locationCount: 1,
-                                    hasDrift: skill.apps.contains { $0.drifted == true },
-                                    repoInfo: nil
-                                )
-                            }
-                        }
-
-                        if !grouped.standalone.isEmpty {
-                            Text(grouped.packs.isEmpty ? "Skills" : "Standalone")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 14)
-                                .padding(.top, grouped.packs.isEmpty ? 10 : 18)
-                                .padding(.bottom, 6)
-
-                            ForEach(grouped.standalone) { item in
+                            ForEach(flatItems) { item in
                                 selectableMasterRow(
                                     skill: item.skill,
                                     locationCount: item.variants.count,
                                     hasDrift: item.hasDrift,
                                     repoInfo: item.repoInfo
                                 )
+                            }
+                        } else {
+                            ForEach(grouped.packs) { pack in
+                                let packUsage = pack.skills.reduce(0) { $0 + model.libraryUsageBadgeCount(for: $1) }
+                                HStack(spacing: 8) {
+                                    Label(pack.label, systemImage: "shippingbox.fill")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if packUsage > 0 {
+                                        Text("\(packUsage)")
+                                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.primary.opacity(0.06), in: Capsule())
+                                            .help("\(packUsage) \(packUsage == 1 ? "use" : "uses") across \(pack.label)")
+                                    }
+                                    Toggle(
+                                        "Enable \(pack.label)",
+                                        isOn: Binding(
+                                            get: { model.isPackMasterEnabled(pack) },
+                                            set: { _ in model.requestTogglePack(pack) }
+                                        )
+                                    )
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .disabled(!model.canMutateLibrary)
+                                    if pack.skills.contains(where: model.isSkillMutationPending) {
+                                        SkillMutationProgress()
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.top, 14)
+                                .padding(.bottom, 6)
+
+                                ForEach(pack.skills) { skill in
+                                    selectableMasterRow(
+                                        skill: skill,
+                                        locationCount: 1,
+                                        hasDrift: skill.apps.contains { $0.drifted == true },
+                                        repoInfo: nil
+                                    )
+                                }
+                            }
+
+                            if !grouped.standalone.isEmpty {
+                                Text(grouped.packs.isEmpty ? "Skills" : "Standalone")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.top, grouped.packs.isEmpty ? 10 : 18)
+                                    .padding(.bottom, 6)
+
+                                ForEach(grouped.standalone) { item in
+                                    selectableMasterRow(
+                                        skill: item.skill,
+                                        locationCount: item.variants.count,
+                                        hasDrift: item.hasDrift,
+                                        repoInfo: item.repoInfo
+                                    )
+                                }
                             }
                         }
                     }
@@ -769,8 +810,8 @@ private struct LibraryBrowserPane: View {
             return model.displayOriginLabel(for: skill)
         }()
         let usageCount = model.libraryUsageBadgeCount(for: skill)
-        let usageSuffix = usageCount > 0 ? " · \(usageCount) \(usageCount == 1 ? "use" : "uses")" : ""
-        let subtitle = (locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase) + usageSuffix
+        let lastUsedISO = model.sortOrder == .recentlyUsed ? model.libraryUsageLastUsedAt(for: skill) : nil
+        let subtitle = locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase
         let rowCutoutColor = isSelected ? Color.accentColor : Color(nsColor: .controlBackgroundColor)
 
         return HStack(spacing: 12) {
@@ -903,6 +944,34 @@ private struct LibraryBrowserPane: View {
 
             if model.isSkillMutationPending(skill) { SkillMutationProgress() }
 
+            if let lastUsedISO {
+                Text(Self.compactRelativeUsage(lastUsedISO))
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.92) : Color.secondary)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        isSelected ? Color.white.opacity(0.20) : Color.primary.opacity(0.06),
+                        in: Capsule()
+                    )
+                    .fixedSize()
+                    .help(usageCount > 0 ? "\(usageCount) \(usageCount == 1 ? "use" : "uses") in last 30d" : "Last used \(Self.compactRelativeUsage(lastUsedISO)) ago")
+            } else if usageCount > 0 {
+                Text("\(usageCount)")
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07),
+                        in: Capsule()
+                    )
+                    .fixedSize()
+                    .help(
+                        "\(usageCount) \(usageCount == 1 ? "use" : "uses") \(model.sortOrder == .mostUsedAllTime ? "(all time)" : "(last 30 days)")"
+                    )
+            }
+
             if repoInfo == nil {
                 Toggle(
                     "Enable \(skill.name)",
@@ -921,6 +990,19 @@ private struct LibraryBrowserPane: View {
         .contextMenu {
             skillContextMenu(skill, isProjectScoped: repoInfo != nil)
         }
+    }
+
+    private static func compactRelativeUsage(_ iso: String) -> String {
+        guard let date = UsageDateFormat.parseISO(iso) else { return "" }
+        let seconds = max(0, Date().timeIntervalSince(date))
+        if seconds < 60 { return "now" }
+        if seconds < 3_600 { return "\(Int(seconds / 60))m" }
+        if seconds < 86_400 { return "\(Int(seconds / 3_600))h" }
+        let days = Int(seconds / 86_400)
+        if days < 14 { return "\(days)d" }
+        let weeks = days / 7
+        if weeks < 8 { return "\(weeks)w" }
+        return "\(max(1, days / 30))mo"
     }
 
     @ViewBuilder
