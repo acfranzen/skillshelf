@@ -290,6 +290,7 @@ private struct LibraryBrowserPane: View {
     let split: Bool
     let cardsScroll: BrowserScrollOffset
     let listScroll: BrowserScrollOffset
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -658,63 +659,128 @@ private struct LibraryBrowserPane: View {
 
     private var skillsMasterList: some View {
         let grouped = model.groupedBrowserContent
+        let useFlatUsageList = model.sortOrder.isUsageSort
+        let flatItems = model.flatCollapsedSkills
+        let isEmpty = useFlatUsageList
+            ? flatItems.isEmpty
+            : (grouped.packs.isEmpty && grouped.standalone.isEmpty)
+
         return Group {
-            if grouped.packs.isEmpty && grouped.standalone.isEmpty {
+            if isEmpty {
                 emptySkillsContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(grouped.packs) { pack in
-                            HStack {
-                                Label(pack.label, systemImage: "shippingbox.fill")
+                        if useFlatUsageList {
+                            let showUsageFill = model.sortOrder != .recentlyUsed
+                            let maxListUsage = showUsageFill
+                                ? (flatItems.map { model.libraryUsageBadgeCount(for: $0.skill) }.max() ?? 0)
+                                : 0
+
+                            HStack(spacing: 8) {
+                                Text(model.sortOrder.rawValue)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(.secondary)
+                                if model.isIndexingUsage {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
                                 Spacer()
-                                Toggle(
-                                    "Enable \(pack.label)",
-                                    isOn: Binding(
-                                        get: { model.isPackMasterEnabled(pack) },
-                                        set: { _ in model.requestTogglePack(pack) }
-                                    )
-                                )
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .disabled(!model.canMutateLibrary)
-                                if pack.skills.contains(where: model.isSkillMutationPending) {
-                                    SkillMutationProgress()
+                                if model.sortOrder == .mostUsed || model.sortOrder == .mostUsedAllTime {
+                                    Picker(
+                                        "Usage Window",
+                                        selection: Binding(
+                                            get: { model.sortOrder == .mostUsedAllTime ? SkillSortOrder.mostUsedAllTime : SkillSortOrder.mostUsed },
+                                            set: { model.sortOrder = $0 }
+                                        )
+                                    ) {
+                                        Text("30d").tag(SkillSortOrder.mostUsed)
+                                        Text("All").tag(SkillSortOrder.mostUsedAllTime)
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.segmented)
+                                    .controlSize(.mini)
+                                    .frame(width: 82)
                                 }
                             }
                             .padding(.horizontal, 14)
-                            .padding(.top, 14)
+                            .padding(.top, 10)
                             .padding(.bottom, 6)
 
-                            ForEach(pack.skills) { skill in
-                                selectableMasterRow(
-                                    skill: skill,
-                                    locationCount: 1,
-                                    hasDrift: skill.apps.contains { $0.drifted == true },
-                                    repoInfo: nil
-                                )
-                            }
-                        }
-
-                        if !grouped.standalone.isEmpty {
-                            Text(grouped.packs.isEmpty ? "Skills" : "Standalone")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 14)
-                                .padding(.top, grouped.packs.isEmpty ? 10 : 18)
-                                .padding(.bottom, 6)
-
-                            ForEach(grouped.standalone) { item in
+                            ForEach(flatItems) { item in
                                 selectableMasterRow(
                                     skill: item.skill,
                                     locationCount: item.variants.count,
                                     hasDrift: item.hasDrift,
-                                    repoInfo: item.repoInfo
+                                    repoInfo: item.repoInfo,
+                                    maxUsageCount: maxListUsage,
+                                    showUsageFill: showUsageFill,
+                                    showUsageColumn: true
                                 )
+                            }
+                        } else {
+                            ForEach(grouped.packs) { pack in
+                                let packUsage = pack.skills.reduce(0) { $0 + model.libraryUsageBadgeCount(for: $1) }
+                                HStack(spacing: 8) {
+                                    Label(pack.label, systemImage: "shippingbox.fill")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if packUsage > 0 {
+                                        Text("\(packUsage)")
+                                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.primary.opacity(0.06), in: Capsule())
+                                            .help("\(packUsage) \(packUsage == 1 ? "use" : "uses") across \(pack.label)")
+                                    }
+                                    Toggle(
+                                        "Enable \(pack.label)",
+                                        isOn: Binding(
+                                            get: { model.isPackMasterEnabled(pack) },
+                                            set: { _ in model.requestTogglePack(pack) }
+                                        )
+                                    )
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .disabled(!model.canMutateLibrary)
+                                    if pack.skills.contains(where: model.isSkillMutationPending) {
+                                        SkillMutationProgress()
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.top, 14)
+                                .padding(.bottom, 6)
+
+                                ForEach(pack.skills) { skill in
+                                    selectableMasterRow(
+                                        skill: skill,
+                                        locationCount: 1,
+                                        hasDrift: skill.apps.contains { $0.drifted == true },
+                                        repoInfo: nil
+                                    )
+                                }
+                            }
+
+                            if !grouped.standalone.isEmpty {
+                                Text(grouped.packs.isEmpty ? "Skills" : "Standalone")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.top, grouped.packs.isEmpty ? 10 : 18)
+                                    .padding(.bottom, 6)
+
+                                ForEach(grouped.standalone) { item in
+                                    selectableMasterRow(
+                                        skill: item.skill,
+                                        locationCount: item.variants.count,
+                                        hasDrift: item.hasDrift,
+                                        repoInfo: item.repoInfo
+                                    )
+                                }
                             }
                         }
                     }
@@ -731,24 +797,62 @@ private struct LibraryBrowserPane: View {
         skill: Skill,
         locationCount: Int,
         hasDrift: Bool,
-        repoInfo: SkillRepoInfo?
+        repoInfo: SkillRepoInfo?,
+        maxUsageCount: Int = 0,
+        showUsageFill: Bool = false,
+        showUsageColumn: Bool = false
     ) -> some View {
         let isSelected = model.selectedSkillId == skill.id
+        let usageCount = model.libraryUsageBadgeCount(for: skill)
+        let fillFraction: Double = (showUsageFill && maxUsageCount > 0 && usageCount > 0)
+            ? min(1.0, Double(usageCount) / Double(maxUsageCount))
+            : 0
+
         return skillMasterRow(
             skill: skill,
             locationCount: locationCount,
             hasDrift: hasDrift,
             repoInfo: repoInfo,
-            isSelected: isSelected
+            isSelected: isSelected,
+            maxUsageCount: maxUsageCount,
+            showUsageColumn: showUsageColumn
         )
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isSelected ? Color.accentColor : Color.clear)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background {
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : Color.clear)
 
+                if fillFraction > 0 {
+                    GeometryReader { proxy in
+                        LinearGradient(
+                            colors: isSelected
+                                ? [Color.white.opacity(0.18), Color.white.opacity(0.08)]
+                                : [
+                                    Color.accentColor.opacity(colorScheme == .dark ? 0.17 : 0.11),
+                                    Color.accentColor.opacity(colorScheme == .dark ? 0.06 : 0.04)
+                                ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .overlay(alignment: .trailing) {
+                            Rectangle()
+                                .fill(
+                                    isSelected
+                                        ? Color.white.opacity(0.32)
+                                        : Color.accentColor.opacity(colorScheme == .dark ? 0.36 : 0.26)
+                                )
+                                .frame(width: 1)
+                        }
+                        .frame(width: max(2, proxy.size.width * fillFraction), height: proxy.size.height)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func skillMasterRow(
@@ -756,7 +860,9 @@ private struct LibraryBrowserPane: View {
         locationCount: Int,
         hasDrift: Bool,
         repoInfo: SkillRepoInfo?,
-        isSelected: Bool = false
+        isSelected: Bool = false,
+        maxUsageCount: Int = 0,
+        showUsageColumn: Bool = false
     ) -> some View {
         let hasActiveApp = model.isSkillMasterEnabled(skill)
         let isOn = hasActiveApp || (repoInfo?.harnesses.isEmpty == false)
@@ -768,6 +874,8 @@ private struct LibraryBrowserPane: View {
             if let repo = repoInfo { return repo.path }
             return model.displayOriginLabel(for: skill)
         }()
+        let usageCount = model.libraryUsageBadgeCount(for: skill)
+        let lastUsedISO = model.sortOrder == .recentlyUsed ? model.libraryUsageLastUsedAt(for: skill) : nil
         let subtitle = locationCount > 1 ? "\(subtitleBase) · \(locationCount) copies" : subtitleBase
         let rowCutoutColor = isSelected ? Color.accentColor : Color(nsColor: .controlBackgroundColor)
 
@@ -901,24 +1009,78 @@ private struct LibraryBrowserPane: View {
 
             if model.isSkillMutationPending(skill) { SkillMutationProgress() }
 
-            if repoInfo == nil {
-                Toggle(
-                    "Enable \(skill.name)",
-                    isOn: Binding(
-                        get: { hasActiveApp },
-                        set: { _ in model.requestToggleSkillMaster(skill) }
-                    )
-                )
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(!model.canMutateLibrary)
+            if showUsageColumn || lastUsedISO != nil || usageCount > 0 {
+                Group {
+                    if let lastUsedISO {
+                        Text(Self.compactRelativeUsage(lastUsedISO))
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(isSelected ? Color.white.opacity(0.92) : Color.secondary)
+                            .help(usageCount > 0 ? "\(usageCount) \(usageCount == 1 ? "use" : "uses") in last 30d" : "Last used \(Self.compactRelativeUsage(lastUsedISO)) ago")
+                    } else if usageCount > 0 {
+                        let isStrong = maxUsageCount > 0 && usageCount >= max(10, maxUsageCount / 5)
+                        Text("\(usageCount)")
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(
+                                isSelected
+                                    ? Color.white
+                                    : (isStrong ? Color.primary.opacity(0.92) : Color.secondary)
+                            )
+                            .help(
+                                "\(usageCount) \(usageCount == 1 ? "use" : "uses") \(model.sortOrder == .mostUsedAllTime ? "(all time)" : "(last 30 days)")"
+                            )
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(width: 34, alignment: .trailing)
             }
+
+            Group {
+                if let repo = repoInfo {
+                    Text("Repo")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.88) : Color.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            isSelected ? Color.white.opacity(0.20) : Color.primary.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
+                        .fixedSize()
+                        .help("Controlled by repo folder \(repo.path)")
+                } else {
+                    Toggle(
+                        "Enable \(skill.name)",
+                        isOn: Binding(
+                            get: { hasActiveApp },
+                            set: { _ in model.requestToggleSkillMaster(skill) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(!model.canMutateLibrary)
+                }
+            }
+            .frame(width: 40, alignment: .trailing)
         }
         .padding(.vertical, 4)
         .contextMenu {
             skillContextMenu(skill, isProjectScoped: repoInfo != nil)
         }
+    }
+
+    private static func compactRelativeUsage(_ iso: String) -> String {
+        guard let date = UsageDateFormat.parseISO(iso) else { return "" }
+        let seconds = max(0, Date().timeIntervalSince(date))
+        if seconds < 60 { return "now" }
+        if seconds < 3_600 { return "\(Int(seconds / 60))m" }
+        if seconds < 86_400 { return "\(Int(seconds / 3_600))h" }
+        let days = Int(seconds / 86_400)
+        if days < 14 { return "\(days)d" }
+        let weeks = days / 7
+        if weeks < 8 { return "\(weeks)w" }
+        return "\(max(1, days / 30))mo"
     }
 
     @ViewBuilder
@@ -1602,61 +1764,72 @@ private struct NativeSkillCard: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    if let repo = repoInfo {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 5.5, height: 5.5)
-                            Text(repo.path)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Color.orange)
+                    HStack(spacing: 4) {
+                        if let repo = repoInfo {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(repo.path)
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Color.orange)
+                                    .lineLimit(1)
+                            }
+                        } else if locationCount > 1 || hasDrift {
+                            HStack(spacing: 5) {
+                                if hasDrift {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.orange)
+                                }
+                                Text("\(locationCount) copies\(hasDrift ? " · Drifted" : "")")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(hasDrift ? Color.orange : Color.secondary)
+                            }
+                        } else if case .skillVault(let status) = originTier {
+                            let vaultLabel: String = {
+                                switch status {
+                                case .synced(let ns, _, _), .localDraft(let ns, _, _), .updateAvailable(let ns, _, _, _):
+                                    return model.vault.displayRepoOrNamespace(for: ns)
+                                case .localUnsynced:
+                                    return "SkillVault"
+                                }
+                            }()
+                            let fullLabel = model.builtInOrPluginSubtitle(for: skill).map { "\(vaultLabel) · \($0)" } ?? vaultLabel
+                            Text(fullLabel)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if case .trackedExternal(_, let sourceRef?, _, _, _, _) = originTier,
+                                  !sourceRef.isEmpty {
+                            Text(sourceRef)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(
+                                    versionSummary?.isForkedFromSkillsSh == true
+                                        ? (colorScheme == .dark ? Color(red: 0.84, green: 0.56, blue: 1.0) : Color.purple)
+                                        : (colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
+                                )
+                                .lineLimit(1)
+                        } else if let originSubtitle = model.builtInOrPluginSubtitle(for: skill) {
+                            Text(originSubtitle)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if model.isUnsavedLocalSkill(skill) {
+                            Text("Local folder")
+                                .font(.system(size: 12.5, weight: .regular))
+                                .foregroundStyle(.tertiary)
                                 .lineLimit(1)
                         }
-                    } else if locationCount > 1 || hasDrift {
-                        HStack(spacing: 5) {
-                            if hasDrift {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.orange)
-                            }
-                            Text("\(locationCount) copies\(hasDrift ? " · Drifted" : "")")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(hasDrift ? Color.orange : Color.secondary)
+
+                        let cardUsage = model.libraryUsageBadgeCount(for: skill)
+                        if cardUsage > 0 {
+                            Text("· \(cardUsage) \(cardUsage == 1 ? "use" : "uses")")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                    } else if case .skillVault(let status) = originTier {
-                        let vaultLabel: String = {
-                            switch status {
-                            case .synced(let ns, _, _), .localDraft(let ns, _, _), .updateAvailable(let ns, _, _, _):
-                                return model.vault.displayRepoOrNamespace(for: ns)
-                            case .localUnsynced:
-                                return "SkillVault"
-                            }
-                        }()
-                        let fullLabel = model.builtInOrPluginSubtitle(for: skill).map { "\(vaultLabel) · \($0)" } ?? vaultLabel
-                        Text(fullLabel)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if case .trackedExternal(_, let sourceRef?, _, _, _, _) = originTier,
-                              !sourceRef.isEmpty {
-                        Text(sourceRef)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(
-                                versionSummary?.isForkedFromSkillsSh == true
-                                    ? (colorScheme == .dark ? Color(red: 0.84, green: 0.56, blue: 1.0) : Color.purple)
-                                    : (colorScheme == .dark ? Color(red: 0.49, green: 0.75, blue: 1.0) : Color.accentColor)
-                            )
-                            .lineLimit(1)
-                    } else if let originSubtitle = model.builtInOrPluginSubtitle(for: skill) {
-                        Text(originSubtitle)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if model.isUnsavedLocalSkill(skill) {
-                        Text("Local folder")
-                            .font(.system(size: 12.5, weight: .regular))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
                     }
                 }
                 .layoutPriority(1)

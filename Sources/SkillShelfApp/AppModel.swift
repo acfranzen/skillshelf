@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Observation
+import os
 import ServiceManagement
 import SkillShelfCore
 
@@ -62,6 +63,9 @@ private enum SidebarDefaultsKey {
 }
 
 public enum SkillSortOrder: String, CaseIterable, Identifiable {
+    case mostUsed = "Most Used (30d)"
+    case mostUsedAllTime = "Most Used (All Time)"
+    case recentlyUsed = "Recently Used"
     case nameAsc = "Name (A–Z)"
     case nameDesc = "Name (Z–A)"
     case updated = "Recently Updated"
@@ -70,6 +74,15 @@ public enum SkillSortOrder: String, CaseIterable, Identifiable {
     case mostHarnesses = "Most Harnesses"
 
     public var id: String { rawValue }
+
+    public var isUsageSort: Bool {
+        switch self {
+        case .mostUsed, .mostUsedAllTime, .recentlyUsed:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 public enum BrowserLayoutMode: String, CaseIterable, Identifiable {
@@ -227,6 +240,25 @@ public final class AppModel {
     public let versionStore: SkillVersionStore
     public let skillsShClient: SkillsShClient
     public let gitHubMatcher: GitHubSkillMatcher
+    public let usageStore: UsageStore
+    public let usageScanner: UsageLogScanner
+
+    // Local usage stats (backed by ~/.skillemetry/usage.sqlite)
+    public var usageTimeRange: UsageTimeRange = .allTime {
+        didSet {
+            if usageTimeRange != oldValue {
+                reloadUsageSummaries()
+            }
+        }
+    }
+    public private(set) var usageSummaries: [String: SkillUsageSummary] = [:]
+    public private(set) var usageSummaries30d: [String: SkillUsageSummary] = [:]
+    public private(set) var usageSummariesAllTime: [String: SkillUsageSummary] = [:]
+    public private(set) var usageIndexStatus: UsageIndexStatus
+    public private(set) var isIndexingUsage: Bool = false
+    public private(set) var usageIndexProgress: UsageIndexProgress? = nil
+    @ObservationIgnored private var usageIndexTask: Task<Void, Never>?
+    @ObservationIgnored private var usagePeriodicTask: Task<Void, Never>?
 
     public var scanResult: ScanResult = .empty
     public var state: ShelfStateFile = ShelfStateFile() {
@@ -319,14 +351,16 @@ public final class AppModel {
             }
         }
     }
-    public var sortOrder: SkillSortOrder = .nameAsc {
+    public var sortOrder: SkillSortOrder = .mostUsed {
         didSet {
             if sortOrder != oldValue && sidebarSelection != .attention && sidebarSelection != .discover {
-                flatCollapsedSkills = Self.sortCollapsed(flatCollapsedSkills, by: sortOrder)
+                let s30 = usageSummaries30d
+                let sAll = usageSummariesAllTime
+                flatCollapsedSkills = Self.sortCollapsed(flatCollapsedSkills, by: sortOrder, usage30d: s30, usageAllTime: sAll)
                 if filteredGroupsReuseFlat {
                     groupedBrowserContent.standalone = flatCollapsedSkills
                 } else {
-                    groupedBrowserContent.standalone = Self.sortCollapsed(groupedBrowserContent.standalone, by: sortOrder)
+                    groupedBrowserContent.standalone = Self.sortCollapsed(groupedBrowserContent.standalone, by: sortOrder, usage30d: s30, usageAllTime: sAll)
                 }
             }
         }
@@ -483,6 +517,10 @@ public final class AppModel {
         self.versionStore = SkillVersionStore(store: store)
         self.skillsShClient = SkillsShClient(store: store)
         self.gitHubMatcher = GitHubSkillMatcher(store: store)
+        let uStore = UsageStore(store: store)
+        self.usageStore = uStore
+        self.usageScanner = UsageLogScanner(shelfStore: store, usageStore: uStore)
+        self.usageIndexStatus = UsageIndexStatus(databasePath: uStore.databasePath)
         self.sidebarDefaults = sidebarDefaults
 
         var savedOrder = (sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.sectionOrder) ?? [])
@@ -526,6 +564,7 @@ public final class AppModel {
         self.vault.onToast = { [weak self] payload in
             self?.onToast?(payload)
         }
+        reloadUsageSummaries()
     }
 
     func isSidebarSectionExpanded(_ section: SidebarSection) -> Bool {
@@ -577,9 +616,160 @@ public final class AppModel {
     @discardableResult
     public func start(launchArguments: [String] = CommandLine.arguments) -> Task<Void, Never> {
         setupWatcher()
+        startPeriodicUsageRefresh()
         return Task {
             await refreshScan(reason: .startup)
             applyLaunchArguments(launchArguments)
+            refreshUsageIndex(reindex: false)
+        }
+    }
+
+    public func usageSummary(for skill: Skill) -> SkillUsageSummary? {
+        usageSummaries[skill.slug.lowercased()]
+    }
+
+    public func usageCount(for skill: Skill) -> Int {
+        usageSummaries[skill.slug.lowercased()]?.totalCount ?? 0
+    }
+
+    public func usageCount(for skill: Skill, in harnessKey: String) -> Int {
+        usageSummaries[skill.slug.lowercased()]?.count(forHarness: harnessKey) ?? 0
+    }
+
+    public func libraryUsageBadgeCount(for skill: Skill) -> Int {
+        let slug = skill.slug.lowercased()
+        if sortOrder == .mostUsedAllTime {
+            return usageSummariesAllTime[slug]?.totalCount ?? 0
+        }
+        return usageSummaries30d[slug]?.totalCount ?? 0
+    }
+
+    public func libraryUsageLastUsedAt(for skill: Skill) -> String? {
+        usageSummariesAllTime[skill.slug.lowercased()]?.lastUsedAt
+    }
+
+    public func dailyUsage(
+        for skill: Skill,
+        days: Int = 14,
+        harness: String? = nil
+    ) -> [UsageDailyBucket] {
+        (try? usageStore.dailyCounts(for: skill.slug, days: days, harness: harness)) ?? []
+    }
+
+    public func usageBuckets(
+        for skill: Skill,
+        range: UsageTimeRange? = nil,
+        harness: String? = nil,
+        maxBuckets: Int = 35
+    ) -> [UsageDailyBucket] {
+        let effectiveRange = range ?? usageTimeRange
+        return (try? usageStore.usageBuckets(
+            for: skill.slug,
+            range: effectiveRange,
+            harness: harness,
+            maxBuckets: maxBuckets
+        )) ?? []
+    }
+
+    public func recentUsageInvocations(
+        for skill: Skill,
+        harness: String? = nil,
+        limit: Int = 8
+    ) -> [SkillInvocationRecord] {
+        let cutoff = usageTimeRange.cutoffISO()
+        return (try? usageStore.recentInvocations(for: skill.slug, harness: harness, sinceISO: cutoff, limit: limit)) ?? []
+    }
+
+    public func reloadUsageSummaries() {
+        let now = Date()
+        let cutoff30 = UsageTimeRange.last30Days.cutoffISO(now: now)
+        if let loaded30 = try? usageStore.summaries(sinceISO: cutoff30) {
+            usageSummaries30d = loaded30
+        }
+        if let loadedAll = try? usageStore.summaries(sinceISO: nil) {
+            usageSummariesAllTime = loadedAll
+        }
+        switch usageTimeRange {
+        case .last30Days:
+            usageSummaries = usageSummaries30d
+        case .allTime:
+            usageSummaries = usageSummariesAllTime
+        case .last7Days:
+            if let loaded7 = try? usageStore.summaries(sinceISO: UsageTimeRange.last7Days.cutoffISO(now: now)) {
+                usageSummaries = loaded7
+            }
+        }
+        if let status = try? usageStore.indexStatus() {
+            usageIndexStatus = status
+        }
+        if (sortOrder == .mostUsed || sortOrder == .mostUsedAllTime || sortOrder == .recentlyUsed),
+           sidebarSelection != .attention && sidebarSelection != .discover
+        {
+            let s30 = usageSummaries30d
+            let sAll = usageSummariesAllTime
+            flatCollapsedSkills = Self.sortCollapsed(flatCollapsedSkills, by: sortOrder, usage30d: s30, usageAllTime: sAll)
+            if filteredGroupsReuseFlat {
+                groupedBrowserContent.standalone = flatCollapsedSkills
+            } else {
+                groupedBrowserContent.standalone = Self.sortCollapsed(groupedBrowserContent.standalone, by: sortOrder, usage30d: s30, usageAllTime: sAll)
+            }
+        }
+    }
+
+    public func refreshUsageIndex(reindex: Bool = false) {
+        if isIndexingUsage {
+            guard reindex else { return }
+            usageIndexTask?.cancel()
+        }
+        let scanner = usageScanner
+        let skills = scanResult.skills
+        isIndexingUsage = true
+        usageIndexProgress = nil
+
+        usageIndexTask = Task { [weak self] in
+            let lastLiveReload = OSAllocatedUnfairLock<Date>(initialState: Date.distantPast)
+            let progressHandler: @Sendable (UsageIndexProgress) -> Void = { [weak self] progress in
+                let shouldReloadSummaries: Bool = lastLiveReload.withLock { last in
+                    let now = Date()
+                    if now.timeIntervalSince(last) >= 2.0 {
+                        last = now
+                        return true
+                    }
+                    return false
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.usageIndexProgress = progress
+                    if shouldReloadSummaries && progress.newInvocationsFound > 0 {
+                        self.reloadUsageSummaries()
+                    }
+                }
+            }
+            let worker = Task.detached(priority: .utility) {
+                try await scanner.indexAll(skills: skills, reindex: reindex, onProgress: progressHandler)
+            }
+
+            _ = try? await worker.value
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isIndexingUsage = false
+                self.usageIndexProgress = nil
+                self.reloadUsageSummaries()
+            }
+        }
+    }
+
+    private func startPeriodicUsageRefresh() {
+        usagePeriodicTask?.cancel()
+        usagePeriodicTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { break }
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isIndexingUsage else { return }
+                    self.refreshUsageIndex(reindex: false)
+                }
+            }
         }
     }
 
@@ -939,24 +1129,26 @@ public final class AppModel {
     private func rebuildFilteredContent() {
         guard sidebarSelection != .attention && sidebarSelection != .discover else { return }
         let query = Self.normalizedQuery(searchText)
+        let s30 = usageSummaries30d
+        let sAll = usageSummariesAllTime
         if sidebarSelection == .all && query.isEmpty {
             filteredRawSkills = scanResult.skills
             flatCollapsedSkills = sortOrder == .nameAsc
                 ? scanCaches.unfilteredFlat
-                : Self.sortCollapsed(scanCaches.unfilteredFlat, by: sortOrder)
+                : Self.sortCollapsed(scanCaches.unfilteredFlat, by: sortOrder, usage30d: s30, usageAllTime: sAll)
             let groups = scanCaches.unfilteredGroups
             filteredGroupsReuseFlat = groups.packs.isEmpty && flatCollapsedSkills.count == filteredRawSkills.count
             groupedBrowserContent = (
                 groups.packs,
                 filteredGroupsReuseFlat ? flatCollapsedSkills :
-                    (sortOrder == .nameAsc ? groups.standalone : Self.sortCollapsed(groups.standalone, by: sortOrder))
+                    (sortOrder == .nameAsc ? groups.standalone : Self.sortCollapsed(groups.standalone, by: sortOrder, usage30d: s30, usageAllTime: sAll))
             )
             return
         }
 
         let raw = computeFilteredRawSkills(query: query)
         let flat = ShelfHierarchyAnalyzer.collapseStandaloneSkills(raw, apps: scanResult.apps, home: store.userHome)
-        let sorted = Self.sortCollapsed(flat, by: sortOrder)
+        let sorted = Self.sortCollapsed(flat, by: sortOrder, usage30d: s30, usageAllTime: sAll)
         filteredRawSkills = raw
         flatCollapsedSkills = sorted
         if query.isEmpty {
@@ -965,7 +1157,9 @@ public final class AppModel {
                 flat: sorted,
                 apps: scanResult.apps,
                 home: store.userHome,
-                order: sortOrder
+                order: sortOrder,
+                usage30d: s30,
+                usageAllTime: sAll
             )
             filteredGroupsReuseFlat = groupedBrowserContent.packs.isEmpty && sorted.count == raw.count
         } else {
@@ -979,7 +1173,9 @@ public final class AppModel {
         flat: [CollapsedSkillItem],
         apps: [DetectedApp],
         home: String,
-        order: SkillSortOrder
+        order: SkillSortOrder,
+        usage30d: [String: SkillUsageSummary] = [:],
+        usageAllTime: [String: SkillUsageSummary] = [:]
     ) -> BrowserGroups {
         let grouped = HarnessCatalog.groupSkillsIntoPacks(raw)
         if grouped.packs.isEmpty && flat.count == raw.count {
@@ -987,7 +1183,7 @@ public final class AppModel {
         }
         // When copies straddle packs or have equal rank and update dates, regrouping can change the winner.
         let standalone = ShelfHierarchyAnalyzer.collapseStandaloneSkills(grouped.standalone, apps: apps, home: home)
-        return (grouped.packs, sortCollapsed(standalone, by: order))
+        return (grouped.packs, sortCollapsed(standalone, by: order, usage30d: usage30d, usageAllTime: usageAllTime))
     }
 
     public func cardSummary(for skill: Skill) -> String {
@@ -1341,13 +1537,42 @@ public final class AppModel {
         return list.filter { $0.store.key == subStoreKey }
     }
 
-    nonisolated private static func sortCollapsed(_ items: [CollapsedSkillItem], by sortOrder: SkillSortOrder) -> [CollapsedSkillItem] {
+    nonisolated private static func sortCollapsed(
+        _ items: [CollapsedSkillItem],
+        by sortOrder: SkillSortOrder,
+        usage30d: [String: SkillUsageSummary] = [:],
+        usageAllTime: [String: SkillUsageSummary] = [:]
+    ) -> [CollapsedSkillItem] {
         items.sorted { a, b in
             switch sortOrder {
             case .nameAsc:
                 return a.skill.name.localizedStandardCompare(b.skill.name) == .orderedAscending
             case .nameDesc:
                 return a.skill.name.localizedStandardCompare(b.skill.name) == .orderedDescending
+            case .mostUsed:
+                let countA = usage30d[a.skill.slug.lowercased()]?.totalCount ?? 0
+                let countB = usage30d[b.skill.slug.lowercased()]?.totalCount ?? 0
+                if countA != countB { return countA > countB }
+                let lastA = usage30d[a.skill.slug.lowercased()]?.lastUsedAt ?? ""
+                let lastB = usage30d[b.skill.slug.lowercased()]?.lastUsedAt ?? ""
+                if lastA != lastB { return lastA > lastB }
+                return a.skill.name.localizedStandardCompare(b.skill.name) == .orderedAscending
+            case .mostUsedAllTime:
+                let countA = usageAllTime[a.skill.slug.lowercased()]?.totalCount ?? 0
+                let countB = usageAllTime[b.skill.slug.lowercased()]?.totalCount ?? 0
+                if countA != countB { return countA > countB }
+                let lastA = usageAllTime[a.skill.slug.lowercased()]?.lastUsedAt ?? ""
+                let lastB = usageAllTime[b.skill.slug.lowercased()]?.lastUsedAt ?? ""
+                if lastA != lastB { return lastA > lastB }
+                return a.skill.name.localizedStandardCompare(b.skill.name) == .orderedAscending
+            case .recentlyUsed:
+                let lastA = usageAllTime[a.skill.slug.lowercased()]?.lastUsedAt ?? ""
+                let lastB = usageAllTime[b.skill.slug.lowercased()]?.lastUsedAt ?? ""
+                if lastA != lastB { return lastA > lastB }
+                let countA = usage30d[a.skill.slug.lowercased()]?.totalCount ?? 0
+                let countB = usage30d[b.skill.slug.lowercased()]?.totalCount ?? 0
+                if countA != countB { return countA > countB }
+                return a.skill.name.localizedStandardCompare(b.skill.name) == .orderedAscending
             case .updated:
                 return a.skill.updatedAt > b.skill.updatedAt
             case .oldest:

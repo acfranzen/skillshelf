@@ -84,6 +84,7 @@ skillshelf sync [--set <name>] [--harness <apps>] [--skills <names>] [--mirror]
 skillshelf export [skill] [--set <name>] [--copy]
 skillshelf set list|save|delete
 skillshelf version list|publish|restore|diff <slug> [--note "..."]
+skillshelf stats [slug] [--days <n>] [--harness <key>] [--reindex] [--json]
 skillshelf watch-folders [list|add <dir>|remove <dir>]
 ```
 
