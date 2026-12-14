@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import SQLite3
 
 private let SQLITE_TRANSIENT_DESTRUCTOR = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -105,6 +106,7 @@ public struct SkillInvocationRecord: Codable, Sendable, Hashable, Identifiable {
     public var skillSlug: String
     public var rawSkillName: String
     public var harness: String
+    public var surface: String?
     public var invokedAt: String
     public var sessionId: String?
     public var projectPath: String?
@@ -119,6 +121,7 @@ public struct SkillInvocationRecord: Codable, Sendable, Hashable, Identifiable {
         skillSlug: String,
         rawSkillName: String,
         harness: String,
+        surface: String? = nil,
         invokedAt: String,
         sessionId: String? = nil,
         projectPath: String? = nil,
@@ -132,6 +135,7 @@ public struct SkillInvocationRecord: Codable, Sendable, Hashable, Identifiable {
         self.skillSlug = skillSlug
         self.rawSkillName = rawSkillName
         self.harness = harness
+        self.surface = surface
         self.invokedAt = invokedAt
         self.sessionId = sessionId
         self.projectPath = projectPath
@@ -140,6 +144,15 @@ public struct SkillInvocationRecord: Codable, Sendable, Hashable, Identifiable {
         self.signalKind = signalKind
         self.confidence = confidence
         self.sourceEventId = sourceEventId
+    }
+
+    public static func surfaceLabel(for surface: String) -> String {
+        switch surface.lowercased() {
+        case "desktop": return "Desktop Code"
+        case "cli": return "CLI"
+        case "cowork": return "Cowork"
+        default: return surface
+        }
     }
 
     public static func deterministicId(
@@ -188,6 +201,7 @@ public struct SkillUsageSummary: Codable, Sendable, Hashable {
     public var skillSlug: String
     public var totalCount: Int
     public var byHarness: [String: Int]
+    public var byHarnessSurface: [String: [String: Int]]
     public var lastUsedAt: String?
     public var firstUsedAt: String?
 
@@ -195,18 +209,24 @@ public struct SkillUsageSummary: Codable, Sendable, Hashable {
         skillSlug: String,
         totalCount: Int,
         byHarness: [String: Int] = [:],
+        byHarnessSurface: [String: [String: Int]] = [:],
         lastUsedAt: String? = nil,
         firstUsedAt: String? = nil
     ) {
         self.skillSlug = skillSlug
         self.totalCount = totalCount
         self.byHarness = byHarness
+        self.byHarnessSurface = byHarnessSurface
         self.lastUsedAt = lastUsedAt
         self.firstUsedAt = firstUsedAt
     }
 
     public func count(forHarness key: String) -> Int {
         byHarness[key] ?? 0
+    }
+
+    public func surfaceCounts(forHarness key: String) -> [String: Int] {
+        byHarnessSurface[key] ?? [:]
     }
 }
 
@@ -272,7 +292,7 @@ public enum UsageStoreError: Error, LocalizedError, Sendable {
 }
 
 public final class UsageStore: @unchecked Sendable {
-    public static let schemaVersion = 1
+    public static let schemaVersion = 2
 
     public let databasePath: String
     private let lock = NSLock()
@@ -388,11 +408,14 @@ public final class UsageStore: @unchecked Sendable {
                 }
 
                 let insertSQL = """
-                INSERT OR IGNORE INTO skill_invocations (
-                    id, skill_slug, raw_skill_name, harness, invoked_at,
+                INSERT INTO skill_invocations (
+                    id, skill_slug, raw_skill_name, harness, surface, invoked_at,
                     session_id, project_path, source_path, source_offset,
                     signal_kind, confidence, source_event_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ON CONFLICT(id) DO UPDATE SET
+                    harness = excluded.harness,
+                    surface = COALESCE(excluded.surface, skill_invocations.surface)
                 """
                 guard sqlite3_prepare_v2(db, insertSQL, -1, &insertInvocationStmt, nil) == SQLITE_OK else {
                     throw UsageStoreError.prepareFailed(Self.errorMessage(db))
@@ -425,14 +448,15 @@ public final class UsageStore: @unchecked Sendable {
                         Self.bindText(insertInvocationStmt, 2, rec.skillSlug.lowercased())
                         Self.bindText(insertInvocationStmt, 3, rec.rawSkillName)
                         Self.bindText(insertInvocationStmt, 4, rec.harness)
-                        Self.bindText(insertInvocationStmt, 5, rec.invokedAt)
-                        Self.bindOptionalText(insertInvocationStmt, 6, rec.sessionId)
-                        Self.bindOptionalText(insertInvocationStmt, 7, rec.projectPath)
-                        Self.bindText(insertInvocationStmt, 8, rec.sourcePath)
-                        sqlite3_bind_int64(insertInvocationStmt, 9, rec.sourceOffset)
-                        Self.bindText(insertInvocationStmt, 10, rec.signalKind.rawValue)
-                        Self.bindText(insertInvocationStmt, 11, rec.confidence.rawValue)
-                        Self.bindOptionalText(insertInvocationStmt, 12, rec.sourceEventId)
+                        Self.bindOptionalText(insertInvocationStmt, 5, rec.surface)
+                        Self.bindText(insertInvocationStmt, 6, rec.invokedAt)
+                        Self.bindOptionalText(insertInvocationStmt, 7, rec.sessionId)
+                        Self.bindOptionalText(insertInvocationStmt, 8, rec.projectPath)
+                        Self.bindText(insertInvocationStmt, 9, rec.sourcePath)
+                        sqlite3_bind_int64(insertInvocationStmt, 10, rec.sourceOffset)
+                        Self.bindText(insertInvocationStmt, 11, rec.signalKind.rawValue)
+                        Self.bindText(insertInvocationStmt, 12, rec.confidence.rawValue)
+                        Self.bindOptionalText(insertInvocationStmt, 13, rec.sourceEventId)
                         guard sqlite3_step(insertInvocationStmt) == SQLITE_DONE else {
                             throw UsageStoreError.executionFailed(Self.errorMessage(db))
                         }
@@ -461,14 +485,53 @@ public final class UsageStore: @unchecked Sendable {
         }
     }
 
+    public func deleteFiles(_ filePaths: [String]) throws {
+        guard !filePaths.isEmpty else { return }
+        try withDatabase { db in
+            try Self.exec(db, "BEGIN IMMEDIATE")
+            do {
+                var delInv: OpaquePointer?
+                var delCur: OpaquePointer?
+                defer {
+                    sqlite3_finalize(delInv)
+                    sqlite3_finalize(delCur)
+                }
+                guard sqlite3_prepare_v2(db, "DELETE FROM skill_invocations WHERE source_path = ?1", -1, &delInv, nil) == SQLITE_OK,
+                      sqlite3_prepare_v2(db, "DELETE FROM scan_cursors WHERE file_path = ?1", -1, &delCur, nil) == SQLITE_OK
+                else {
+                    throw UsageStoreError.prepareFailed(Self.errorMessage(db))
+                }
+                for path in filePaths {
+                    sqlite3_reset(delInv)
+                    sqlite3_clear_bindings(delInv)
+                    Self.bindText(delInv, 1, path)
+                    guard sqlite3_step(delInv) == SQLITE_DONE else {
+                        throw UsageStoreError.executionFailed(Self.errorMessage(db))
+                    }
+
+                    sqlite3_reset(delCur)
+                    sqlite3_clear_bindings(delCur)
+                    Self.bindText(delCur, 1, path)
+                    guard sqlite3_step(delCur) == SQLITE_DONE else {
+                        throw UsageStoreError.executionFailed(Self.errorMessage(db))
+                    }
+                }
+                try Self.exec(db, "COMMIT")
+            } catch {
+                try? Self.exec(db, "ROLLBACK")
+                throw error
+            }
+        }
+    }
+
     public func insertInvocation(_ rec: SkillInvocationRecord) throws {
         try withDatabase { db in
             let sql = """
             INSERT OR IGNORE INTO skill_invocations (
-                id, skill_slug, raw_skill_name, harness, invoked_at,
+                id, skill_slug, raw_skill_name, harness, surface, invoked_at,
                 session_id, project_path, source_path, source_offset,
                 signal_kind, confidence, source_event_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -480,14 +543,15 @@ public final class UsageStore: @unchecked Sendable {
             Self.bindText(stmt, 2, rec.skillSlug.lowercased())
             Self.bindText(stmt, 3, rec.rawSkillName)
             Self.bindText(stmt, 4, rec.harness)
-            Self.bindText(stmt, 5, rec.invokedAt)
-            Self.bindOptionalText(stmt, 6, rec.sessionId)
-            Self.bindOptionalText(stmt, 7, rec.projectPath)
-            Self.bindText(stmt, 8, rec.sourcePath)
-            sqlite3_bind_int64(stmt, 9, rec.sourceOffset)
-            Self.bindText(stmt, 10, rec.signalKind.rawValue)
-            Self.bindText(stmt, 11, rec.confidence.rawValue)
-            Self.bindOptionalText(stmt, 12, rec.sourceEventId)
+            Self.bindOptionalText(stmt, 5, rec.surface)
+            Self.bindText(stmt, 6, rec.invokedAt)
+            Self.bindOptionalText(stmt, 7, rec.sessionId)
+            Self.bindOptionalText(stmt, 8, rec.projectPath)
+            Self.bindText(stmt, 9, rec.sourcePath)
+            sqlite3_bind_int64(stmt, 10, rec.sourceOffset)
+            Self.bindText(stmt, 11, rec.signalKind.rawValue)
+            Self.bindText(stmt, 12, rec.confidence.rawValue)
+            Self.bindOptionalText(stmt, 13, rec.sourceEventId)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw UsageStoreError.executionFailed(Self.errorMessage(db))
             }
@@ -535,10 +599,10 @@ public final class UsageStore: @unchecked Sendable {
             let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
 
             let sql = """
-            SELECT skill_slug, harness, COUNT(*), MAX(invoked_at), MIN(invoked_at)
+            SELECT skill_slug, harness, COALESCE(surface, ''), COUNT(*), MAX(invoked_at), MIN(invoked_at)
             FROM skill_invocations
             \(whereSQL)
-            GROUP BY skill_slug, harness
+            GROUP BY skill_slug, harness, COALESCE(surface, '')
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -553,13 +617,19 @@ public final class UsageStore: @unchecked Sendable {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let slug = (Self.columnText(stmt, 0) ?? "").lowercased()
                 let harnessKey = Self.columnText(stmt, 1) ?? ""
-                let count = Int(sqlite3_column_int64(stmt, 2))
-                let maxAt = Self.columnText(stmt, 3)
-                let minAt = Self.columnText(stmt, 4)
+                let surfaceKey = Self.columnText(stmt, 2) ?? ""
+                let count = Int(sqlite3_column_int64(stmt, 3))
+                let maxAt = Self.columnText(stmt, 4)
+                let minAt = Self.columnText(stmt, 5)
 
                 var summary = out[slug] ?? SkillUsageSummary(skillSlug: slug, totalCount: 0)
                 summary.totalCount += count
                 summary.byHarness[harnessKey, default: 0] += count
+                if !surfaceKey.isEmpty {
+                    var surfaceMap = summary.byHarnessSurface[harnessKey] ?? [:]
+                    surfaceMap[surfaceKey, default: 0] += count
+                    summary.byHarnessSurface[harnessKey] = surfaceMap
+                }
                 if let maxAt, summary.lastUsedAt == nil || maxAt > summary.lastUsedAt! {
                     summary.lastUsedAt = maxAt
                 }
@@ -583,10 +653,10 @@ public final class UsageStore: @unchecked Sendable {
             if sinceISO != nil { clauses.append("invoked_at >= ?2") }
             if harness != nil { clauses.append("harness = ?3") }
             let sql = """
-            SELECT harness, COUNT(*), MAX(invoked_at), MIN(invoked_at)
+            SELECT harness, COALESCE(surface, ''), COUNT(*), MAX(invoked_at), MIN(invoked_at)
             FROM skill_invocations
             WHERE \(clauses.joined(separator: " AND "))
-            GROUP BY harness
+            GROUP BY harness, COALESCE(surface, '')
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -601,11 +671,17 @@ public final class UsageStore: @unchecked Sendable {
             var summary = SkillUsageSummary(skillSlug: normalized, totalCount: 0)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let harnessKey = Self.columnText(stmt, 0) ?? ""
-                let count = Int(sqlite3_column_int64(stmt, 1))
-                let maxAt = Self.columnText(stmt, 2)
-                let minAt = Self.columnText(stmt, 3)
+                let surfaceKey = Self.columnText(stmt, 1) ?? ""
+                let count = Int(sqlite3_column_int64(stmt, 2))
+                let maxAt = Self.columnText(stmt, 3)
+                let minAt = Self.columnText(stmt, 4)
                 summary.totalCount += count
                 summary.byHarness[harnessKey, default: 0] += count
+                if !surfaceKey.isEmpty {
+                    var surfaceMap = summary.byHarnessSurface[harnessKey] ?? [:]
+                    surfaceMap[surfaceKey, default: 0] += count
+                    summary.byHarnessSurface[harnessKey] = surfaceMap
+                }
                 if let maxAt, summary.lastUsedAt == nil || maxAt > summary.lastUsedAt! {
                     summary.lastUsedAt = maxAt
                 }
@@ -631,7 +707,7 @@ public final class UsageStore: @unchecked Sendable {
             let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
 
             let sql = """
-            SELECT id, skill_slug, raw_skill_name, harness, invoked_at,
+            SELECT id, skill_slug, raw_skill_name, harness, surface, invoked_at,
                    session_id, project_path, source_path, source_offset,
                    signal_kind, confidence, source_event_id
             FROM skill_invocations
@@ -658,14 +734,15 @@ public final class UsageStore: @unchecked Sendable {
                         skillSlug: Self.columnText(stmt, 1) ?? "",
                         rawSkillName: Self.columnText(stmt, 2) ?? "",
                         harness: Self.columnText(stmt, 3) ?? "",
-                        invokedAt: Self.columnText(stmt, 4) ?? "",
-                        sessionId: Self.columnText(stmt, 5),
-                        projectPath: Self.columnText(stmt, 6),
-                        sourcePath: Self.columnText(stmt, 7) ?? "",
-                        sourceOffset: sqlite3_column_int64(stmt, 8),
-                        signalKind: UsageSignalKind(rawValue: Self.columnText(stmt, 9) ?? "") ?? .skillMdRead,
-                        confidence: UsageConfidence(rawValue: Self.columnText(stmt, 10) ?? "") ?? .medium,
-                        sourceEventId: Self.columnText(stmt, 11)
+                        surface: Self.columnText(stmt, 4),
+                        invokedAt: Self.columnText(stmt, 5) ?? "",
+                        sessionId: Self.columnText(stmt, 6),
+                        projectPath: Self.columnText(stmt, 7),
+                        sourcePath: Self.columnText(stmt, 8) ?? "",
+                        sourceOffset: sqlite3_column_int64(stmt, 9),
+                        signalKind: UsageSignalKind(rawValue: Self.columnText(stmt, 10) ?? "") ?? .skillMdRead,
+                        confidence: UsageConfidence(rawValue: Self.columnText(stmt, 11) ?? "") ?? .medium,
+                        sourceEventId: Self.columnText(stmt, 12)
                     )
                 )
             }
@@ -1014,6 +1091,7 @@ public final class UsageStore: @unchecked Sendable {
                 skill_slug TEXT NOT NULL,
                 raw_skill_name TEXT NOT NULL,
                 harness TEXT NOT NULL,
+                surface TEXT,
                 invoked_at TEXT NOT NULL,
                 session_id TEXT,
                 project_path TEXT,
@@ -1031,6 +1109,10 @@ public final class UsageStore: @unchecked Sendable {
             CREATE INDEX IF NOT EXISTS idx_invocations_source_path
                 ON skill_invocations(source_path);
             """)
+            if !Self.tableHasColumn(opened, table: "skill_invocations", column: "surface") {
+                try Self.exec(opened, "ALTER TABLE skill_invocations ADD COLUMN surface TEXT;")
+            }
+            try Self.migrateUnifiedClaudeUsage(opened)
             try Self.exec(opened, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '\(Self.schemaVersion)');")
         } catch {
             sqlite3_close_v2(opened)
@@ -1039,6 +1121,194 @@ public final class UsageStore: @unchecked Sendable {
 
         self.db = opened
         return opened
+    }
+
+    /// Migrates legacy `claude-desktop` rows and backfills `surface` (`desktop` / `cli` / `cowork`)
+    /// directly via each invocation's stored `(source_path, source_offset)` so existing multi-GB
+    /// transcript archives upgrade in milliseconds instead of rescanning every log file.
+    private static func migrateUnifiedClaudeUsage(_ db: OpaquePointer) throws {
+        // Check if any migration work is needed (fast indexed check).
+        var checkStmt: OpaquePointer?
+        let checkSQL = """
+        SELECT 1 FROM skill_invocations
+        WHERE harness = 'claude-desktop' OR (harness = 'claude' AND surface IS NULL)
+        LIMIT 1
+        """
+        guard sqlite3_prepare_v2(db, checkSQL, -1, &checkStmt, nil) == SQLITE_OK else { return }
+        let needsWork = sqlite3_step(checkStmt) == SQLITE_ROW
+        sqlite3_finalize(checkStmt)
+        guard needsWork else { return }
+
+        // 1. Drop duplicate Cowork `audit.jsonl` rows/cursors when a sibling `.claude/projects/*.jsonl` exists.
+        var auditStmt: OpaquePointer?
+        let auditSQL = """
+        SELECT DISTINCT source_path FROM skill_invocations
+        WHERE source_path LIKE '%/local-agent-mode-sessions/%/audit.jsonl'
+        """
+        var duplicateAudits: [String] = []
+        if sqlite3_prepare_v2(db, auditSQL, -1, &auditStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(auditStmt) }
+            while sqlite3_step(auditStmt) == SQLITE_ROW {
+                if let path = columnText(auditStmt, 0) {
+                    let sessionDir = (path as NSString).deletingLastPathComponent
+                    let projectsDir = (sessionDir as NSString).appendingPathComponent(".claude/projects")
+                    if Self.directoryContainsJsonl(projectsDir) {
+                        duplicateAudits.append(path)
+                    }
+                }
+            }
+        }
+
+        // 2. Collect Claude rows needing harness normalization or surface backfill.
+        struct PendingRow {
+            var id: String
+            var sourcePath: String
+            var sourceOffset: Int64
+            var harness: String
+        }
+        var pending: [PendingRow] = []
+        var fetchStmt: OpaquePointer?
+        let fetchSQL = """
+        SELECT id, source_path, source_offset, harness FROM skill_invocations
+        WHERE harness = 'claude-desktop' OR (harness = 'claude' AND surface IS NULL)
+        """
+        if sqlite3_prepare_v2(db, fetchSQL, -1, &fetchStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(fetchStmt) }
+            while sqlite3_step(fetchStmt) == SQLITE_ROW {
+                guard let id = columnText(fetchStmt, 0),
+                      let sourcePath = columnText(fetchStmt, 1),
+                      let harness = columnText(fetchStmt, 3)
+                else { continue }
+                pending.append(PendingRow(
+                    id: id,
+                    sourcePath: sourcePath,
+                    sourceOffset: sqlite3_column_int64(fetchStmt, 2),
+                    harness: harness
+                ))
+            }
+        }
+
+        let duplicateAuditSet = Set(duplicateAudits)
+        var updates: [(id: String, surface: String?)] = []
+        updates.reserveCapacity(pending.count)
+
+        for row in pending where !duplicateAuditSet.contains(row.sourcePath) {
+            let entrypoint = Self.readEntrypointAtOffset(filePath: row.sourcePath, offset: row.sourceOffset)
+            let surface = UsageLogScanner.resolveClaudeSurface(entrypoint: entrypoint, sourcePath: row.sourcePath)
+            updates.append((id: row.id, surface: surface))
+        }
+
+        try exec(db, "BEGIN IMMEDIATE")
+        do {
+            if !duplicateAudits.isEmpty {
+                var delInv: OpaquePointer?
+                var delCur: OpaquePointer?
+                defer {
+                    sqlite3_finalize(delInv)
+                    sqlite3_finalize(delCur)
+                }
+                if sqlite3_prepare_v2(db, "DELETE FROM skill_invocations WHERE source_path = ?1", -1, &delInv, nil) == SQLITE_OK,
+                   sqlite3_prepare_v2(db, "DELETE FROM scan_cursors WHERE file_path = ?1", -1, &delCur, nil) == SQLITE_OK
+                {
+                    for path in duplicateAudits {
+                        sqlite3_reset(delInv); sqlite3_clear_bindings(delInv)
+                        bindText(delInv, 1, path)
+                        _ = sqlite3_step(delInv)
+
+                        sqlite3_reset(delCur); sqlite3_clear_bindings(delCur)
+                        bindText(delCur, 1, path)
+                        _ = sqlite3_step(delCur)
+                    }
+                }
+            }
+
+            var updStmt: OpaquePointer?
+            defer { sqlite3_finalize(updStmt) }
+            if sqlite3_prepare_v2(
+                db,
+                "UPDATE skill_invocations SET harness = 'claude', surface = COALESCE(?1, surface) WHERE id = ?2",
+                -1,
+                &updStmt,
+                nil
+            ) == SQLITE_OK {
+                for item in updates {
+                    sqlite3_reset(updStmt); sqlite3_clear_bindings(updStmt)
+                    bindOptionalText(updStmt, 1, item.surface)
+                    bindText(updStmt, 2, item.id)
+                    _ = sqlite3_step(updStmt)
+                }
+            }
+
+            try exec(db, "UPDATE scan_cursors SET harness = 'claude', parser_version = 1 WHERE harness IN ('claude', 'claude-desktop') OR parser_version > 1;")
+            try exec(db, "COMMIT")
+        } catch {
+            try? exec(db, "ROLLBACK")
+            throw error
+        }
+    }
+
+    private static func directoryContainsJsonl(_ dir: String) -> Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue,
+              let enumerator = fm.enumerator(atPath: dir)
+        else { return false }
+        while let rel = enumerator.nextObject() as? String {
+            if rel.hasSuffix(".jsonl") { return true }
+        }
+        return false
+    }
+
+    private static func readEntrypointAtOffset(filePath: String, offset: Int64) -> String? {
+        guard offset >= 0 else { return nil }
+        let fd = open(filePath, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard lseek(fd, off_t(offset), SEEK_SET) == off_t(offset) else { return nil }
+
+        // Read up to 64 KB from offset until newline; Claude JSONL metadata keys sit near the start/end of the line.
+        let maxRead = 262_144
+        var lineData = Data()
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        while lineData.count < maxRead {
+            let n = buf.withUnsafeMutableBytes { raw in read(fd, raw.baseAddress, raw.count) }
+            if n <= 0 { break }
+            if let nlIdx = buf[0..<n].firstIndex(of: 0x0A) {
+                lineData.append(contentsOf: buf[0..<nlIdx])
+                break
+            }
+            lineData.append(contentsOf: buf[0..<n])
+        }
+        guard !lineData.isEmpty else { return nil }
+        if let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+           let ep = obj["entrypoint"] as? String
+        {
+            return ep
+        }
+        // Fallback lightweight byte scan for lines larger than 256 KB
+        if let str = String(data: lineData, encoding: .utf8),
+           let range = str.range(of: "\"entrypoint\":\"")
+        {
+            let rest = str[range.upperBound...]
+            if let end = rest.firstIndex(of: "\"") {
+                return String(rest[..<end])
+            }
+        }
+        return nil
+    }
+
+    private static func tableHasColumn(_ db: OpaquePointer, table: String, column: String) -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if columnText(stmt, 1) == column {
+                return true
+            }
+        }
+        return false
     }
 
     private static func exec(_ db: OpaquePointer, _ sql: String) throws {

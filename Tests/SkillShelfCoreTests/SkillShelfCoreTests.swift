@@ -502,7 +502,7 @@ struct SkillShelfCoreTests {
             name: "Core Writing",
             description: "Writing set",
             skillSlugs: ["writer"],
-            targetHarnesses: ["grok", "claude-duet", "dot"],
+            targetHarnesses: ["grok", "dot"],
             mode: .additive
         )
 
@@ -515,8 +515,8 @@ struct SkillShelfCoreTests {
 
         let setZipPath = "\(store.exportsRoot)/sets/\(saved.set.id).zip"
         let setScriptPath = "\(store.exportsRoot)/sets/\(saved.set.id)-installer.py"
-        let perSkillDuetZip = "\(store.exportsRoot)/targets/claude-duet-skills/writer.zip"
-        #expect(FileManager.default.fileExists(atPath: perSkillDuetZip))
+        let perSkillDotZip = "\(store.exportsRoot)/targets/dot-skills/writer.zip"
+        #expect(FileManager.default.fileExists(atPath: perSkillDotZip))
         #expect(FileManager.default.fileExists(atPath: setScriptPath))
         let zipData = try Data(contentsOf: URL(fileURLWithPath: setZipPath))
         #expect(zipData.count > 30)
@@ -1020,5 +1020,72 @@ struct SkillShelfCoreTests {
         #expect(!fm.fileExists(atPath: legacyLink) && !ShelfStore.isSymbolicLink(atPath: legacyLink))
         let dest = try fm.destinationOfSymbolicLink(atPath: expectedLink)
         #expect(ShelfStore.resolveRealPath(dest) == ShelfStore.resolveRealPath(claudeSkillPath))
+    }
+
+    @Test("Unifies Claude harness, suppresses retired Desktop/Duet rows, and detects Cowork uploads via plugins.json")
+    func unifiedClaudeHarnessAndCoworkDetection() async throws {
+        let (root, store) = try makeIsolatedSandbox()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let fm = FileManager.default
+        try writeSkill(at: "\(root)/.agents/skills/bro", name: "Bro", description: "Plain language.", body: "Be clear.")
+        try writeSkill(at: "\(root)/.agents/skills/cowork-only", name: "Cowork Only", description: "Uploaded only.", body: "Run in cowork.")
+
+        try fm.createDirectory(atPath: "\(root)/.claude/skills", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: "\(root)/.claude/skills/bro", withDestinationPath: "\(root)/.agents/skills/bro")
+
+        // Create Claude Desktop plugin-list + rpm entries for both `bro` and `cowork-only`
+        let rpmBro = "\(root)/Library/Application Support/Claude/local-agent-mode-sessions/acc1/org1/rpm/plugin_bro"
+        let rpmCowork = "\(root)/Library/Application Support/Claude/local-agent-mode-sessions/acc1/org1/rpm/plugin_cowork"
+        try writeSkill(at: "\(rpmBro)/skills/bro", name: "Bro", description: "Plain language.", body: "Be clear.")
+        try writeSkill(at: "\(rpmCowork)/skills/cowork-only", name: "Cowork Only", description: "Uploaded only.", body: "Run in cowork.")
+
+        let pluginListDir = "\(root)/Library/Application Support/Claude/plugin-list/acc1/org1"
+        try fm.createDirectory(atPath: pluginListDir, withIntermediateDirectories: true)
+        let pluginsJSON = """
+        {
+          "plugins": [
+            {"id": "bro@My Uploads", "name": "bro", "enabled": true, "installPath": "\(rpmBro)"},
+            {"id": "cowork-only@My Uploads", "name": "cowork-only", "enabled": true, "installPath": "\(rpmCowork)"}
+          ]
+        }
+        """
+        try pluginsJSON.write(toFile: "\(pluginListDir)/plugins.json", atomically: true, encoding: .utf8)
+
+        // Seed legacy state.json with retired claude-duet & claude-desktop entries
+        var legacyState = store.loadState()
+        legacyState.customHarnesses = [
+            CustomHarness(key: "claude-duet", label: "Claude Duet", globalPath: "~/.skillemetry/exports/targets/claude-duet", enabled: true, deliveryKind: .cloudExport)
+        ]
+        legacyState.cloudTargetSkills = ["claude-duet": ["bro"]]
+        try store.saveState(legacyState)
+
+        let scanner = SkillScanner(store: store)
+        let scan = await scanner.scanMachineSkills(includeHomeRepositories: false)
+
+        // Single unified Claude harness; no retired claude-desktop or claude-duet apps
+        let claudeApp = try #require(scan.apps.first { $0.key == "claude" })
+        #expect(claudeApp.label == "Claude")
+        #expect(!scan.apps.contains { $0.key == "claude-desktop" || $0.key == "claude-duet" })
+
+        let bro = try #require(scan.skills.first { $0.slug == "bro" })
+        let broClaude = try #require(bro.apps.first { $0.app == "claude" })
+        #expect(broClaude.enabled)
+        #expect(broClaude.surfaces == ["Code", "Cowork"])
+        #expect(!bro.apps.contains { $0.app == "claude-duet" || $0.app == "claude-desktop" })
+
+        let coworkOnly = try #require(scan.skills.first { $0.slug == "cowork-only" })
+        let coworkEntry = try #require(coworkOnly.apps.first { $0.app == "claude" })
+        #expect(coworkEntry.enabled)
+        #expect(coworkEntry.surfaces == ["Cowork"])
+
+        // Disabling cowork-only in Claude marks it disabled without deleting Claude Desktop's rpm cache
+        let disableRes = store.toggleSkillApp(skill: coworkOnly, app: "claude", enabled: false, scanResult: scan)
+        #expect(disableRes.success)
+        #expect(fm.fileExists(atPath: "\(rpmCowork)/skills/cowork-only/SKILL.md"))
+
+        let scanAfterDisable = await scanner.scanMachineSkills(includeHomeRepositories: false)
+        let coworkAfter = try #require(scanAfterDisable.skills.first { $0.slug == "cowork-only" })
+        #expect(coworkAfter.apps.first { $0.app == "claude" }?.enabled == false)
     }
 }

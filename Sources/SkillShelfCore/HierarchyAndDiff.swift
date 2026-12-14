@@ -304,7 +304,6 @@ public enum ShelfHierarchyAnalyzer {
         [
             HarnessPreset(key: "grok-bot", label: "Grok Bot", defaultPath: "~/.skillemetry/exports/targets/grok-bot", iconKey: "grok-bot", deliveryKind: .cloudExport, summary: "Stages ready-to-drop <slug>/SKILL.md folders for Grok Bot batch import."),
             HarnessPreset(key: "grok", label: "Grok CLI", defaultPath: "~/.grok/skills", iconKey: "grok", deliveryKind: .localDir, summary: "Syncs symlinks directly into ~/.grok/skills."),
-            HarnessPreset(key: "claude-duet", label: "Claude Duet", defaultPath: "~/.skillemetry/exports/targets/claude-duet", iconKey: "claude-duet", deliveryKind: .cloudExport, summary: "Stages skill folders, .py installers, and .zip bundles."),
             HarnessPreset(key: "dot", label: "Dot", defaultPath: "~/.skillemetry/exports/targets/dot", iconKey: "dot", deliveryKind: .cloudExport, summary: "Stages skill folders and .zip bundles for Dot."),
             HarnessPreset(key: "muse", label: "Muse", defaultPath: "~/.config/muse/skills", iconKey: "muse", deliveryKind: .localDir, summary: "Meta Muse Code terminal agent (~/.config/muse/skills)."),
             HarnessPreset(key: "openclaw", label: "OpenClaw", defaultPath: "~/.openclaw/skills", iconKey: "openclaw", deliveryKind: .localDir, summary: "OpenClaw agent skills (~/.openclaw/skills)."),
@@ -333,7 +332,7 @@ public enum ShelfHierarchyAnalyzer {
     }
 
     public static func getRepoHarnessFromScopeDir(_ scopeDir: String) -> (key: String, label: String)? {
-        if scopeDir.hasPrefix(".claude") { return ("claude", "Claude Code") }
+        if scopeDir.hasPrefix(".claude") { return ("claude", "Claude") }
         if scopeDir.hasPrefix(".cursor") { return ("cursor", "Cursor") }
         if scopeDir.hasPrefix(".codex") { return ("codex", "Codex") }
         if scopeDir.hasPrefix(".gemini") { return ("gemini", "Antigravity") }
@@ -427,7 +426,7 @@ public enum ShelfHierarchyAnalyzer {
         }
 
         if harnessMap.isEmpty && !hasAppEntries {
-            harnessMap["claude"] = "Claude Code"
+            harnessMap["claude"] = "Claude"
         }
 
         let harnesses = harnessMap.map { RepoHarnessSummary(harnessKey: $0.key, label: $0.value) }
@@ -549,8 +548,8 @@ public enum ShelfHierarchyAnalyzer {
             }
 
             let priority = [
-                "claude", "codex", "cursor", "gemini", "claude-desktop",
-                "grok", "grok-bot", "claude-duet", "dot", "muse",
+                "claude", "codex", "cursor", "gemini",
+                "grok", "grok-bot", "dot", "muse",
                 "copilot", "windsurf", "openclaw", "kiro", "hermes", "opencode", "continue", "aider"
             ]
             merged.sort { a, b in

@@ -223,7 +223,7 @@ struct VaultSettingsTabView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Cloud Harnesses & Remote MCP")
                             .font(.callout.weight(.medium))
-                        Text("Scoped read-only tokens for Grok Bot, Dot, Claude Duet, and MCP.")
+                        Text("Scoped read-only tokens for Grok Bot, Dot, and MCP.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

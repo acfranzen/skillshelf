@@ -351,6 +351,7 @@ public struct SkillScanner: Sendable {
         var searchRoots: [String] = []
         var watchRoots: [String] = []
         for ch in state.customHarnesses ?? [] {
+            if HarnessCatalog.retiredClaudeHarnessKeys.contains(ch.key) { continue }
             let resolvedPath = PathUtils.expandTilde(ch.globalPath, home: home)
             if let idx = allAppDefs.firstIndex(where: { $0.key == ch.key }) {
                 allAppDefs[idx].globalPath = resolvedPath
@@ -530,6 +531,7 @@ public struct SkillScanner: Sendable {
         var realPathToHash = fingerprintsByRealPath.mapValues(\.contentHash)
 
         let disabledMap = Dictionary(grouping: state.disabledSkills, by: \.skillId)
+        let claudeDesktopEnabledBySlug = Self.detectClaudeDesktopEnabledSkills(home: home)
         let extraPaths = HarnessCatalog.extraAppPaths(home: home)
         let availableSharedApps = allAppDefs.filter { app in
             HarnessCatalog.nativeSharedAgentsApps.contains(app.key) && (
@@ -581,6 +583,28 @@ public struct SkillScanner: Sendable {
             }
 
             let disabledForSkill = disabledMap[skillId] ?? []
+            let lowerSlug = slug.lowercased()
+            let claudeCoworkPath = claudeDesktopEnabledBySlug[lowerSlug]
+
+            if let claudeIdx = appEntries.firstIndex(where: { $0.app == "claude" && $0.enabled && $0.kind != .broken }) {
+                appEntries[claudeIdx].surfaces = claudeCoworkPath != nil ? ["Code", "Cowork"] : ["Code"]
+            } else if let claudeCoworkPath,
+                      !primary.isBroken,
+                      !seenAppKeys.contains("claude"),
+                      !disabledForSkill.contains(where: { $0.app == "claude" })
+            {
+                seenAppKeys.insert("claude")
+                appEntries.append(
+                    SkillAppEntry(
+                        app: "claude",
+                        path: PathUtils.toTilde(claudeCoworkPath, home: home),
+                        kind: .copy,
+                        enabled: true,
+                        surfaces: ["Cowork"]
+                    )
+                )
+            }
+
             let isSharedSkill = skillStore.key == "shared" || isVaultSkillPath(primary.realPath)
 
             if isSharedSkill && !primary.isBroken {
@@ -603,7 +627,7 @@ public struct SkillScanner: Sendable {
                 }
             }
 
-            for dis in disabledForSkill where !seenAppKeys.contains(dis.app) {
+            for dis in disabledForSkill where !seenAppKeys.contains(dis.app) && !HarnessCatalog.retiredClaudeHarnessKeys.contains(dis.app) {
                 seenAppKeys.insert(dis.app)
                 appEntries.append(
                     SkillAppEntry(
@@ -740,7 +764,7 @@ public struct SkillScanner: Sendable {
             }
         }
 
-        // Attach cloud-export targets (Claude Duet, Grok Bot, Dot)
+        // Attach cloud-export targets (Grok Bot, Dot)
         let cloudMap = state.cloudTargetSkills ?? [:]
         func storePriority(_ sk: Skill) -> Int {
             if sk.store.key == "shared" || isVaultSkillPath(sk.realPath) { return 0 }
@@ -763,7 +787,7 @@ public struct SkillScanner: Sendable {
             }
         }
 
-        for (cloudKey, slugs) in cloudMap {
+        for (cloudKey, slugs) in cloudMap where !HarnessCatalog.retiredClaudeHarnessKeys.contains(cloudKey) {
             for slug in slugs {
                 guard let winnerIdx = winnerIdxBySlug[slug] else { continue }
                 if skillList[winnerIdx].apps.contains(where: { $0.app == cloudKey }) { continue }
@@ -791,20 +815,21 @@ public struct SkillScanner: Sendable {
             }
         }
 
-        let customKeys = Set((state.customHarnesses ?? []).map(\.key))
-        let setTargetKeys = Set((state.skillSets ?? []).flatMap(\.targetHarnesses))
+        let customKeys = Set((state.customHarnesses ?? []).map(\.key).filter { !HarnessCatalog.retiredClaudeHarnessKeys.contains($0) })
+        let setTargetKeys = Set((state.skillSets ?? []).flatMap(\.targetHarnesses).filter { !HarnessCatalog.retiredClaudeHarnessKeys.contains($0) })
 
         func isHarnessInstalled(_ appDef: AppDefinition) -> Bool {
             if fm.fileExists(atPath: appDef.globalPath) { return true }
             if extraPaths.contains(where: { $0.app == appDef.key && fm.fileExists(atPath: $0.path) }) { return true }
             switch appDef.key {
+            case "claude":
+                return fm.fileExists(atPath: "\(home)/.claude") ||
+                    fm.fileExists(atPath: "\(home)/Library/Application Support/Claude") ||
+                    fm.fileExists(atPath: "/Applications/Claude.app")
             case "grok-bot":
                 return fm.fileExists(atPath: "\(home)/.grokbot") ||
                     fm.fileExists(atPath: "\(home)/Library/Application Support/Grok Bot") ||
                     fm.fileExists(atPath: "/Applications/Grok Bot.app")
-            case "claude-duet":
-                return fm.fileExists(atPath: "\(home)/Library/Application Support/Claude") ||
-                    fm.fileExists(atPath: "/Applications/Claude.app")
             case "muse":
                 return fm.fileExists(atPath: "\(home)/.config/muse") || fm.fileExists(atPath: "\(home)/.muse")
             case "openclaw":
@@ -874,5 +899,64 @@ public struct SkillScanner: Sendable {
 
         try? store.saveCachedScan(result)
         return (result, fingerprintsByRealPath)
+    }
+
+    /// Reads Claude Desktop's `plugin-list/<account>/<org>/plugins.json` registry and maps
+    /// enabled Cowork/Chat ("My Uploads" & marketplace) skill slugs to their local `rpm/` directories.
+    public static func detectClaudeDesktopEnabledSkills(home: String) -> [String: String] {
+        let fm = FileManager.default
+        let pluginListRoot = "\(home)/Library/Application Support/Claude/plugin-list"
+        guard fm.fileExists(atPath: pluginListRoot),
+              let accounts = try? fm.contentsOfDirectory(atPath: pluginListRoot)
+        else { return [:] }
+
+        var bySlug: [String: String] = [:]
+        for account in accounts where !account.hasPrefix(".") {
+            let accountDir = (pluginListRoot as NSString).appendingPathComponent(account)
+            guard let orgs = try? fm.contentsOfDirectory(atPath: accountDir) else { continue }
+            for org in orgs where !org.hasPrefix(".") {
+                let pluginsFile = ((accountDir as NSString).appendingPathComponent(org) as NSString)
+                    .appendingPathComponent("plugins.json")
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: pluginsFile)),
+                      let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let plugins = root["plugins"] as? [[String: Any]]
+                else { continue }
+
+                for plugin in plugins {
+                    guard (plugin["enabled"] as? Bool) == true else { continue }
+                    let installPath = (plugin["installPath"] as? String) ?? ""
+                    let skillsDir = (installPath as NSString).appendingPathComponent("skills")
+                    var foundInsideInstall = false
+
+                    if !installPath.isEmpty,
+                       let skillDirs = try? fm.contentsOfDirectory(atPath: skillsDir)
+                    {
+                        for name in skillDirs where !name.hasPrefix(".") {
+                            let dir = (skillsDir as NSString).appendingPathComponent(name)
+                            if let entries = try? fm.contentsOfDirectory(atPath: dir),
+                               entries.contains(where: { $0.lowercased() == "skill.md" })
+                            {
+                                bySlug[name.lowercased()] = dir
+                                foundInsideInstall = true
+                            }
+                        }
+                    }
+
+                    if !foundInsideInstall, !installPath.isEmpty,
+                       let entries = try? fm.contentsOfDirectory(atPath: installPath),
+                       entries.contains(where: { $0.lowercased() == "skill.md" }),
+                       let rawName = plugin["name"] as? String, !rawName.isEmpty
+                    {
+                        bySlug[rawName.lowercased()] = installPath
+                    } else if !foundInsideInstall,
+                              let id = plugin["id"] as? String, id.hasSuffix("@My Uploads"),
+                              let rawName = plugin["name"] as? String, !rawName.isEmpty
+                    {
+                        bySlug[rawName.lowercased()] = installPath.isEmpty ? pluginsFile : installPath
+                    }
+                }
+            }
+        }
+        return bySlug
     }
 }

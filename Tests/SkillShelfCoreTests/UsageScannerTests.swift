@@ -3,7 +3,7 @@ import Testing
 @testable import SkillShelfCore
 
 struct UsageScannerTests {
-    @Test("Parses Claude Code, Claude Desktop, Codex, Cursor, and Antigravity transcripts with deduplication")
+    @Test("Parses unified Claude (Desktop Code, CLI, Cowork), Codex, Cursor, and Antigravity transcripts with deduplication")
     func indexesAllPrimaryHarnessesAccurately() async throws {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("skillshelf-usage-\(UUID().uuidString)")
@@ -15,30 +15,32 @@ struct UsageScannerTests {
         let usageStore = UsageStore(store: store)
         let scanner = UsageLogScanner(shelfStore: store, usageStore: usageStore)
 
-        // 1. Claude Code transcript: Skill tool, /bro slash command (+ dead-end sibling), and /clear built-in command
+        // 1. Claude transcript: Desktop Code Skill tool, CLI /bro slash command (+ dead-end sibling), and /clear built-in command
         let claudeDir = "\(home)/.claude/projects/-Users-test-repo"
         try fm.createDirectory(atPath: claudeDir, withIntermediateDirectories: true)
         let claudeFile = "\(claudeDir)/session-claude-1.jsonl"
         let claudeLines = [
-            // Skill tool invocation
-            #"{"type":"assistant","uuid":"u1","parentUuid":"p0","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:00:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Skill","input":{"skill":"bro","args":"simplify"}}]}}"#,
-            // Slash command expansion
-            #"{"type":"user","uuid":"u2","parentUuid":"p1","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:10:00.000Z","message":{"content":"<command-name>/bro</command-name>\n<command-args>short</command-args>"}}"#,
+            // Skill tool invocation from Claude Desktop Code tab
+            #"{"type":"assistant","entrypoint":"claude-desktop","uuid":"u1","parentUuid":"p0","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:00:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Skill","input":{"skill":"bro","args":"simplify"}}]}}"#,
+            // Slash command expansion from Claude Code CLI
+            #"{"type":"user","entrypoint":"cli","uuid":"u2","parentUuid":"p1","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:10:00.000Z","message":{"content":"<command-name>/bro</command-name>\n<command-args>short</command-args>"}}"#,
             // Dead-end sibling sharing parentUuid p1 -> must deduplicate to 1
-            #"{"type":"user","uuid":"u2-sib","parentUuid":"p1","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:10:00.500Z","message":{"content":"<command-name>/bro</command-name>"}}"#,
+            #"{"type":"user","entrypoint":"cli","uuid":"u2-sib","parentUuid":"p1","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:10:00.500Z","message":{"content":"<command-name>/bro</command-name>"}}"#,
             // Built-in /clear -> must be ignored
-            #"{"type":"user","uuid":"u3","parentUuid":"p2","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:12:00.000Z","message":{"content":"<command-name>/clear</command-name>"}}"#,
+            #"{"type":"user","entrypoint":"cli","uuid":"u3","parentUuid":"p2","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:12:00.000Z","message":{"content":"<command-name>/clear</command-name>"}}"#,
             // Plugin-prefixed Skill tool -> resolves to onboarding
-            #"{"type":"assistant","uuid":"u4","parentUuid":"p3","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:20:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"Skill","input":{"skill":"skillemetry:onboarding"}}]}}"#
+            #"{"type":"assistant","entrypoint":"claude-desktop","uuid":"u4","parentUuid":"p3","sessionId":"s-c1","cwd":"/Users/test/repo","timestamp":"2026-12-09T15:20:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"Skill","input":{"skill":"skillemetry:onboarding"}}]}}"#
         ].joined(separator: "\n") + "\n"
         try claudeLines.write(toFile: claudeFile, atomically: true, encoding: .utf8)
 
-        // 2. Claude Desktop transcript
-        let cdDir = "\(home)/Library/Application Support/Claude/local-agent-mode-sessions/org1/user1/local_abc/.claude/projects/proj1"
+        // 2. Claude Desktop Cowork transcript + sibling audit.jsonl (audit.jsonl must NOT double-count)
+        let coworkSessionRoot = "\(home)/Library/Application Support/Claude/local-agent-mode-sessions/org1/user1/local_abc"
+        let cdDir = "\(coworkSessionRoot)/.claude/projects/proj1"
         try fm.createDirectory(atPath: cdDir, withIntermediateDirectories: true)
         let cdFile = "\(cdDir)/session-cd-1.jsonl"
-        let cdLines = #"{"type":"assistant","uuid":"cd1","sessionId":"s-cd1","timestamp":"2026-12-08T12:00:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_cd1","name":"Skill","input":{"skill":"bro"}}]}}"# + "\n"
+        let cdLines = #"{"type":"assistant","entrypoint":"local-agent","uuid":"cd1","sessionId":"s-cd1","timestamp":"2026-12-08T12:00:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_cd1","name":"Skill","input":{"skill":"bro"}}]}}"# + "\n"
         try cdLines.write(toFile: cdFile, atomically: true, encoding: .utf8)
+        try cdLines.write(toFile: "\(coworkSessionRoot)/audit.jsonl", atomically: true, encoding: .utf8)
 
         // 3. Codex transcript with <skill> block
         let codexDir = "\(home)/.codex/sessions/2026/12/10"
@@ -82,8 +84,9 @@ struct UsageScannerTests {
         #expect(report.filesSkippedUnchanged == 0)
 
         let bro = try usageStore.summary(for: "bro")
-        #expect(bro.count(forHarness: "claude") == 2)
-        #expect(bro.count(forHarness: "claude-desktop") == 1)
+        #expect(bro.count(forHarness: "claude") == 3)
+        #expect(bro.count(forHarness: "claude-desktop") == 0)
+        #expect(bro.surfaceCounts(forHarness: "claude") == ["desktop": 1, "cli": 1, "cowork": 1])
         #expect(bro.count(forHarness: "codex") == 2)
         #expect(bro.count(forHarness: "cursor") == 1)
         #expect(bro.count(forHarness: "gemini") == 2)
@@ -273,9 +276,56 @@ struct UsageScannerTests {
         // Verify exact expected counts for each range
         let s7 = try usageStore.summary(for: "bro", sinceISO: UsageTimeRange.last7Days.cutoffISO(now: now, calendar: estCal))
         let s30 = try usageStore.summary(for: "bro", sinceISO: UsageTimeRange.last30Days.cutoffISO(now: now, calendar: estCal))
-        let sAll = try usageStore.summary(for: "bro", sinceISO: UsageTimeRange.allTime.cutoffISO(now: now, calendar: estCal))
+        let sAll = try usageStore.summary(for: "bro")
         #expect(s7.totalCount == 3)   // on-7d-start, mid-7d, today (excludes pre-7d!)
         #expect(s30.totalCount == 5)  // all except old-all-time
         #expect(sAll.totalCount == 6) // all fixtures
+    }
+
+    @Test("Migrates legacy claude/claude-desktop rows with instant offset-based surface backfill and audit dedup")
+    func migratesLegacyClaudeUsageRows() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("skillshelf-mig-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let home = tempDir.resolvingSymlinksInPath().path
+        let claudeFile = "\(home)/.claude/projects/repo/s1.jsonl"
+        try fm.createDirectory(atPath: (claudeFile as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let desktopLine = #"{"type":"user","entrypoint":"claude-desktop","uuid":"u1","sessionId":"s1","timestamp":"2026-12-10T10:00:00.000Z","message":{"content":"<command-name>/bro</command-name>"}}"# + "\n"
+        try desktopLine.write(toFile: claudeFile, atomically: true, encoding: .utf8)
+
+        let coworkRoot = "\(home)/Library/Application Support/Claude/local-agent-mode-sessions/a/b/local_1"
+        let coworkProjFile = "\(coworkRoot)/.claude/projects/p/c1.jsonl"
+        let coworkAuditFile = "\(coworkRoot)/audit.jsonl"
+        try fm.createDirectory(atPath: (coworkProjFile as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let coworkLine = #"{"type":"assistant","entrypoint":"local-agent","uuid":"c1","sessionId":"c1","timestamp":"2026-12-10T11:00:00.000Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Skill","input":{"skill":"bro"}}]}}"# + "\n"
+        try coworkLine.write(toFile: coworkProjFile, atomically: true, encoding: .utf8)
+        try coworkLine.write(toFile: coworkAuditFile, atomically: true, encoding: .utf8)
+
+        let dbPath = "\(home)/usage.sqlite"
+        let store1 = UsageStore(databasePath: dbPath)
+        try store1.ensureSchema()
+        // Insert legacy-shape rows: claude with nil surface, claude-desktop project + duplicate audit.jsonl
+        try store1.insertInvocation(SkillInvocationRecord(
+            id: "legacy-desktop", skillSlug: "bro", rawSkillName: "/bro", harness: "claude", surface: nil,
+            invokedAt: "2026-12-10T10:00:00.000Z", sourcePath: claudeFile, sourceOffset: 0, signalKind: .slashCommand, confidence: .high
+        ))
+        try store1.insertInvocation(SkillInvocationRecord(
+            id: "legacy-cowork", skillSlug: "bro", rawSkillName: "bro", harness: "claude-desktop", surface: nil,
+            invokedAt: "2026-12-10T11:00:00.000Z", sourcePath: coworkProjFile, sourceOffset: 0, signalKind: .skillTool, confidence: .high
+        ))
+        try store1.insertInvocation(SkillInvocationRecord(
+            id: "legacy-cowork-dup", skillSlug: "bro", rawSkillName: "bro", harness: "claude-desktop", surface: nil,
+            invokedAt: "2026-12-10T11:00:00.000Z", sourcePath: coworkAuditFile, sourceOffset: 0, signalKind: .skillTool, confidence: .high
+        ))
+
+        // Re-opening runs migrateUnifiedClaudeUsage automatically
+        let store2 = UsageStore(databasePath: dbPath)
+        let bro = try store2.summary(for: "bro")
+        #expect(bro.totalCount == 2)
+        #expect(bro.count(forHarness: "claude") == 2)
+        #expect(bro.count(forHarness: "claude-desktop") == 0)
+        #expect(bro.surfaceCounts(forHarness: "claude") == ["desktop": 1, "cowork": 1])
     }
 }

@@ -1678,7 +1678,17 @@ struct SkillDetailPane: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Text("\(skill.name) local activity")
+                    let modalSubtitle: String = {
+                        if let activeHarness = selectedChartHarnessFilter {
+                            let surfaces = model.usageSurfaceBreakdown(for: skill, in: activeHarness)
+                            if !surfaces.isEmpty {
+                                let detail = surfaces.map { "\($0.label) \($0.count)" }.joined(separator: " · ")
+                                return "\(HarnessCatalog.appLabel(for: activeHarness)) · \(detail)"
+                            }
+                        }
+                        return "\(skill.name) local activity"
+                    }()
+                    Text(modalSubtitle)
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                 }
@@ -1721,6 +1731,9 @@ struct SkillDetailPane: View {
                             selectedChartHarnessFilter = nil
                         }
                         ForEach(sortedHarnesses, id: \.key) { item in
+                            let surfaceDetail = model.usageSurfaceBreakdown(for: skill, in: item.key)
+                                .map { "\($0.label) \($0.count)" }
+                                .joined(separator: " · ")
                             chartFilterChip(
                                 label: HarnessCatalog.appLabel(for: item.key),
                                 appKey: item.key,
@@ -1729,6 +1742,7 @@ struct SkillDetailPane: View {
                             ) {
                                 selectedChartHarnessFilter = (selectedChartHarnessFilter == item.key) ? nil : item.key
                             }
+                            .help(surfaceDetail.isEmpty ? "\(HarnessCatalog.appLabel(for: item.key)): \(item.value)" : "\(HarnessCatalog.appLabel(for: item.key)): \(surfaceDetail)")
                         }
                     }
                 }
@@ -1876,6 +1890,12 @@ struct SkillDetailPane: View {
                                 Text(HarnessCatalog.appLabel(for: run.harness))
                                     .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(.primary)
+                                if let surface = run.surface, !surface.isEmpty {
+                                    Text("· \(SkillInvocationRecord.surfaceLabel(for: surface))")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                                 if let proj = run.projectPath, !proj.isEmpty {
                                     Text("· \((proj as NSString).lastPathComponent)")
                                         .font(.system(size: 12))
@@ -2127,6 +2147,28 @@ struct SkillDetailPane: View {
         let pct = harnessUsageCount > 0
             ? max(1, Int((Double(harnessUsageCount) / Double(max(1, totalSkillUses)) * 100.0).rounded()))
             : 0
+        let surfaceBreakdown = model.usageSurfaceBreakdown(for: skill, in: app.key)
+        let usageHelpText: String = {
+            let base = "\(harnessUsageCount) \(harnessUsageCount == 1 ? "use" : "uses") (\(pct)%) in \(app.label)"
+            guard !surfaceBreakdown.isEmpty else { return base }
+            let detail = surfaceBreakdown.map { "\($0.label) \($0.count)" }.joined(separator: " · ")
+            return "\(base) — \(detail)"
+        }()
+        let rowHelpText: String = {
+            let tildePath = PathUtils.toTilde(pathText, home: model.store.userHome)
+            guard app.key == "claude", let surfaces = entry?.surfaces, !surfaces.isEmpty else {
+                return tildePath
+            }
+            let hasCode = surfaces.contains("Code")
+            let hasCowork = surfaces.contains("Cowork")
+            if hasCode && hasCowork {
+                return "\(tildePath) · Active in Claude Code (Desktop & CLI) and Cowork"
+            } else if hasCowork {
+                return "\(tildePath) · Active in Claude Desktop (Cowork / My Uploads)"
+            } else {
+                return "\(tildePath) · Claude Code (Desktop & CLI)"
+            }
+        }()
 
         return HStack(spacing: 10) {
             BrandIconView(appKey: app.key, size: 16)
@@ -2172,7 +2214,7 @@ struct SkillDetailPane: View {
                         .padding(.vertical, 2)
                         .background(Color.primary.opacity(0.08), in: Capsule())
                 }
-                .help("\(harnessUsageCount) \(harnessUsageCount == 1 ? "use" : "uses") (\(pct)%) in \(app.label)")
+                .help(usageHelpText)
             } else if app.deliveryKind == .cloudExport {
                 Text("—")
                     .font(.system(size: 12, weight: .medium))
@@ -2219,7 +2261,7 @@ struct SkillDetailPane: View {
                 }
             }
         }
-        .help(PathUtils.toTilde(pathText, home: model.store.userHome))
+        .help(rowHelpText)
         .contextMenu {
             Button("Reveal Folder in Finder") {
                 model.store.revealInFinder(pathText)

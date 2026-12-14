@@ -227,6 +227,16 @@ public struct ShelfSyncEngine: Sendable {
         var warnings: [String] = []
         let fallbackMode = state.syncSettings?.defaultMode ?? .additive
 
+        func normalizeTargetHarnesses(_ raw: [String]) -> [String] {
+            var out: [String] = []
+            for key in raw {
+                if key == "claude-duet" { continue }
+                let mapped = (key == "claude-desktop" || key == "claude-code") ? "claude" : key
+                if !out.contains(mapped) { out.append(mapped) }
+            }
+            return out
+        }
+
         if let setId = options.setId, !setId.isEmpty {
             guard let matched = (state.skillSets ?? []).first(where: {
                 $0.id == setId || $0.name.lowercased() == setId.lowercased()
@@ -234,7 +244,7 @@ public struct ShelfSyncEngine: Sendable {
                 throw NSError(domain: "SkillShelf", code: 404, userInfo: [NSLocalizedDescriptionKey: "Skill Set not found: \(setId)"])
             }
             setsToSync.append(matched)
-            let targets = (options.harnesses?.isEmpty == false) ? options.harnesses! : matched.targetHarnesses
+            let targets = normalizeTargetHarnesses((options.harnesses?.isEmpty == false) ? options.harnesses! : matched.targetHarnesses)
             let effMode = options.mode ?? matched.mode
             allScopedSlugs.formUnion(matched.skillSlugs)
             for hKey in targets {
@@ -247,7 +257,7 @@ public struct ShelfSyncEngine: Sendable {
             }
         } else if let explicitSlugs = options.skillSlugs, !explicitSlugs.isEmpty {
             let resolvedSlugs = explicitSlugs.contains("*") ? Array(skillsBySlug.keys) : explicitSlugs
-            let targets = (options.harnesses?.isEmpty == false) ? options.harnesses! : initialScan.apps.map(\.key)
+            let targets = normalizeTargetHarnesses((options.harnesses?.isEmpty == false) ? options.harnesses! : initialScan.apps.map(\.key))
             let effMode = options.mode ?? fallbackMode
             allScopedSlugs.formUnion(resolvedSlugs)
             for hKey in targets {
@@ -258,7 +268,7 @@ public struct ShelfSyncEngine: Sendable {
             let configuredSets = state.skillSets ?? []
             for set in configuredSets {
                 setsToSync.append(set)
-                let targets = (options.harnesses?.isEmpty == false) ? options.harnesses! : set.targetHarnesses
+                let targets = normalizeTargetHarnesses((options.harnesses?.isEmpty == false) ? options.harnesses! : set.targetHarnesses)
                 let effMode = options.mode ?? set.mode
                 allScopedSlugs.formUnion(set.skillSlugs)
                 for hKey in targets {
@@ -273,7 +283,7 @@ public struct ShelfSyncEngine: Sendable {
             if configuredSets.isEmpty, let explicitHarnesses = options.harnesses, !explicitHarnesses.isEmpty {
                 let effMode = options.mode ?? fallbackMode
                 allScopedSlugs.formUnion(skillsBySlug.keys)
-                for hKey in explicitHarnesses {
+                for hKey in normalizeTargetHarnesses(explicitHarnesses) {
                     harnessDesiredSlugs[hKey] = allScopedSlugs
                     harnessModes[hKey] = effMode
                 }
@@ -425,51 +435,6 @@ public struct ShelfSyncEngine: Sendable {
             }
 
             reportProgress(.linkingSkills)
-            if hKey == "claude-desktop" {
-                for slug in desiredSet.sorted() {
-                    let src = fallbackSourceBySlug[slug] ?? "\(vaultRoot)/\(slug)"
-                    guard fm.fileExists(atPath: "\(src)/SKILL.md") else { continue }
-                    let skill = (skillsBySlug[slug]?.first).map { existing -> Skill in
-                        var copy = existing
-                        copy.realPath = src
-                        return copy
-                    } ?? Skill(
-                        id: PathUtils.sha1Prefix(src),
-                        name: slug,
-                        slug: slug,
-                        description: "Synced agent skill",
-                        prompt: "",
-                        realPath: src,
-                        store: SkillStore(key: "shared", label: "skills.sh", path: PathUtils.toTilde(vaultRoot, home: home), category: .shared),
-                        updatedAt: syncedAt,
-                        fileCount: 1,
-                        sizeBytes: 0,
-                        apps: []
-                    )
-                    if store.syncSkillToClaudeDesktop(skill: skill, enable: true) {
-                        linkedEntries.append(SyncEntryRef(slug: slug, harness: hKey, path: "~/Library/Application Support/Claude/.../skills/\(slug)"))
-                    }
-                }
-                if mode == .mirror {
-                    for sk in initialScan.skills {
-                        let inDesktop = sk.apps.contains { $0.app == "claude-desktop" && $0.enabled }
-                        if inDesktop && !desiredSet.contains(sk.slug) {
-                            if store.syncSkillToClaudeDesktop(skill: sk, enable: false) {
-                                disabledEntries.append(
-                                    SyncEntryRef(
-                                        slug: sk.slug,
-                                        harness: hKey,
-                                        path: "~/Library/Application Support/Claude/.../skills/\(sk.slug)"
-                                    )
-                                )
-                            } else {
-                                warnings.append("Failed to disable '\(sk.slug)' in Claude Desktop.")
-                            }
-                        }
-                    }
-                }
-                continue
-            }
 
             let harnessSkillsDir = resolveLocalHarnessSkillsDir(hKey, state: state)
             try fm.createDirectory(atPath: harnessSkillsDir, withIntermediateDirectories: true)

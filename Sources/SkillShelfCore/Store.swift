@@ -253,19 +253,13 @@ public struct ShelfStore: Sendable {
         return toggleSkillApp(skill: targetSkill, app: app, enabled: enabled, scanResult: scanResult)
     }
 
-    public func toggleSkillApp(skill targetSkill: Skill, app: String, enabled: Bool, scanResult: ScanResult) -> ToggleSkillResult {
+    public func toggleSkillApp(skill targetSkill: Skill, app rawApp: String, enabled: Bool, scanResult: ScanResult) -> ToggleSkillResult {
+        let app = (rawApp == "claude-desktop" || rawApp == "claude-code") ? "claude" : rawApp
         let skillId = targetSkill.id
         let appEntry = targetSkill.apps.first { $0.app == app }
         func confirmed(path: String, kind: SkillAppKind) -> ToggleSkillResult {
             let entry = SkillAppEntry(app: app, path: PathUtils.toTilde(path, home: userHome), kind: kind, enabled: enabled)
             return ToggleSkillResult(success: true, appChanges: [skillId: [entry]])
-        }
-
-        if app == "claude-desktop" {
-            if let path = syncClaudeDesktopSkill(skill: targetSkill, enable: enabled) {
-                return confirmed(path: path, kind: .copy)
-            }
-            return ToggleSkillResult(success: false, error: "Claude Desktop skills folder was not found.")
         }
 
         var state = loadState()
@@ -323,6 +317,34 @@ public struct ShelfStore: Sendable {
             }
             let fullAppPath = PathUtils.expandTilde(appEntry.path, home: userHome)
             let isLink = Self.isSymbolicLink(atPath: fullAppPath)
+
+            // Cloud-synced Claude Desktop Cowork/Chat cache (rpm/) is owned by claude.ai;
+            // never delete its cache folder — remove any local ~/.claude/skills link and mark disabled.
+            if app == "claude" && fullAppPath.contains("/Library/Application Support/Claude/") {
+                let localClaudePath = "\(userHome)/.claude/skills/\(targetSkill.slug)"
+                if Self.isSymbolicLink(atPath: localClaudePath) {
+                    try? fm.removeItem(atPath: localClaudePath)
+                }
+                state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
+                state.disabledSkills.append(
+                    DisabledSkillRecord(
+                        skillId: skillId,
+                        app: app,
+                        slug: targetSkill.slug,
+                        originalPath: PathUtils.toTilde(localClaudePath, home: userHome),
+                        quarantinePath: "",
+                        isSymlink: true,
+                        symlinkTarget: targetSkill.realPath,
+                        disabledAt: now
+                    )
+                )
+                do {
+                    try saveState(state)
+                    return confirmed(path: localClaudePath, kind: .link)
+                } catch {
+                    return ToggleSkillResult(success: false, error: error.localizedDescription)
+                }
+            }
 
             if !isLink && !fm.fileExists(atPath: fullAppPath) {
                 // Keep the original link target or quarantine path on a repeated disable.

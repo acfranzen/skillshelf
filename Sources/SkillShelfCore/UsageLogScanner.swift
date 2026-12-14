@@ -265,6 +265,21 @@ public struct UsageLogScanner: Sendable {
         let discovered = discoverLogSources(harnesses: harnesses)
             .sorted { $0.mtimeNs > $1.mtimeNs } // newest first so recent counts appear immediately
 
+        if !reindex && !existingCursors.isEmpty {
+            let discoveredPaths = Set(discovered.map(\.filePath))
+            let stalePaths = existingCursors.values.compactMap { cursor -> String? in
+                guard !discoveredPaths.contains(cursor.filePath) else { return nil }
+                if let harnesses {
+                    let matchesClaudeAlias = cursor.harness == "claude-desktop" && harnesses.contains("claude")
+                    guard harnesses.contains(cursor.harness) || matchesClaudeAlias else { return nil }
+                }
+                return cursor.filePath
+            }
+            if !stalePaths.isEmpty {
+                try usageStore.deleteFiles(stalePaths)
+            }
+        }
+
         var dirtyCount = 0
         var skippedCount = 0
         var newInvocationsCount = 0
@@ -367,28 +382,46 @@ public struct UsageLogScanner: Sendable {
             harnesses == nil || harnesses!.contains(key)
         }
 
-        if want("claude") {
+        if want("claude") || want("claude-desktop") {
             collectFiles(
                 under: "\(h)/.claude/projects",
                 harness: "claude",
                 maxDepth: 6,
-                matching: { path, name in
+                matching: { _, name in
                     name.hasSuffix(".jsonl") && name != "history.jsonl"
                 },
                 into: &results
             )
-        }
 
-        if want("claude-desktop") {
+            // Collect Claude Desktop Cowork (local-agent-mode-sessions) transcripts under the
+            // unified "claude" harness, preferring `.claude/projects/*.jsonl` and only falling
+            // back to `audit.jsonl` when a session folder has no `.claude/projects/*.jsonl` so
+            // Cowork invocations are never double-counted.
+            var coworkCandidates: [UsageLogSource] = []
             collectFiles(
                 under: "\(h)/Library/Application Support/Claude/local-agent-mode-sessions",
-                harness: "claude-desktop",
+                harness: "claude",
                 maxDepth: 10,
                 matching: { path, name in
                     name.hasSuffix(".jsonl") && (path.contains("/.claude/projects/") || name == "audit.jsonl")
                 },
-                into: &results
+                into: &coworkCandidates
             )
+            var sessionDirsWithProjects = Set<String>()
+            for candidate in coworkCandidates {
+                if let range = candidate.filePath.range(of: "/.claude/projects/") {
+                    sessionDirsWithProjects.insert(String(candidate.filePath[..<range.lowerBound]))
+                }
+            }
+            for candidate in coworkCandidates {
+                if (candidate.filePath as NSString).lastPathComponent == "audit.jsonl" {
+                    let sessionDir = (candidate.filePath as NSString).deletingLastPathComponent
+                    if sessionDirsWithProjects.contains(sessionDir) {
+                        continue
+                    }
+                }
+                results.append(candidate)
+            }
         }
 
         if want("codex") {
@@ -804,6 +837,7 @@ public struct UsageLogScanner: Sendable {
         let parentUuid = obj["parentUuid"] as? String
         let cwd = obj["cwd"] as? String
         let invokedAt = UsageDateFormat.normalizeISO(obj["timestamp"] as? String, fallback: fallbackDate)
+        let surface = Self.resolveClaudeSurface(entrypoint: obj["entrypoint"] as? String, sourcePath: sourcePath)
 
         guard let message = obj["message"] as? [String: Any] else { return }
 
@@ -828,6 +862,7 @@ public struct UsageLogScanner: Sendable {
                     skillSlug: slug,
                     rawSkillName: rawSkill,
                     harness: harness,
+                    surface: surface,
                     invokedAt: invokedAt,
                     sessionId: sessionId,
                     projectPath: cwd,
@@ -863,6 +898,7 @@ public struct UsageLogScanner: Sendable {
                     skillSlug: slug,
                     rawSkillName: rawCmd,
                     harness: harness,
+                    surface: surface,
                     invokedAt: invokedAt,
                     sessionId: sessionId,
                     projectPath: cwd,
@@ -873,6 +909,25 @@ public struct UsageLogScanner: Sendable {
                     sourceEventId: uuid
                 ))
             }
+        }
+    }
+
+    internal static func resolveClaudeSurface(entrypoint: String?, sourcePath: String) -> String? {
+        if sourcePath.contains("/local-agent-mode-sessions/") {
+            return "cowork"
+        }
+        guard let raw = entrypoint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else { return nil }
+        switch raw {
+        case "claude-desktop", "claude-desktop-3p":
+            return "desktop"
+        case "local-agent", "local_agent":
+            return "cowork"
+        case "cli":
+            return "cli"
+        default:
+            return raw
         }
     }
 

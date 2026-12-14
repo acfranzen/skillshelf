@@ -478,7 +478,6 @@ struct UIStateSmokeTests {
             (.set("core-set"), .cards, "Sidebar skill set"),
             (.app("claude"), .cards, "Sidebar local harness claude"),
             (.app("grok-bot"), .cards, "Sidebar cloud harness grok-bot"),
-            (.app("claude-duet"), .cards, "Sidebar cloud harness claude-duet"),
             (.app("dot"), .cards, "Sidebar cloud harness dot"),
             (.store("shared"), .cards, "Sidebar shared store")
         ]
@@ -505,7 +504,7 @@ struct UIStateSmokeTests {
         await assertRenders(LibrarySidebarView(model: fx.connectedModel), size: CGSize(width: 260, height: 640), label: "Sidebar connected")
         await assertRenders(VaultSetupBanner(vault: fx.signedOutModel.vault), size: CGSize(width: 720, height: 72), label: "Vault setup banner")
         await assertRenders(CloudHarnessConnectCard(vault: fx.signedOutModel.vault, harnessKey: "grok-bot", harnessLabel: "Grok Bot"), size: CGSize(width: 680, height: 120), label: "Cloud harness card signed-out")
-        await assertRenders(CloudHarnessConnectCard(vault: fx.connectedModel.vault, harnessKey: "claude-duet", harnessLabel: "Claude Duet"), size: CGSize(width: 680, height: 120), label: "Cloud harness card signed-in")
+        await assertRenders(CloudHarnessConnectCard(vault: fx.connectedModel.vault, harnessKey: "dot", harnessLabel: "Dot"), size: CGSize(width: 680, height: 120), label: "Cloud harness card signed-in")
     }
 
     // MARK: - 3. SkillVault Toolbar Popover & Sync State Accounting
@@ -783,5 +782,8 @@ struct UIStateSmokeTests {
 
         toastVM.payload = NotchToastPayload(title: "Publishing v3…", subtitle: "realie/blog-writer", symbol: "arrow.triangle.2.circlepath", isLoading: true, progress: 0.6)
         await assertRenders(NotchToastView(viewModel: toastVM), size: CGSize(width: 340, height: 96), appearance: .darkAqua, label: "Notch toast progress")
+
+        toastVM.payload = NotchToastPayload(title: "Installing brag…", subtitle: "Running skills CLI…", symbol: "arrow.down.circle.fill", isLoading: true, progress: nil)
+        await assertRenders(NotchToastView(viewModel: toastVM), size: CGSize(width: 340, height: 96), appearance: .darkAqua, label: "Notch toast indeterminate")
     }
 }

@@ -636,6 +636,22 @@ public final class AppModel {
         usageSummaries[skill.slug.lowercased()]?.count(forHarness: harnessKey) ?? 0
     }
 
+    public func usageSurfaceBreakdown(for skill: Skill, in harnessKey: String) -> [(label: String, count: Int)] {
+        guard let counts = usageSummaries[skill.slug.lowercased()]?.surfaceCounts(forHarness: harnessKey),
+              !counts.isEmpty
+        else { return [] }
+        let order = ["desktop", "cli", "cowork"]
+        return counts
+            .filter { $0.value > 0 }
+            .sorted { lhs, rhs in
+                let il = order.firstIndex(of: lhs.key) ?? 99
+                let ir = order.firstIndex(of: rhs.key) ?? 99
+                if il != ir { return il < ir }
+                return lhs.value > rhs.value
+            }
+            .map { (label: SkillInvocationRecord.surfaceLabel(for: $0.key), count: $0.value) }
+    }
+
     public func libraryUsageBadgeCount(for skill: Skill) -> Int {
         let slug = skill.slug.lowercased()
         if sortOrder == .mostUsedAllTime {
@@ -1063,8 +1079,8 @@ public final class AppModel {
         caches.hierarchicalStores = ShelfHierarchyAnalyzer.computeHierarchicalStores(from: scanResult)
 
         let priority = [
-            "claude", "codex", "cursor", "gemini", "claude-desktop",
-            "grok", "grok-bot", "claude-duet", "dot", "muse",
+            "claude", "codex", "cursor", "gemini",
+            "grok", "grok-bot", "dot", "muse",
             "copilot", "windsurf", "openclaw", "kiro", "hermes", "opencode", "continue", "aider"
         ]
         caches.primaryHarnesses = scanResult.apps.sorted { a, b in
