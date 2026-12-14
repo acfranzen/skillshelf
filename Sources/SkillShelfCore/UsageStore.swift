@@ -1127,17 +1127,36 @@ public final class UsageStore: @unchecked Sendable {
     /// directly via each invocation's stored `(source_path, source_offset)` so existing multi-GB
     /// transcript archives upgrade in milliseconds instead of rescanning every log file.
     private static func migrateUnifiedClaudeUsage(_ db: OpaquePointer) throws {
-        // Check if any migration work is needed (fast indexed check).
+        let migrationMetaKey = "claude_unified_migration_v2"
+        let alreadyMigrated = Self.schemaMetaValue(db, key: migrationMetaKey) == "1"
+
+        // After the one-time v2 backfill completes, only re-run if legacy `claude-desktop`
+        // rows appear (so historical Claude rows without an `entrypoint` never trigger repeated seeks).
+        let needsWorkSQL = alreadyMigrated
+            ? """
+              SELECT 1 FROM skill_invocations WHERE harness = 'claude-desktop'
+              UNION ALL
+              SELECT 1 FROM scan_cursors WHERE harness = 'claude-desktop'
+              LIMIT 1
+              """
+            : """
+              SELECT 1 FROM skill_invocations
+              WHERE harness = 'claude-desktop' OR (harness = 'claude' AND surface IS NULL)
+              UNION ALL
+              SELECT 1 FROM scan_cursors WHERE harness = 'claude-desktop'
+              LIMIT 1
+              """
+
         var checkStmt: OpaquePointer?
-        let checkSQL = """
-        SELECT 1 FROM skill_invocations
-        WHERE harness = 'claude-desktop' OR (harness = 'claude' AND surface IS NULL)
-        LIMIT 1
-        """
-        guard sqlite3_prepare_v2(db, checkSQL, -1, &checkStmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, needsWorkSQL, -1, &checkStmt, nil) == SQLITE_OK else { return }
         let needsWork = sqlite3_step(checkStmt) == SQLITE_ROW
         sqlite3_finalize(checkStmt)
-        guard needsWork else { return }
+        if !needsWork {
+            if !alreadyMigrated {
+                try exec(db, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('\(migrationMetaKey)', '1');")
+            }
+            return
+        }
 
         // 1. Drop duplicate Cowork `audit.jsonl` rows/cursors when a sibling `.claude/projects/*.jsonl` exists.
         var auditStmt: OpaquePointer?
@@ -1159,7 +1178,7 @@ public final class UsageStore: @unchecked Sendable {
             }
         }
 
-        // 2. Collect Claude rows needing harness normalization or surface backfill.
+        // 2. Collect Claude rows needing harness normalization or one-time surface backfill.
         struct PendingRow {
             var id: String
             var sourcePath: String
@@ -1168,10 +1187,9 @@ public final class UsageStore: @unchecked Sendable {
         }
         var pending: [PendingRow] = []
         var fetchStmt: OpaquePointer?
-        let fetchSQL = """
-        SELECT id, source_path, source_offset, harness FROM skill_invocations
-        WHERE harness = 'claude-desktop' OR (harness = 'claude' AND surface IS NULL)
-        """
+        let fetchSQL = alreadyMigrated
+            ? "SELECT id, source_path, source_offset, harness FROM skill_invocations WHERE harness = 'claude-desktop'"
+            : "SELECT id, source_path, source_offset, harness FROM skill_invocations WHERE harness = 'claude-desktop' OR (harness = 'claude' AND surface IS NULL)"
         if sqlite3_prepare_v2(db, fetchSQL, -1, &fetchStmt, nil) == SQLITE_OK {
             defer { sqlite3_finalize(fetchStmt) }
             while sqlite3_step(fetchStmt) == SQLITE_ROW {
@@ -1239,12 +1257,24 @@ public final class UsageStore: @unchecked Sendable {
                 }
             }
 
-            try exec(db, "UPDATE scan_cursors SET harness = 'claude', parser_version = 1 WHERE harness IN ('claude', 'claude-desktop') OR parser_version > 1;")
+            try exec(db, "UPDATE scan_cursors SET harness = 'claude' WHERE harness = 'claude-desktop';")
+            try exec(db, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('\(migrationMetaKey)', '1');")
             try exec(db, "COMMIT")
         } catch {
             try? exec(db, "ROLLBACK")
             throw error
         }
+    }
+
+    private static func schemaMetaValue(_ db: OpaquePointer, key: String) -> String? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT value FROM schema_meta WHERE key = ?1", -1, &stmt, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, key)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return columnText(stmt, 0)
     }
 
     private static func directoryContainsJsonl(_ dir: String) -> Bool {

@@ -1030,15 +1030,18 @@ struct SkillShelfCoreTests {
         let fm = FileManager.default
         try writeSkill(at: "\(root)/.agents/skills/bro", name: "Bro", description: "Plain language.", body: "Be clear.")
         try writeSkill(at: "\(root)/.agents/skills/cowork-only", name: "Cowork Only", description: "Uploaded only.", body: "Run in cowork.")
+        try writeSkill(at: "\(root)/.agents/skills/legacy-disabled", name: "Legacy Disabled", description: "Was disabled in Desktop.", body: "Stay off.")
 
         try fm.createDirectory(atPath: "\(root)/.claude/skills", withIntermediateDirectories: true)
         try fm.createSymbolicLink(atPath: "\(root)/.claude/skills/bro", withDestinationPath: "\(root)/.agents/skills/bro")
 
-        // Create Claude Desktop plugin-list + rpm entries for both `bro` and `cowork-only`
+        // Create Claude Desktop plugin-list + rpm entries for `bro`, `cowork-only`, and `legacy-disabled`
         let rpmBro = "\(root)/Library/Application Support/Claude/local-agent-mode-sessions/acc1/org1/rpm/plugin_bro"
         let rpmCowork = "\(root)/Library/Application Support/Claude/local-agent-mode-sessions/acc1/org1/rpm/plugin_cowork"
+        let rpmLegacy = "\(root)/Library/Application Support/Claude/local-agent-mode-sessions/acc1/org1/rpm/plugin_legacy"
         try writeSkill(at: "\(rpmBro)/skills/bro", name: "Bro", description: "Plain language.", body: "Be clear.")
         try writeSkill(at: "\(rpmCowork)/skills/cowork-only", name: "Cowork Only", description: "Uploaded only.", body: "Run in cowork.")
+        try writeSkill(at: "\(rpmLegacy)/skills/legacy-disabled", name: "Legacy Disabled", description: "Was disabled in Desktop.", body: "Stay off.")
 
         let pluginListDir = "\(root)/Library/Application Support/Claude/plugin-list/acc1/org1"
         try fm.createDirectory(atPath: pluginListDir, withIntermediateDirectories: true)
@@ -1046,18 +1049,32 @@ struct SkillShelfCoreTests {
         {
           "plugins": [
             {"id": "bro@My Uploads", "name": "bro", "enabled": true, "installPath": "\(rpmBro)"},
-            {"id": "cowork-only@My Uploads", "name": "cowork-only", "enabled": true, "installPath": "\(rpmCowork)"}
+            {"id": "cowork-only@My Uploads", "name": "cowork-only", "enabled": true, "installPath": "\(rpmCowork)"},
+            {"id": "legacy-disabled@My Uploads", "name": "legacy-disabled", "enabled": true, "installPath": "\(rpmLegacy)"}
           ]
         }
         """
         try pluginsJSON.write(toFile: "\(pluginListDir)/plugins.json", atomically: true, encoding: .utf8)
 
-        // Seed legacy state.json with retired claude-duet & claude-desktop entries
+        // Seed legacy state.json with retired claude-duet & legacy claude-desktop disable record
+        let legacyRealPath = ShelfStore.resolveRealPath("\(root)/.agents/skills/legacy-disabled")
+        let legacySkillId = PathUtils.sha1Prefix(legacyRealPath, length: 16)
         var legacyState = store.loadState()
         legacyState.customHarnesses = [
             CustomHarness(key: "claude-duet", label: "Claude Duet", globalPath: "~/.skillemetry/exports/targets/claude-duet", enabled: true, deliveryKind: .cloudExport)
         ]
         legacyState.cloudTargetSkills = ["claude-duet": ["bro"]]
+        legacyState.disabledSkills = [
+            DisabledSkillRecord(
+                skillId: legacySkillId,
+                app: "claude-desktop",
+                slug: "legacy-disabled",
+                originalPath: PathUtils.toTilde("\(rpmLegacy)/skills/legacy-disabled", home: root),
+                quarantinePath: "",
+                isSymlink: false,
+                disabledAt: PathUtils.isoTimestamp()
+            )
+        ]
         try store.saveState(legacyState)
 
         let scanner = SkillScanner(store: store)
@@ -1074,6 +1091,12 @@ struct SkillShelfCoreTests {
         #expect(broClaude.surfaces == ["Code", "Cowork"])
         #expect(!bro.apps.contains { $0.app == "claude-duet" || $0.app == "claude-desktop" })
 
+        // Legacy claude-desktop disable record must remain disabled under unified claude (not revived by plugins.json)
+        let legacySkill = try #require(scan.skills.first { $0.slug == "legacy-disabled" })
+        let legacyClaude = try #require(legacySkill.apps.first { $0.app == "claude" })
+        #expect(legacyClaude.enabled == false)
+        #expect(!legacySkill.apps.contains { $0.app == "claude-desktop" })
+
         let coworkOnly = try #require(scan.skills.first { $0.slug == "cowork-only" })
         let coworkEntry = try #require(coworkOnly.apps.first { $0.app == "claude" })
         #expect(coworkEntry.enabled)
@@ -1087,5 +1110,24 @@ struct SkillShelfCoreTests {
         let scanAfterDisable = await scanner.scanMachineSkills(includeHomeRepositories: false)
         let coworkAfter = try #require(scanAfterDisable.skills.first { $0.slug == "cowork-only" })
         #expect(coworkAfter.apps.first { $0.app == "claude" }?.enabled == false)
+
+        // Re-enabling cowork-only restores Cowork-only state WITHOUT creating a ~/.claude/skills Code symlink
+        let reenableRes = store.toggleSkillApp(skill: coworkAfter, app: "claude", enabled: true, scanResult: scanAfterDisable)
+        #expect(reenableRes.success)
+        #expect(!fm.fileExists(atPath: "\(root)/.claude/skills/cowork-only") && !ShelfStore.isSymbolicLink(atPath: "\(root)/.claude/skills/cowork-only"))
+
+        let scanAfterReenable = await scanner.scanMachineSkills(includeHomeRepositories: false)
+        let coworkReenabled = try #require(scanAfterReenable.skills.first { $0.slug == "cowork-only" })
+        #expect(coworkReenabled.apps.first { $0.app == "claude" }?.enabled == true)
+        #expect(coworkReenabled.apps.first { $0.app == "claude" }?.surfaces == ["Cowork"])
+
+        // Re-enabling a legacy claude-desktop disabled skill clears the legacy record and restores Cowork-only cleanly
+        let reenableLegacy = store.toggleSkillApp(skill: legacySkill, app: "claude", enabled: true, scanResult: scan)
+        #expect(reenableLegacy.success)
+        #expect(!fm.fileExists(atPath: "\(root)/.claude/skills/legacy-disabled"))
+        let scanAfterLegacyReenable = await scanner.scanMachineSkills(includeHomeRepositories: false)
+        let legacyReenabled = try #require(scanAfterLegacyReenable.skills.first { $0.slug == "legacy-disabled" })
+        #expect(legacyReenabled.apps.first { $0.app == "claude" }?.enabled == true)
+        #expect(legacyReenabled.apps.first { $0.app == "claude" }?.surfaces == ["Cowork"])
     }
 }

@@ -583,6 +583,7 @@ public struct SkillScanner: Sendable {
             }
 
             let disabledForSkill = disabledMap[skillId] ?? []
+            let isClaudeDisabled = disabledForSkill.contains { $0.app == "claude" || $0.app == "claude-desktop" }
             let lowerSlug = slug.lowercased()
             let claudeCoworkPath = claudeDesktopEnabledBySlug[lowerSlug]
 
@@ -591,7 +592,7 @@ public struct SkillScanner: Sendable {
             } else if let claudeCoworkPath,
                       !primary.isBroken,
                       !seenAppKeys.contains("claude"),
-                      !disabledForSkill.contains(where: { $0.app == "claude" })
+                      !isClaudeDisabled
             {
                 seenAppKeys.insert("claude")
                 appEntries.append(
@@ -627,11 +628,14 @@ public struct SkillScanner: Sendable {
                 }
             }
 
-            for dis in disabledForSkill where !seenAppKeys.contains(dis.app) && !HarnessCatalog.retiredClaudeHarnessKeys.contains(dis.app) {
-                seenAppKeys.insert(dis.app)
+            for dis in disabledForSkill {
+                if dis.app == "claude-duet" { continue }
+                let normalizedApp = dis.app == "claude-desktop" ? "claude" : dis.app
+                guard !seenAppKeys.contains(normalizedApp) else { continue }
+                seenAppKeys.insert(normalizedApp)
                 appEntries.append(
                     SkillAppEntry(
-                        app: dis.app,
+                        app: normalizedApp,
                         path: PathUtils.toTilde(dis.originalPath, home: home),
                         kind: dis.isSymlink ? .link : .copy,
                         enabled: false
@@ -716,13 +720,20 @@ public struct SkillScanner: Sendable {
             let canonicalOriginal = symlinkFull.isEmpty ? originalFull : symlinkFull
             realPathToHash[canonicalOriginal] = fp.contentHash
 
-            let appEntries = disabledEntries.map { dis in
-                SkillAppEntry(
-                    app: dis.app,
-                    path: PathUtils.toTilde(dis.originalPath, home: home),
-                    kind: dis.isSymlink ? .link : .copy,
-                    enabled: false,
-                    targetPath: dis.symlinkTarget.map { PathUtils.toTilde($0, home: home) }
+            var seenMissingApps = Set<String>()
+            var appEntries: [SkillAppEntry] = []
+            for dis in disabledEntries {
+                if dis.app == "claude-duet" { continue }
+                let normalizedApp = dis.app == "claude-desktop" ? "claude" : dis.app
+                guard seenMissingApps.insert(normalizedApp).inserted else { continue }
+                appEntries.append(
+                    SkillAppEntry(
+                        app: normalizedApp,
+                        path: PathUtils.toTilde(dis.originalPath, home: home),
+                        kind: dis.isSymlink ? .link : .copy,
+                        enabled: false,
+                        targetPath: dis.symlinkTarget.map { PathUtils.toTilde($0, home: home) }
+                    )
                 )
             }
 

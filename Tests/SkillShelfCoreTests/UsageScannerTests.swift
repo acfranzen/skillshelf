@@ -282,7 +282,7 @@ struct UsageScannerTests {
         #expect(sAll.totalCount == 6) // all fixtures
     }
 
-    @Test("Migrates legacy claude/claude-desktop rows with instant offset-based surface backfill and audit dedup")
+    @Test("Migrates legacy claude/claude-desktop rows once, preserves other harness cursors, and dedups audit.jsonl")
     func migratesLegacyClaudeUsageRows() throws {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("skillshelf-mig-\(UUID().uuidString)")
@@ -293,7 +293,8 @@ struct UsageScannerTests {
         let claudeFile = "\(home)/.claude/projects/repo/s1.jsonl"
         try fm.createDirectory(atPath: (claudeFile as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         let desktopLine = #"{"type":"user","entrypoint":"claude-desktop","uuid":"u1","sessionId":"s1","timestamp":"2026-12-10T10:00:00.000Z","message":{"content":"<command-name>/bro</command-name>"}}"# + "\n"
-        try desktopLine.write(toFile: claudeFile, atomically: true, encoding: .utf8)
+        let noEntrypointLine = #"{"type":"user","uuid":"u2","sessionId":"s1","timestamp":"2026-12-10T10:05:00.000Z","message":{"content":"<command-name>/bro</command-name>"}}"# + "\n"
+        try (desktopLine + noEntrypointLine).write(toFile: claudeFile, atomically: true, encoding: .utf8)
 
         let coworkRoot = "\(home)/Library/Application Support/Claude/local-agent-mode-sessions/a/b/local_1"
         let coworkProjFile = "\(coworkRoot)/.claude/projects/p/c1.jsonl"
@@ -306,10 +307,47 @@ struct UsageScannerTests {
         let dbPath = "\(home)/usage.sqlite"
         let store1 = UsageStore(databasePath: dbPath)
         try store1.ensureSchema()
-        // Insert legacy-shape rows: claude with nil surface, claude-desktop project + duplicate audit.jsonl
+
+        // Seed a non-Claude cursor with parser_version = 2 and a legacy claude-desktop cursor
+        try store1.commitFileBatch([
+            (
+                cursor: UsageScanCursor(
+                    filePath: "\(home)/.codex/sessions/rollout.jsonl",
+                    harness: "codex",
+                    inode: 1,
+                    byteOffset: 10,
+                    fileSize: 10,
+                    mtimeNs: 1,
+                    parserVersion: 2,
+                    lastScannedAt: "2026-12-10T10:00:00.000Z"
+                ),
+                invocations: [],
+                replaceExistingForFile: false
+            ),
+            (
+                cursor: UsageScanCursor(
+                    filePath: coworkProjFile,
+                    harness: "claude-desktop",
+                    inode: 2,
+                    byteOffset: 10,
+                    fileSize: 10,
+                    mtimeNs: 1,
+                    parserVersion: 1,
+                    lastScannedAt: "2026-12-10T11:00:00.000Z"
+                ),
+                invocations: [],
+                replaceExistingForFile: false
+            )
+        ])
+
+        // Insert legacy-shape rows: claude with nil surface (one with entrypoint, one without), plus claude-desktop + duplicate audit.jsonl
         try store1.insertInvocation(SkillInvocationRecord(
             id: "legacy-desktop", skillSlug: "bro", rawSkillName: "/bro", harness: "claude", surface: nil,
             invokedAt: "2026-12-10T10:00:00.000Z", sourcePath: claudeFile, sourceOffset: 0, signalKind: .slashCommand, confidence: .high
+        ))
+        try store1.insertInvocation(SkillInvocationRecord(
+            id: "legacy-no-ep", skillSlug: "bro", rawSkillName: "/bro", harness: "claude", surface: nil,
+            invokedAt: "2026-12-10T10:05:00.000Z", sourcePath: claudeFile, sourceOffset: Int64(desktopLine.utf8.count), signalKind: .slashCommand, confidence: .high
         ))
         try store1.insertInvocation(SkillInvocationRecord(
             id: "legacy-cowork", skillSlug: "bro", rawSkillName: "bro", harness: "claude-desktop", surface: nil,
@@ -320,12 +358,35 @@ struct UsageScannerTests {
             invokedAt: "2026-12-10T11:00:00.000Z", sourcePath: coworkAuditFile, sourceOffset: 0, signalKind: .skillTool, confidence: .high
         ))
 
-        // Re-opening runs migrateUnifiedClaudeUsage automatically
+        // Simulate a pre-v2 DB by clearing the one-time migration sentinel via sqlite3
+        let clearProc = Process()
+        clearProc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        clearProc.arguments = [dbPath, "DELETE FROM schema_meta WHERE key = 'claude_unified_migration_v2';"]
+        try clearProc.run()
+        clearProc.waitUntilExit()
+        #expect(clearProc.terminationStatus == 0)
+
+        // Re-opening runs migrateUnifiedClaudeUsage once
         let store2 = UsageStore(databasePath: dbPath)
         let bro = try store2.summary(for: "bro")
-        #expect(bro.totalCount == 2)
-        #expect(bro.count(forHarness: "claude") == 2)
+        #expect(bro.totalCount == 3)
+        #expect(bro.count(forHarness: "claude") == 3)
         #expect(bro.count(forHarness: "claude-desktop") == 0)
         #expect(bro.surfaceCounts(forHarness: "claude") == ["desktop": 1, "cowork": 1])
+
+        // Codex cursor with parserVersion == 2 must remain untouched; claude-desktop cursor becomes claude
+        let cursors = try store2.loadAllCursors()
+        let codexCursor = try #require(cursors["\(home)/.codex/sessions/rollout.jsonl"])
+        #expect(codexCursor.harness == "codex")
+        #expect(codexCursor.parserVersion == 2)
+        let coworkCursor = try #require(cursors[coworkProjFile])
+        #expect(coworkCursor.harness == "claude")
+
+        // Second open after migration completes must NOT re-scan rows with NULL surface (even if log file is updated)
+        let rewrittenLine = #"{"type":"user","entrypoint":"cli","uuid":"u2","sessionId":"s1","timestamp":"2026-12-10T10:05:00.000Z","message":{"content":"<command-name>/bro</command-name>"}}"# + "\n"
+        try (desktopLine + rewrittenLine).write(toFile: claudeFile, atomically: true, encoding: .utf8)
+        let store3 = UsageStore(databasePath: dbPath)
+        let broAfterReopen = try store3.summary(for: "bro")
+        #expect(broAfterReopen.surfaceCounts(forHarness: "claude") == ["desktop": 1, "cowork": 1])
     }
 }
