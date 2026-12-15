@@ -32,6 +32,7 @@ public struct SkillAppEntry: Codable, Sendable, Hashable, Identifiable {
     public var enabled: Bool
     public var drifted: Bool?
     public var targetPath: String?
+    public var surfaces: [String]?
 
     public init(
         app: String,
@@ -39,7 +40,8 @@ public struct SkillAppEntry: Codable, Sendable, Hashable, Identifiable {
         kind: SkillAppKind,
         enabled: Bool,
         drifted: Bool? = nil,
-        targetPath: String? = nil
+        targetPath: String? = nil,
+        surfaces: [String]? = nil
     ) {
         self.app = app
         self.path = path
@@ -47,6 +49,7 @@ public struct SkillAppEntry: Codable, Sendable, Hashable, Identifiable {
         self.enabled = enabled
         self.drifted = drifted
         self.targetPath = targetPath
+        self.surfaces = surfaces
     }
 }
 

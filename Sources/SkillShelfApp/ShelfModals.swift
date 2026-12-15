@@ -17,13 +17,14 @@ struct SkillSetModalSheet: View {
     @State private var name: String = ""
     @State private var descriptionText: String = ""
     @State private var mode: SyncReconcileMode = .additive
-    @State private var selectedHarnesses: Set<String> = ["claude", "grok", "grok-bot", "claude-duet", "muse", "dot"]
+    @State private var selectedHarnesses: Set<String> = ["claude", "grok", "grok-bot", "muse", "dot"]
     @State private var selectedSlugs: Set<String> = []
     @State private var saveError: String?
 
     private var allHarnesses: [AppDefinition] {
         var base = HarnessCatalog.knownApps(home: model.store.userHome)
         for ch in model.state.customHarnesses ?? [] {
+            if HarnessCatalog.retiredClaudeHarnessKeys.contains(ch.key) { continue }
             if let idx = base.firstIndex(where: { $0.key == ch.key }) {
                 base[idx].label = ch.label
                 base[idx].globalPath = ch.globalPath

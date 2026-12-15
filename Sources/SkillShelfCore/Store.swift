@@ -253,19 +253,16 @@ public struct ShelfStore: Sendable {
         return toggleSkillApp(skill: targetSkill, app: app, enabled: enabled, scanResult: scanResult)
     }
 
-    public func toggleSkillApp(skill targetSkill: Skill, app: String, enabled: Bool, scanResult: ScanResult) -> ToggleSkillResult {
+    public func toggleSkillApp(skill targetSkill: Skill, app rawApp: String, enabled: Bool, scanResult: ScanResult) -> ToggleSkillResult {
+        let app = (rawApp == "claude-desktop" || rawApp == "claude-code") ? "claude" : rawApp
+        func matchesDisabledApp(_ recordApp: String) -> Bool {
+            recordApp == app || (app == "claude" && recordApp == "claude-desktop")
+        }
         let skillId = targetSkill.id
         let appEntry = targetSkill.apps.first { $0.app == app }
         func confirmed(path: String, kind: SkillAppKind) -> ToggleSkillResult {
             let entry = SkillAppEntry(app: app, path: PathUtils.toTilde(path, home: userHome), kind: kind, enabled: enabled)
             return ToggleSkillResult(success: true, appChanges: [skillId: [entry]])
-        }
-
-        if app == "claude-desktop" {
-            if let path = syncClaudeDesktopSkill(skill: targetSkill, enable: enabled) {
-                return confirmed(path: path, kind: .copy)
-            }
-            return ToggleSkillResult(success: false, error: "Claude Desktop skills folder was not found.")
         }
 
         var state = loadState()
@@ -289,13 +286,13 @@ public struct ShelfStore: Sendable {
                     let src = PathUtils.expandTilde(targetSkill.realPath, home: userHome)
                     try Self.copyDirectoryDereferencingSymlinks(from: src, to: destSkillDir)
                     currentSlugs.insert(targetSkill.slug)
-                    state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
+                    state.disabledSkills.removeAll { $0.skillId == skillId && matchesDisabledApp($0.app) }
                 } else {
                     if fm.fileExists(atPath: destSkillDir) {
                         try fm.removeItem(atPath: destSkillDir)
                     }
                     currentSlugs.remove(targetSkill.slug)
-                    state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
+                    state.disabledSkills.removeAll { $0.skillId == skillId && matchesDisabledApp($0.app) }
                     state.disabledSkills.append(
                         DisabledSkillRecord(
                             skillId: skillId,
@@ -323,6 +320,31 @@ public struct ShelfStore: Sendable {
             }
             let fullAppPath = PathUtils.expandTilde(appEntry.path, home: userHome)
             let isLink = Self.isSymbolicLink(atPath: fullAppPath)
+
+            // Cloud-synced Claude Desktop Cowork/Chat cache (rpm/) is owned by claude.ai;
+            // never delete its cache folder — record its actual Cowork path so re-enabling
+            // restores Cowork-only state without installing a ~/.claude/skills Code symlink.
+            if app == "claude" && fullAppPath.contains("/Library/Application Support/Claude/") {
+                state.disabledSkills.removeAll { $0.skillId == skillId && matchesDisabledApp($0.app) }
+                state.disabledSkills.append(
+                    DisabledSkillRecord(
+                        skillId: skillId,
+                        app: app,
+                        slug: targetSkill.slug,
+                        originalPath: appEntry.path,
+                        quarantinePath: "",
+                        isSymlink: false,
+                        symlinkTarget: nil,
+                        disabledAt: now
+                    )
+                )
+                do {
+                    try saveState(state)
+                    return confirmed(path: fullAppPath, kind: .copy)
+                } catch {
+                    return ToggleSkillResult(success: false, error: error.localizedDescription)
+                }
+            }
 
             if !isLink && !fm.fileExists(atPath: fullAppPath) {
                 // Keep the original link target or quarantine path on a repeated disable.
@@ -355,7 +377,7 @@ public struct ShelfStore: Sendable {
                 if isLink {
                     let symlinkTarget = try? fm.destinationOfSymbolicLink(atPath: fullAppPath)
                     try fm.removeItem(atPath: fullAppPath)
-                    state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
+                    state.disabledSkills.removeAll { $0.skillId == skillId && matchesDisabledApp($0.app) }
                     state.disabledSkills.append(
                         DisabledSkillRecord(
                             skillId: skillId,
@@ -374,7 +396,7 @@ public struct ShelfStore: Sendable {
                         fullAppPath.contains("/.config/agents/skills/")
 
                     if isSharedStore && !fm.fileExists(atPath: fullAppPath) {
-                        state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
+                        state.disabledSkills.removeAll { $0.skillId == skillId && matchesDisabledApp($0.app) }
                         state.disabledSkills.append(
                             DisabledSkillRecord(
                                 skillId: skillId,
@@ -403,7 +425,7 @@ public struct ShelfStore: Sendable {
                             try fm.removeItem(atPath: qPath)
                         }
                         try fm.moveItem(atPath: fullAppPath, toPath: qPath)
-                        state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
+                        state.disabledSkills.removeAll { $0.skillId == skillId && matchesDisabledApp($0.app) }
                         state.disabledSkills.append(
                             DisabledSkillRecord(
                                 skillId: skillId,
@@ -425,40 +447,60 @@ public struct ShelfStore: Sendable {
         }
 
         // ENABLE IN APP
-        if let disabledRecord = state.disabledSkills.first(where: { $0.skillId == skillId && $0.app == app }) {
+        let matchingDisabledRecord = state.disabledSkills.first(where: { $0.skillId == skillId && $0.app == app })
+            ?? (app == "claude" ? state.disabledSkills.first(where: { $0.skillId == skillId && $0.app == "claude-desktop" }) : nil)
+        if let disabledRecord = matchingDisabledRecord {
             let originalFullPath = PathUtils.expandTilde(disabledRecord.originalPath, home: userHome)
-            let parentDir = (originalFullPath as NSString).deletingLastPathComponent
-            do {
-                try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
-                if disabledRecord.isSymlink, let target = disabledRecord.symlinkTarget, !target.isEmpty {
-                    let expandedTarget = PathUtils.expandTilde(target, home: userHome)
-                    let destinationPath = expandedTarget.hasPrefix("/")
-                        ? expandedTarget
-                        : (parentDir as NSString).appendingPathComponent(expandedTarget)
-                    guard fm.fileExists(atPath: destinationPath) else {
-                        return ToggleSkillResult(success: false, error: "Source skill folder is missing on disk. Repair or remove the broken shortcut instead.")
+            let isClaudeCoworkOnlyRecord = app == "claude"
+                && originalFullPath.contains("/Library/Application Support/Claude/")
+                && !disabledRecord.isSymlink
+                && disabledRecord.quarantinePath.isEmpty
+
+            if isClaudeCoworkOnlyRecord {
+                state.disabledSkills.removeAll { $0.skillId == skillId && ($0.app == "claude" || $0.app == "claude-desktop") }
+                do {
+                    try saveState(state)
+                    if fm.fileExists(atPath: originalFullPath) {
+                        return confirmed(path: originalFullPath, kind: .copy)
                     }
-                    if fm.fileExists(atPath: originalFullPath) || Self.isSymbolicLink(atPath: originalFullPath) {
-                        try fm.removeItem(atPath: originalFullPath)
-                    }
-                    try fm.createSymbolicLink(atPath: originalFullPath, withDestinationPath: expandedTarget)
-                } else if !disabledRecord.quarantinePath.isEmpty {
-                    let fullQuarantine = PathUtils.expandTilde(disabledRecord.quarantinePath, home: userHome)
-                    if fm.fileExists(atPath: fullQuarantine) {
+                    // Legacy pre-migration Desktop path no longer exists on disk; fall through to standard link creation.
+                } catch {
+                    return ToggleSkillResult(success: false, error: error.localizedDescription)
+                }
+            } else {
+                let parentDir = (originalFullPath as NSString).deletingLastPathComponent
+                do {
+                    try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+                    if disabledRecord.isSymlink, let target = disabledRecord.symlinkTarget, !target.isEmpty {
+                        let expandedTarget = PathUtils.expandTilde(target, home: userHome)
+                        let destinationPath = expandedTarget.hasPrefix("/")
+                            ? expandedTarget
+                            : (parentDir as NSString).appendingPathComponent(expandedTarget)
+                        guard fm.fileExists(atPath: destinationPath) else {
+                            return ToggleSkillResult(success: false, error: "Source skill folder is missing on disk. Repair or remove the broken shortcut instead.")
+                        }
                         if fm.fileExists(atPath: originalFullPath) || Self.isSymbolicLink(atPath: originalFullPath) {
                             try fm.removeItem(atPath: originalFullPath)
                         }
-                        try fm.moveItem(atPath: fullQuarantine, toPath: originalFullPath)
+                        try fm.createSymbolicLink(atPath: originalFullPath, withDestinationPath: expandedTarget)
+                    } else if !disabledRecord.quarantinePath.isEmpty {
+                        let fullQuarantine = PathUtils.expandTilde(disabledRecord.quarantinePath, home: userHome)
+                        if fm.fileExists(atPath: fullQuarantine) {
+                            if fm.fileExists(atPath: originalFullPath) || Self.isSymbolicLink(atPath: originalFullPath) {
+                                try fm.removeItem(atPath: originalFullPath)
+                            }
+                            try fm.moveItem(atPath: fullQuarantine, toPath: originalFullPath)
+                        }
                     }
+                    guard fm.fileExists(atPath: originalFullPath) else {
+                        return ToggleSkillResult(success: false, error: "The disabled skill folder is missing on disk.")
+                    }
+                    state.disabledSkills.removeAll { $0.skillId == skillId && ($0.app == app || (app == "claude" && $0.app == "claude-desktop")) }
+                    try saveState(state)
+                    return confirmed(path: originalFullPath, kind: disabledRecord.isSymlink ? .link : .copy)
+                } catch {
+                    return ToggleSkillResult(success: false, error: error.localizedDescription)
                 }
-                guard fm.fileExists(atPath: originalFullPath) else {
-                    return ToggleSkillResult(success: false, error: "The disabled skill folder is missing on disk.")
-                }
-                state.disabledSkills.removeAll { $0.skillId == skillId && $0.app == app }
-                try saveState(state)
-                return confirmed(path: originalFullPath, kind: disabledRecord.isSymlink ? .link : .copy)
-            } catch {
-                return ToggleSkillResult(success: false, error: error.localizedDescription)
             }
         }
 

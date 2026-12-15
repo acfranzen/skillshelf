@@ -1,7 +1,10 @@
 import Foundation
 
 public enum HarnessCatalog {
-    public static let cloudExportHarnessKeys: Set<String> = ["grok-bot", "claude-duet", "dot"]
+    public static let cloudExportHarnessKeys: Set<String> = ["grok-bot", "dot"]
+
+    /// Legacy split Claude harness keys consolidated into the unified `"claude"` harness.
+    public static let retiredClaudeHarnessKeys: Set<String> = ["claude-desktop", "claude-duet"]
 
     public static let nativeSharedAgentsApps: Set<String> = [
         "muse", "codex", "cursor", "gemini", "copilot", "windsurf", "opencode", "aider"
@@ -10,9 +13,7 @@ public enum HarnessCatalog {
     public static func knownApps(home: String? = nil) -> [AppDefinition] {
         let h = PathUtils.homeDirectory(override: home)
         return [
-            AppDefinition(key: "claude", label: "Claude Code", globalPath: "\(h)/.claude/skills", projectRelativePath: ".claude/skills", iconName: "terminal", deliveryKind: .localDir),
-            AppDefinition(key: "claude-desktop", label: "Claude Desktop", globalPath: "\(h)/Library/Application Support/Claude/local-agent-mode-sessions/skills-plugin", iconName: "desktopcomputer", deliveryKind: .localManifest),
-            AppDefinition(key: "claude-duet", label: "Claude Duet", globalPath: "\(h)/.skillemetry/exports/targets/claude-duet", iconName: "icloud.and.arrow.up", deliveryKind: .cloudExport),
+            AppDefinition(key: "claude", label: "Claude", globalPath: "\(h)/.claude/skills", projectRelativePath: ".claude/skills", iconName: "terminal", deliveryKind: .localDir),
             AppDefinition(key: "grok-bot", label: "Grok Bot", globalPath: "\(h)/.skillemetry/exports/targets/grok-bot", iconName: "sparkles", deliveryKind: .cloudExport),
             AppDefinition(key: "grok", label: "Grok CLI", globalPath: "\(h)/.grok/skills", projectRelativePath: ".grok/skills", iconName: "bolt.horizontal", deliveryKind: .localDir),
             AppDefinition(key: "dot", label: "Dot", globalPath: "\(h)/.skillemetry/exports/targets/dot", iconName: "circle.grid.cross", deliveryKind: .cloudExport),
@@ -52,10 +53,10 @@ public enum HarnessCatalog {
 
     public static func appLabel(for key: String) -> String {
         let map: [String: String] = [
-            "claude": "Claude Code",
-            "claude-code": "Claude Code",
-            "claude-desktop": "Claude Desktop",
-            "claude-duet": "Claude Duet",
+            "claude": "Claude",
+            "claude-code": "Claude",
+            "claude-desktop": "Claude",
+            "claude-duet": "Claude",
             "grok-bot": "Grok Bot",
             "grok": "Grok CLI",
             "dot": "Dot",
@@ -140,10 +141,10 @@ public enum HarnessCatalog {
         if parent.contains("/Library/Application Support/Claude/local-agent-mode-sessions") ||
             parent.contains("/Claude/local-agent-mode-sessions") ||
             parent.contains("/Claude Extensions") {
-            return SkillStore(key: "claude-desktop-home", label: "Claude Desktop folder", path: "~/Library/Application Support/Claude/.../skills", category: .app, appKey: "claude-desktop")
+            return SkillStore(key: "claude-home", label: "Claude folder", path: "~/Library/Application Support/Claude/.../skills", category: .app, appKey: "claude")
         }
         if parent == "\(h)/.claude/skills" {
-            return SkillStore(key: "claude-home", label: "Claude Code folder", path: "~/.claude/skills", category: .app, appKey: "claude")
+            return SkillStore(key: "claude-home", label: "Claude folder", path: "~/.claude/skills", category: .app, appKey: "claude")
         }
         if parent == "\(h)/.codex/skills" {
             return SkillStore(key: "codex-home", label: "Codex folder", path: "~/.codex/skills", category: .app, appKey: "codex")
@@ -201,7 +202,7 @@ public enum HarnessCatalog {
             return SkillStore(key: "shared", label: "skills.sh", path: "~/.agents/skills", category: .shared)
         }
         if parent.hasPrefix("\(h)/.claude/") {
-            return SkillStore(key: "claude-home", label: "Claude Code folder", path: "~/.claude/skills", category: .app, appKey: "claude")
+            return SkillStore(key: "claude-home", label: "Claude folder", path: "~/.claude/skills", category: .app, appKey: "claude")
         }
         if parent.hasPrefix("\(h)/.codex/") {
             return SkillStore(key: "codex-home", label: "Codex folder", path: "~/.codex/skills", category: .app, appKey: "codex")
@@ -262,7 +263,7 @@ public enum HarnessCatalog {
         if rel.contains("/Library/Application Support/Claude/local-agent-mode-sessions") ||
             rel.contains("/Claude/local-agent-mode-sessions") ||
             rel.contains("/Claude Extensions") {
-            return "claude-desktop"
+            return "claude"
         }
         if rel.contains("/.claude/skills") || rel.contains("/.claude/plugins") { return "claude" }
         if rel.contains("/.codex/skills") || rel.contains("/.codex/superpowers") || rel.contains("/.codex/plugins") { return "codex" }
