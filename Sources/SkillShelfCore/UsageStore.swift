@@ -99,6 +99,19 @@ public enum UsageDateFormat {
         }
         return isoString(from: fallback)
     }
+
+    public static func compactRelativeString(from iso: String, now: Date = Date()) -> String {
+        guard let date = parseISO(iso) else { return "" }
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 60 { return "now" }
+        if seconds < 3_600 { return "\(Int(seconds / 60))m" }
+        if seconds < 86_400 { return "\(Int(seconds / 3_600))h" }
+        let days = Int(seconds / 86_400)
+        if days < 14 { return "\(days)d" }
+        let weeks = days / 7
+        if weeks < 8 { return "\(weeks)w" }
+        return "\(max(1, days / 30))mo"
+    }
 }
 
 public struct SkillInvocationRecord: Codable, Sendable, Hashable, Identifiable {

@@ -1071,16 +1071,7 @@ private struct LibraryBrowserPane: View {
     }
 
     private static func compactRelativeUsage(_ iso: String) -> String {
-        guard let date = UsageDateFormat.parseISO(iso) else { return "" }
-        let seconds = max(0, Date().timeIntervalSince(date))
-        if seconds < 60 { return "now" }
-        if seconds < 3_600 { return "\(Int(seconds / 60))m" }
-        if seconds < 86_400 { return "\(Int(seconds / 3_600))h" }
-        let days = Int(seconds / 86_400)
-        if days < 14 { return "\(days)d" }
-        let weeks = days / 7
-        if weeks < 8 { return "\(weeks)w" }
-        return "\(max(1, days / 30))mo"
+        UsageDateFormat.compactRelativeString(from: iso)
     }
 
     @ViewBuilder
