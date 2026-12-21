@@ -19,7 +19,6 @@ struct MenuBarPopoverView: View {
 
     @State private var localFocusToken: Int = 0
     @State private var showRawQuickLook: Bool = false
-    @State private var hoveredSkillId: String? = nil
     @State private var keyboardScrollToken: Int = 0
     @State private var paletteSelectedIndex: Int = 0
     @State private var copiedSkillId: String? = nil
@@ -130,7 +129,6 @@ struct MenuBarPopoverView: View {
             localFocusToken &+= 1
             if presentation == .commandPalette {
                 paletteSelectedIndex = 0
-                hoveredSkillId = nil
             }
         }
         .onDisappear {
@@ -182,7 +180,6 @@ struct MenuBarPopoverView: View {
     private func moveSelection(by delta: Int) {
         guard !items.isEmpty else { return }
         let next = (clampedSelectedIndex + delta + items.count) % items.count
-        hoveredSkillId = nil
         setSelectedIndex(next)
         keyboardScrollToken &+= 1
         if quickLookSkillId != nil {
@@ -345,7 +342,7 @@ struct MenuBarPopoverView: View {
 
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: showUsageFill ? 3 : 1) {
+                LazyVStack(spacing: 0) {
                     if items.isEmpty && model.isFindingSkills {
                         ProgressView("Finding skills…")
                             .padding(.vertical, 36)
@@ -364,7 +361,8 @@ struct MenuBarPopoverView: View {
                         }
                     }
                 }
-                .padding(6)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
             }
             .onChange(of: keyboardScrollToken) { _, _ in
                 if let skill = activeRowSkill {
@@ -372,14 +370,12 @@ struct MenuBarPopoverView: View {
                 }
             }
             .onChange(of: searchText) { _, _ in
-                hoveredSkillId = nil
                 setSelectedIndex(0)
                 if let first = items.first {
                     proxy.scrollTo(first.id, anchor: .top)
                 }
             }
             .onChange(of: model.sortOrder) { _, _ in
-                hoveredSkillId = nil
                 setSelectedIndex(0)
                 if let first = items.first {
                     proxy.scrollTo(first.id, anchor: .top)
@@ -395,8 +391,7 @@ struct MenuBarPopoverView: View {
         showUsageFill: Bool = false
     ) -> some View {
         let isQuickLooking = quickLookSkillId == skill.id
-        let isHovered = hoveredSkillId == skill.id
-        let isSelected = hoveredSkillId == nil ? (index == clampedSelectedIndex) : isHovered
+        let isSelected = index == clampedSelectedIndex
         let isCopied = copiedSkillId == skill.id
         let usageCount = model.libraryUsageBadgeCount(for: skill)
         let lastUsedISO = model.sortOrder == .recentlyUsed ? model.libraryUsageLastUsedAt(for: skill) : nil
@@ -506,12 +501,11 @@ struct MenuBarPopoverView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
+        .padding(.vertical, showUsageFill ? 1.5 : 0.5)
         .contentShape(Rectangle())
         .onHover { hovering in
-            if hovering {
-                hoveredSkillId = skill.id
-            } else if hoveredSkillId == skill.id {
-                hoveredSkillId = nil
+            if hovering && selectedIndex != index {
+                setSelectedIndex(index)
             }
         }
         .onTapGesture {
