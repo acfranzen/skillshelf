@@ -60,6 +60,7 @@ private enum SidebarDefaultsKey {
     static let sectionOrder = "skillshelf.sidebar.sectionOrder"
     static let collapsedSections = "skillshelf.sidebar.collapsedSections"
     static let hiddenHarnesses = "skillshelf.sidebar.hiddenHarnesses"
+    static let sortOrder = "skillshelf.library.sortOrder"
 }
 
 public enum SkillSortOrder: String, CaseIterable, Identifiable {
@@ -353,7 +354,9 @@ public final class AppModel {
     }
     public var sortOrder: SkillSortOrder = .mostUsed {
         didSet {
-            if sortOrder != oldValue && sidebarSelection != .attention && sidebarSelection != .discover {
+            guard sortOrder != oldValue else { return }
+            sidebarDefaults.set(sortOrder.rawValue, forKey: SidebarDefaultsKey.sortOrder)
+            if sidebarSelection != .attention && sidebarSelection != .discover {
                 let s30 = usageSummaries30d
                 let sAll = usageSummariesAllTime
                 flatCollapsedSkills = Self.sortCollapsed(flatCollapsedSkills, by: sortOrder, usage30d: s30, usageAllTime: sAll)
@@ -363,6 +366,9 @@ public final class AppModel {
                     groupedBrowserContent.standalone = Self.sortCollapsed(groupedBrowserContent.standalone, by: sortOrder, usage30d: s30, usageAllTime: sAll)
                 }
             }
+            menuSelectedIndex = 0
+            launcherSelectedIndex = 0
+            rebuildQuickSearchOrder()
         }
     }
 
@@ -491,6 +497,7 @@ public final class AppModel {
     }
     private(set) var commandKMatches: [SkillEntry] = []
     private(set) var skillSetMatches: [Skill] = []
+    @ObservationIgnored private var sortedQuickEntries: [SkillEntry] = []
 
     // Launch at Login
     public var launchAtLogin: Bool = false
@@ -534,6 +541,10 @@ public final class AppModel {
         self.collapsedSidebarSections = Set((sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.collapsedSections) ?? [])
             .compactMap(SidebarSection.init(rawValue:)))
         self.hiddenSidebarHarnessKeys = Set(sidebarDefaults.stringArray(forKey: SidebarDefaultsKey.hiddenHarnesses) ?? [])
+        if let savedSort = sidebarDefaults.string(forKey: SidebarDefaultsKey.sortOrder),
+           let parsedSort = SkillSortOrder(rawValue: savedSort) {
+            self.sortOrder = parsedSort
+        }
 
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
         self.vault.onSkillsChanged = { [weak self] in
@@ -718,17 +729,18 @@ public final class AppModel {
         if let status = try? usageStore.indexStatus() {
             usageIndexStatus = status
         }
-        if (sortOrder == .mostUsed || sortOrder == .mostUsedAllTime || sortOrder == .recentlyUsed),
-           sidebarSelection != .attention && sidebarSelection != .discover
-        {
-            let s30 = usageSummaries30d
-            let sAll = usageSummariesAllTime
-            flatCollapsedSkills = Self.sortCollapsed(flatCollapsedSkills, by: sortOrder, usage30d: s30, usageAllTime: sAll)
-            if filteredGroupsReuseFlat {
-                groupedBrowserContent.standalone = flatCollapsedSkills
-            } else {
-                groupedBrowserContent.standalone = Self.sortCollapsed(groupedBrowserContent.standalone, by: sortOrder, usage30d: s30, usageAllTime: sAll)
+        if sortOrder.isUsageSort {
+            if sidebarSelection != .attention && sidebarSelection != .discover {
+                let s30 = usageSummaries30d
+                let sAll = usageSummariesAllTime
+                flatCollapsedSkills = Self.sortCollapsed(flatCollapsedSkills, by: sortOrder, usage30d: s30, usageAllTime: sAll)
+                if filteredGroupsReuseFlat {
+                    groupedBrowserContent.standalone = flatCollapsedSkills
+                } else {
+                    groupedBrowserContent.standalone = Self.sortCollapsed(groupedBrowserContent.standalone, by: sortOrder, usage30d: s30, usageAllTime: sAll)
+                }
             }
+            rebuildQuickSearchOrder()
         }
     }
 
@@ -1135,9 +1147,7 @@ public final class AppModel {
         vault.invalidateHashCache()
         scanRevision &+= 1
         scanCaches = caches
-        rebuildMenuSearch()
-        launcherFilteredSkills = searchEntries(launcherQuery, limit: 40)
-        commandKMatches = searchEntries(commandKQuery)
+        rebuildQuickSearchOrder()
         rebuildSkillSetSearch()
         rebuildFilteredContent()
     }
@@ -1952,9 +1962,10 @@ public final class AppModel {
         _ query: String,
         limit: Int? = nil,
         includeStore: Bool = true,
-        includeHarnesses: Bool = true
+        includeHarnesses: Bool = true,
+        useSortOrder: Bool = true
     ) -> [SkillEntry] {
-        let base = scanCaches.deduplicated
+        let base = useSortOrder ? sortedQuickEntries : scanCaches.deduplicated
         let normalized = Self.normalizedQuery(query)
         guard !normalized.isEmpty else {
             return limit.map { Array(base.prefix($0)) } ?? base
@@ -1968,12 +1979,27 @@ public final class AppModel {
         }
     }
 
+    private func rebuildQuickSearchOrder() {
+        let orderedFlat = sortOrder == .nameAsc
+            ? scanCaches.unfilteredFlat
+            : Self.sortCollapsed(
+                scanCaches.unfilteredFlat,
+                by: sortOrder,
+                usage30d: usageSummaries30d,
+                usageAllTime: usageSummariesAllTime
+            )
+        sortedQuickEntries = orderedFlat.map { ($0.skill, $0.variants.count) }
+        rebuildMenuSearch()
+        launcherFilteredSkills = searchEntries(launcherQuery, limit: 40)
+        commandKMatches = searchEntries(commandKQuery)
+    }
+
     private func rebuildMenuSearch() {
         menuFilteredSkills = searchEntries(menuSearchText, limit: 40, includeHarnesses: false).map(\.skill)
     }
 
     private func rebuildSkillSetSearch() {
-        skillSetMatches = searchEntries(skillSetFilter, includeStore: false, includeHarnesses: false).map(\.skill)
+        skillSetMatches = searchEntries(skillSetFilter, includeStore: false, includeHarnesses: false, useSortOrder: false).map(\.skill)
     }
 
     // MARK: - Actions

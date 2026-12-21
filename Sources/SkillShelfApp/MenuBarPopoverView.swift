@@ -24,6 +24,7 @@ struct MenuBarPopoverView: View {
     @State private var paletteSelectedIndex: Int = 0
     @State private var copiedSkillId: String? = nil
     @State private var copiedResetTask: Task<Void, Never>? = nil
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var searchText: String {
@@ -301,6 +302,28 @@ struct MenuBarPopoverView: View {
                 .accessibilityLabel("Clear search")
             }
 
+            HStack(spacing: 4) {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(model.sortOrder.rawValue)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                if model.isIndexingUsage && model.sortOrder.isUsageSort {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.7)
+                        .frame(width: 10, height: 10)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7.5)
+            .frame(height: 21)
+            .background(Color.primary.opacity(0.065), in: Capsule())
+            .fixedSize()
+            .help("Sorted by \(model.sortOrder.rawValue) — change in SkillShelf Library")
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Sorted by \(model.sortOrder.rawValue)")
+
             if model.isFindingSkills {
                 ProgressView()
                     .controlSize(.mini)
@@ -315,9 +338,14 @@ struct MenuBarPopoverView: View {
     }
 
     private var skillsList: some View {
-        ScrollViewReader { proxy in
+        let showUsageFill = model.sortOrder == .mostUsed || model.sortOrder == .mostUsedAllTime
+        let maxUsageCount = showUsageFill
+            ? (items.map { model.libraryUsageBadgeCount(for: $0) }.max() ?? 0)
+            : 0
+
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 1) {
+                LazyVStack(spacing: showUsageFill ? 3 : 1) {
                     if items.isEmpty && model.isFindingSkills {
                         ProgressView("Finding skills…")
                             .padding(.vertical, 36)
@@ -326,8 +354,13 @@ struct MenuBarPopoverView: View {
                             .padding(.vertical, 36)
                     } else {
                         ForEach(Array(items.enumerated()), id: \.element.id) { idx, skill in
-                            spotlightSkillRow(skill, index: idx)
-                                .id(skill.id)
+                            spotlightSkillRow(
+                                skill,
+                                index: idx,
+                                maxUsageCount: maxUsageCount,
+                                showUsageFill: showUsageFill
+                            )
+                            .id(skill.id)
                         }
                     }
                 }
@@ -345,14 +378,31 @@ struct MenuBarPopoverView: View {
                     proxy.scrollTo(first.id, anchor: .top)
                 }
             }
+            .onChange(of: model.sortOrder) { _, _ in
+                hoveredSkillId = nil
+                setSelectedIndex(0)
+                if let first = items.first {
+                    proxy.scrollTo(first.id, anchor: .top)
+                }
+            }
         }
     }
 
-    private func spotlightSkillRow(_ skill: Skill, index: Int) -> some View {
+    private func spotlightSkillRow(
+        _ skill: Skill,
+        index: Int,
+        maxUsageCount: Int = 0,
+        showUsageFill: Bool = false
+    ) -> some View {
         let isQuickLooking = quickLookSkillId == skill.id
         let isHovered = hoveredSkillId == skill.id
         let isSelected = hoveredSkillId == nil ? (index == clampedSelectedIndex) : isHovered
         let isCopied = copiedSkillId == skill.id
+        let usageCount = model.libraryUsageBadgeCount(for: skill)
+        let lastUsedISO = model.sortOrder == .recentlyUsed ? model.libraryUsageLastUsedAt(for: skill) : nil
+        let fillFraction: Double = (showUsageFill && maxUsageCount > 0 && usageCount > 0)
+            ? min(1.0, Double(usageCount) / Double(maxUsageCount))
+            : 0
 
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 1.5) {
@@ -406,14 +456,56 @@ struct MenuBarPopoverView: View {
                     }
                     .buttonStyle(TactilePressButtonStyle(pressedScale: 0.96))
                 }
+            } else if let lastUsedISO, !UsageDateFormat.compactRelativeString(from: lastUsedISO).isEmpty {
+                let relative = UsageDateFormat.compactRelativeString(from: lastUsedISO)
+                Text(relative)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .help(usageCount > 0 ? "\(usageCount) \(usageCount == 1 ? "use" : "uses") in last 30d" : "Last used \(relative) ago")
+            } else if usageCount > 0 {
+                let isStrong = maxUsageCount > 0 && usageCount >= max(10, maxUsageCount / 5)
+                Text("\(usageCount)")
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(isStrong ? Color.primary.opacity(0.85) : Color.secondary)
+                    .help(
+                        "\(usageCount) \(usageCount == 1 ? "use" : "uses") \(model.sortOrder == .mostUsedAllTime ? "(all time)" : "(last 30 days)")"
+                    )
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7.5)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isSelected ? Color.primary.opacity(0.105) : Color.clear)
-        )
+        .background {
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? Color.primary.opacity(0.105) : Color.clear)
+
+                if fillFraction > 0 {
+                    GeometryReader { proxy in
+                        LinearGradient(
+                            colors: isSelected
+                                ? [
+                                    Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.14),
+                                    Color.accentColor.opacity(colorScheme == .dark ? 0.08 : 0.05)
+                                ]
+                                : [
+                                    Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                                    Color.accentColor.opacity(colorScheme == .dark ? 0.05 : 0.03)
+                                ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .overlay(alignment: .trailing) {
+                            Rectangle()
+                                .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.24))
+                                .frame(width: 1)
+                        }
+                        .frame(width: max(2, proxy.size.width * fillFraction), height: proxy.size.height)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
         .contentShape(Rectangle())
         .onHover { hovering in
             if hovering {
